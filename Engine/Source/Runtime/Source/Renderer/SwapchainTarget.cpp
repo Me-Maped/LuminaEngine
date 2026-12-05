@@ -1,6 +1,7 @@
 #include "SwapchainTarget.h"
 
 #include "RHICore.h"
+#include "RHIInternal.h"
 
 namespace Lumina::RHI
 {
@@ -23,12 +24,12 @@ namespace Lumina::RHI
     void FSwapchainTarget::Shutdown()
     {
         // A rejected last present needs no rebuild of a swapchain that is going away.
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
         TakePresentRejected();
         if (IsValid(Swapchain))
         {
             // Recording is synchronous and present fences already drain this swapchain, so only the fallback path needs the idle.
-            if (!SupportsSwapchainMaintenance1())
+            if (!GetDeviceCaps().bSwapchainMaintenance1)
             {
                 WaitDeviceIdle();
             }
@@ -124,7 +125,7 @@ namespace Lumina::RHI
 
     void FSwapchainTarget::FinishPresent()
     {
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
         if (TakePresentRejected())
         {
             Recreate();

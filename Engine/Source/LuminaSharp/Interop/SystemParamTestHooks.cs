@@ -23,7 +23,9 @@ internal struct CountMovers : IQueryFunc<Write<STransformComponent>, Read<SNameC
 internal sealed class FieldDeclaredTestSystem : CEntitySystem
 #pragma warning restore LUM0112
 {
-    public TQuery<Write<STransformComponent>, Read<SNameComponent>, Without<SDisabledTag>> Movers = new();
+    public TQuery<Write<STransformComponent>, Read<SNameComponent>> Movers = new();
+
+    public TQuery<Read<SNameComponent>, Allow<SDisabledTag>> AllNamed = new();
 
     public TQuery<Read<SNameComponent>, With<SLifetimeComponent>> Expiring = new();
 
@@ -79,7 +81,7 @@ internal static unsafe class SystemParamTestHooks
             }
             else
             {
-                Transform.Value.LocalTransform.Location.X = 7.0f;
+                Transform.Value.Transform.Location.X = 7.0f;
             }
             ++Visited;
         });
@@ -111,7 +113,7 @@ internal static unsafe class SystemParamTestHooks
         int Serial = 0;
         Tested.Movers.ForEach((FEntity Entity, Write<STransformComponent> Transform, Read<SNameComponent> Name) =>
         {
-            Transform.Value.LocalTransform.Location.X += 1.0f;
+            Transform.Value.Transform.Location.X += 1.0f;
             ++Serial;
         });
 
@@ -153,6 +155,10 @@ internal static unsafe class SystemParamTestHooks
         CountMovers Counter = default;
         Tested.Movers.ForEach(ref Counter);
         OutResults[10] = Counter.Count;
+
+        int Named = 0;
+        Tested.AllNamed.ForEach((FEntity Entity, Read<SNameComponent> Name) => ++Named);
+        OutResults[11] = Named;
         return 1;
     }
 

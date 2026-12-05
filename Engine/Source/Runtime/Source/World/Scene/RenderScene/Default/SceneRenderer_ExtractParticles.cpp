@@ -1,6 +1,7 @@
 ﻿#include "RuntimePCH.h"
 #include "SceneRendererInternal.h"
 #include "Assets/AssetTypes/Textures/TextureRenderTarget.h"
+#include "World/Entity/Components/VisibilityComponent.h"
 
 namespace Lumina
 {
@@ -12,16 +13,17 @@ namespace Lumina
         }
 
         // Rigid, so the axes stay unit length and the entity's scale moves into the extent.
-        FParticleShapeGPU MakeParticleShape(const STransformComponent& Transform, EParticleShapeType Shape, const FVector3& Extent)
+        FParticleShapeGPU MakeParticleShape(const SGlobalTransformComponent& Transform, EParticleShapeType Shape, const FVector3& Extent)
         {
-            const FMatrix4 World = Transform.GetWorldMatrixCached();
-            const FVector3 Scale = Transform.GetWorldScaleCached();
+            const FTransform& World = Transform.Transform;
+            const FVector3 Scale = World.GetScale();
 
+            // Scaled then normalized, so a negative scale flips its axis the way the matrix column does.
             FParticleShapeGPU Out;
-            Out.Center = FVector4(FVector3(World[3]), (float)Shape);
-            Out.AxisX  = FVector4(Math::Normalize(FVector3(World[0])), 0.0f);
-            Out.AxisY  = FVector4(Math::Normalize(FVector3(World[1])), 0.0f);
-            Out.AxisZ  = FVector4(Math::Normalize(FVector3(World[2])), 0.0f);
+            Out.Center = FVector4(World.GetLocation(), (float)Shape);
+            Out.AxisX  = FVector4(Math::Normalize(World.TransformVector(FVector3(1.0f, 0.0f, 0.0f))), 0.0f);
+            Out.AxisY  = FVector4(Math::Normalize(World.TransformVector(FVector3(0.0f, 1.0f, 0.0f))), 0.0f);
+            Out.AxisZ  = FVector4(Math::Normalize(World.TransformVector(FVector3(0.0f, 0.0f, 1.0f))), 0.0f);
             Out.Extent = Shape == EParticleShapeType::Sphere
                 ? FVector4(Extent.x * Math::Max(Math::Max(Scale.x, Scale.y), Scale.z), 0.0f, 0.0f, 0.0f)
                 : FVector4(Extent * Scale, 0.0f);
@@ -58,11 +60,11 @@ namespace Lumina
     void FDefaultSceneRenderer::ScheduleParticleExtract(ECS::FRegistry& Registry, FFrameData& Frame)
     {
         LUMINA_PROFILE_SCOPE();
-        auto Transforms      = Registry.GetStorage<STransformComponent>();
+        auto Transforms      = Registry.GetStorage<SGlobalTransformComponent>();
         auto AttractorView   = Registry.View<ECS::Read<SParticleAttractorComponent>, ECS::Without<SDisabledTag>>();
         auto ColliderView    = Registry.View<ECS::Read<SParticleColliderComponent>, ECS::Without<SDisabledTag>>();
         auto ParticleAllView = Registry.View<ECS::Read<SParticleSystemComponent>>();
-        auto ParticleView    = Registry.View<ECS::Write<SParticleSystemComponent>, ECS::Without<SDisabledTag>>();
+        auto ParticleView    = Registry.View<ECS::Write<SParticleSystemComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
 
         Jobs::Spawn(Jobs::EJobPriority::Normal, ExtractLatch, [=, this, &Frame]() -> Jobs::TTask<void>
         {
@@ -92,7 +94,7 @@ namespace Lumina
         {
             if (Attractor.bEnabled && Attractor.Strength != 0.0f)
             {
-                FParticleShapeGPU& Shape = Frame.Extracts.ParticleAttractors.EmplaceGetRef(MakeParticleShape(Transforms.Get(Entity), Attractor.Shape, Attractor.Extent));
+                FParticleShapeGPU& Shape = Frame.Extracts.ParticleAttractors.EmplaceGetRef(MakeParticleShape(Transforms.Read(Entity), Attractor.Shape, Attractor.Extent));
                 Shape.Params = FVector4(Attractor.Strength, Attractor.Attenuation, Attractor.Directionality, 0.0f);
             }
         });
@@ -102,7 +104,7 @@ namespace Lumina
         {
             if (Collider.bEnabled)
             {
-                Frame.Extracts.ParticleColliders.Add(MakeParticleShape(Transforms.Get(Entity), Collider.Shape, Collider.Extent));
+                Frame.Extracts.ParticleColliders.Add(MakeParticleShape(Transforms.Read(Entity), Collider.Shape, Collider.Extent));
             }
         });
     }
@@ -114,14 +116,14 @@ namespace Lumina
         const int32 NumItems = PrepareParticleSystems(ParticleView);
         Frame.Extracts.ParticleExtracts.SetNum(NumItems);
 
-        Jobs::ParallelFor((uint32)ParticleSystemWork.Num(), [&](const Jobs::FParallelRange& Range)
+        Jobs::ParallelFor((uint32)ParticleSystemWork.Num(), [&](const Jobs::FRange& Range)
         {
             for (uint32 Index = Range.Start; Index < Range.End; ++Index)
             {
                 const FParticleSystemWork& Work = ParticleSystemWork[Index];
                 if (Work.Asset >= 0)
                 {
-                    FillParticleSystemExtracts(Frame, Work, Transforms.Get(Work.Entity).GetWorldMatrixCached());
+                    FillParticleSystemExtracts(Frame, Work, Transforms.Read(Work.Entity).GetMatrix());
                 }
             }
         }, ParticleSystemGrain);

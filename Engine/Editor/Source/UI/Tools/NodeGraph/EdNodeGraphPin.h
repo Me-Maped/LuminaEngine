@@ -43,7 +43,8 @@ namespace Lumina
         void SetHideDuringConnection(bool bHide) { bHidePinDuringConnection = bHide; }
         
         virtual uint32 GetPinColor() const { return PinColor; }
-        virtual EGraphPinShape GetPinShape() const { return EGraphPinShape::Circle; }
+        virtual bool IsExecutionPin() const { return bExecutionPin; }
+        virtual EGraphPinShape GetPinShape() const { return IsExecutionPin() ? EGraphPinShape::Execution : EGraphPinShape::Circle; }
 
         // Localization context for this pin's name. A pin name doubles as an identifier, so it is
         // translated only where it is drawn, and a domain in which a word reads differently supplies
@@ -106,5 +107,9 @@ namespace Lumina
         uint8                           bDrawPinEditor:1;
         uint8                           bHidePinDuringConnection:1;
         uint8                           bDisabled:1;
+
+    private:
+
+        bool bExecutionPin = false;
     };
 }

@@ -20,45 +20,51 @@
 #include "World/Entity/Components/TerrainComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/World.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina::Physics
 {
-    namespace
+    // Row r and column c of the turned grid land on patch sample x = r, z = CountZ - 1 - c.
+    TSharedPtr<const FCollisionShape> FBox3DPhysicsContext::CookHeightField(const FHeightFieldDesc& Desc) const
     {
-        // Box3D height fields index [row * countX + column] with the sample grid on the XZ plane.
-        b3HeightFieldData* BuildTerrainHeightField(const STerrainComponent& Terrain)
+        const int32 CountX = Desc.CountX;
+        const int32 CountZ = Desc.CountZ;
+        if (CountX < 2 || CountZ < 2 || Desc.Heights.Num() != CountX * CountZ)
         {
-            const int32 Res = Terrain.Resolution;
-            if (Res < 2 || Terrain.Heightmap.Num() < (int64)Res * (int64)Res)
-            {
-                return nullptr;
-            }
-
-            TVector<float> Heights;
-            Heights.SetNum(IntCastChecked<int32>(static_cast<int64>(Res) * Res));
-
-            float MinHeight = FLT_MAX;
-            float MaxHeight = -FLT_MAX;
-            for (int32 i = 0; i < Heights.Num(); ++i)
-            {
-                const float H = Terrain.Heightmap[i] * Terrain.MaxHeight;
-                Heights[i] = H;
-                MinHeight = Math::Min(MinHeight, H);
-                MaxHeight = Math::Max(MaxHeight, H);
-            }
-
-            const float Stride = Terrain.TileWorldSize / float(Res - 1);
-
-            b3HeightFieldDef Def = b3HeightFieldDef{};
-            Def.heights = Heights.GetData();
-            Def.countX = Res;
-            Def.countZ = Res;
-            Def.scale = b3Vec3{ Stride, 1.0f, Stride };
-            Def.globalMinimumHeight = MinHeight;
-            Def.globalMaximumHeight = Math::Max(MaxHeight, MinHeight + B3_LINEAR_SLOP);
-
-            return b3CreateHeightField(&Def);
+            return nullptr;
         }
+
+        TVector<float> Turned(CountX * CountZ);
+        float Lo = TNumericLimits<float>::Max();
+        float Hi = TNumericLimits<float>::Lowest();
+        for (int32 Row = 0; Row < CountX; ++Row)
+        {
+            for (int32 Column = 0; Column < CountZ; ++Column)
+            {
+                const float H = Desc.Heights[(CountZ - 1 - Column) * CountX + Row];
+                Turned[Row * CountZ + Column] = H;
+                Lo = Math::Min(Lo, H);
+                Hi = Math::Max(Hi, H);
+            }
+        }
+
+        b3HeightFieldDef Def = b3HeightFieldDef{};
+        Def.heights = Turned.GetData();
+        Def.countX  = CountZ;
+        Def.countZ  = CountX;
+        Def.scale   = b3Vec3{ Desc.Spacing, 1.0f, Desc.Spacing };
+        Def.globalMinimumHeight = Math::Min(Desc.MinHeight, Lo);
+        Def.globalMaximumHeight = Math::Max(Math::Max(Desc.MaxHeight, Hi), Def.globalMinimumHeight + B3_LINEAR_SLOP);
+
+        TSharedPtr<FBox3DCollisionShape> Shape = MakeShared<FBox3DCollisionShape>();
+        Shape->HeightField.Reset(b3CreateHeightField(&Def));
+        if (!Shape->HeightField)
+        {
+            return nullptr;
+        }
+        Shape->LocalMin = FVector3(0.0f, Lo, 0.0f);
+        Shape->LocalMax = FVector3(float(CountX - 1) * Desc.Spacing, Hi, float(CountZ - 1) * Desc.Spacing);
+        return Shape;
     }
 
     CStaticMesh* FBox3DPhysicsScene::ResolveColliderMesh(const ECS::FRegistry& Registry, ECS::FEntity Entity, const SMeshColliderComponent& Collider)
@@ -67,7 +73,7 @@ namespace Lumina::Physics
         {
             return Mesh;
         }
-        const SStaticMeshComponent* StaticMesh = Registry.TryGet<SStaticMeshComponent>(Entity);
+        const SStaticMeshComponent* StaticMesh = Registry.TryGet<ECS::Read<SStaticMeshComponent>>(Entity);
         return StaticMesh ? StaticMesh->StaticMesh.Get() : nullptr;
     }
 
@@ -90,8 +96,7 @@ namespace Lumina::Physics
             return EBodyBuildStatus::AlreadyExists;
         }
 
-        const STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity);
-        if (Transform == nullptr)
+        if (!Registry.HasAll<STransformComponent>(Entity))
         {
             return EBodyBuildStatus::Defer;
         }
@@ -99,11 +104,12 @@ namespace Lumina::Physics
         FVector3 ColliderTranslationOffset(0.0f);
         FVector3 ColliderRotationOffset(0.0f);
         bool bMustBeStatic = false;
+        // Terrain draws, sculpts, navigates and scatters axis aligned, so its collision ignores the entity's turn too.
         bool bColliderIsTrigger = false;
         const CPhysicsMaterial* ResolvedMaterial = nullptr;
 
         // A body lives in world space, so a parented entity is placed and sized by its world transform.
-        const FTransform BodyPose = Transform->ComputeWorldTransform();
+        const FTransform BodyPose = ECS::Utils::ComputeWorldTransform(Registry, Entity);
         const FVector3 Scale = BodyPose.GetScale();
         const float UniformScale = Math::Max(Scale.x, Math::Max(Scale.y, Scale.z));
         if (!Box3DUtils::IsSafePose(BodyPose.GetLocation(), BodyPose.GetRotation()) || !Box3DUtils::IsWithin(Scale, Box3DUtils::MaxSafeCoordinate))
@@ -219,7 +225,7 @@ namespace Lumina::Physics
             bColliderIsTrigger = CompC->bIsTrigger;
             ResolvedMaterial = CompC->PhysicsMaterial.Get();
 
-            if (!BuildCompoundShapes(*CompC, *Transform, Out.Shapes))
+            if (!BuildCompoundShapes(*CompC, Scale, Out.Shapes))
             {
                 LOG_ERROR("Failed to create CompoundCollider shape for Entity: {}", (Entity).Value);
                 return EBodyBuildStatus::Error;
@@ -233,12 +239,14 @@ namespace Lumina::Physics
             ResolvedMaterial = MC->PhysicsMaterial.Get();
 
             CStaticMesh* Mesh = ResolveColliderMesh(Registry, Entity, *MC);
-            if (Mesh == nullptr || Mesh->HasAnyFlag(OF_NeedsLoad) || Mesh->GetMeshResource().MeshletData.IsEmpty())
+            // Authored collision needs no render geometry, so a fracture piece builds the step it spawns.
+            const SMeshCollision* Collision = Mesh != nullptr ? Mesh->GetCollision() : nullptr;
+            if (Mesh == nullptr || Mesh->HasAnyFlag(OF_NeedsLoad) || (Collision == nullptr && !Mesh->HasPublishedMeshlets()))
             {
                 return EBodyBuildStatus::Defer;
             }
 
-            if (const SMeshCollision* Collision = Mesh->GetCollision())
+            if (Collision != nullptr)
             {
                 if (ResolvedMaterial == nullptr)
                 {
@@ -280,7 +288,7 @@ namespace Lumina::Physics
             }
             bMustBeStatic = CollisionGen::IsConcaveMeshCollider(*Mesh, MC->bConvex);
         }
-        else if (const SDynamicMeshColliderComponent* DMC = Registry.TryGet<SDynamicMeshColliderComponent>(Entity))
+        else if (const SDynamicMeshColliderComponent* DMC = Registry.TryGet<ECS::Read<SDynamicMeshColliderComponent>>(Entity))
         {
             bColliderIsTrigger = DMC->bIsTrigger;
             ResolvedMaterial = DMC->PhysicsMaterial.Get();
@@ -311,39 +319,6 @@ namespace Lumina::Physics
             Shape.Scale = Box3DUtils::ToB3Vec3(Scale);
             Out.Shapes.Add(Shape);
             Out.Geometry.Shape = DMC->Shape;
-        }
-        else if (const STerrainColliderComponent* TC = Registry.TryGet<STerrainColliderComponent>(Entity))
-        {
-            bColliderIsTrigger = TC->bIsTrigger;
-            ResolvedMaterial = TC->PhysicsMaterial.Get();
-
-            const STerrainComponent* Terrain = Registry.TryGet<ECS::Read<STerrainComponent>>(Entity);
-            if (Terrain == nullptr || Terrain->Heightmap.IsEmpty())
-            {
-                return EBodyBuildStatus::Defer;
-            }
-
-            const float TerrainReach = Math::Max(Math::Abs(Terrain->TileWorldSize), Math::Abs(Terrain->MaxHeight));
-            if (!(TerrainReach <= Box3DUtils::MaxSafeCoordinate))
-            {
-                LOG_ERROR("Terrain on Entity {} spans {} units, past the physics limit, so it has no collision", Entity.Value, TerrainReach);
-                return EBodyBuildStatus::Error;
-            }
-
-            Out.Geometry.HeightField.Reset(BuildTerrainHeightField(*Terrain));
-            if (!Out.Geometry.HeightField)
-            {
-                LOG_ERROR("Failed to create TerrainCollider shape for Entity: {}", (Entity).Value);
-                return EBodyBuildStatus::Error;
-            }
-
-            FPendingShape Shape;
-            Shape.Type = b3_heightShape;
-            Shape.HeightField = Out.Geometry.HeightField.Get();
-            // Box3D indexes the grid from a corner, so it is recentered onto the tile.
-            Shape.Transform.p = b3Vec3{ Terrain->TileWorldSize * -0.5f, 0.0f, Terrain->TileWorldSize * -0.5f };
-            Out.Shapes.Add(Shape);
-            bMustBeStatic = true;
         }
         else
         {
@@ -397,12 +372,14 @@ namespace Lumina::Physics
         Out.BodyDef.enableSleep = RigidBody->bAllowSleeping;
         Out.BodyDef.isBullet = RigidBody->bUseContinuousCollision;
 
-        Out.BodyDef.motionLocks.linearX = RigidBody->bLockTranslationX;
-        Out.BodyDef.motionLocks.linearY = RigidBody->bLockTranslationY;
-        Out.BodyDef.motionLocks.linearZ = RigidBody->bLockTranslationZ;
-        Out.BodyDef.motionLocks.angularX = RigidBody->bLockRotationX;
-        Out.BodyDef.motionLocks.angularY = RigidBody->bLockRotationY;
-        Out.BodyDef.motionLocks.angularZ = RigidBody->bLockRotationZ;
+        // Two locked rotation axes leave one to turn about, which a motion lock joint holds, and a single locked axis has no Box3D form.
+        const bool RotationLocks[3] = { RigidBody->bLockRotationX, RigidBody->bLockRotationY, RigidBody->bLockRotationZ };
+        const int32 NumRotationLocks = (int32)RotationLocks[0] + (int32)RotationLocks[1] + (int32)RotationLocks[2];
+        Out.BodyDef.fixedRotation = NumRotationLocks == 3;
+        Out.FreeRotationAxis = NumRotationLocks == 2 ? (!RotationLocks[0] ? 0 : (!RotationLocks[1] ? 1 : 2)) : Constants::kIndexNone;
+        Out.bLockLinear[0] = RigidBody->bLockTranslationX;
+        Out.bLockLinear[1] = RigidBody->bLockTranslationY;
+        Out.bLockLinear[2] = RigidBody->bLockTranslationZ;
 
         Out.ShapeDef = b3DefaultShapeDef();
         Out.ShapeDef.filter = Box3DUtils::MakeShapeFilter(RigidBody->CollisionProfile);
@@ -458,7 +435,10 @@ namespace Lumina::Physics
 
     bool FBox3DPhysicsScene::HasBodyCapacity(uint32 Count)
     {
-        if (GetBodyCount() + Count <= MaxBodies)
+        // Character proxies are left out, since a crowd past the cap would otherwise refuse the ground it walks on.
+        const uint32 Bodies  = GetBodyCount();
+        const uint32 Proxies = Math::Min(Bodies, (uint32)CharacterBodies.Num());
+        if (Bodies - Proxies + Count <= MaxBodies)
         {
             return true;
         }
@@ -473,20 +453,6 @@ namespace Lumina::Physics
     uint32 FBox3DPhysicsScene::CommitRigidBody(ECS::FEntity Entity, FRigidBodyBuildResult& Build)
     {
         LUMINA_PROFILE_SCOPE();
-
-        // b3CreateHeightFieldShape takes no transform and indexes from the body origin, so the height field's local offset is folded into the body.
-        for (const FPendingShape& Shape : Build.Shapes)
-        {
-            if (Shape.Type != b3_heightShape || b3LengthSquared(Shape.Transform.p) <= 0.0f)
-            {
-                continue;
-            }
-
-            const b3Vec3 WorldOffset = b3RotateVector(Build.BodyDef.rotation, Shape.Transform.p);
-            Build.BodyDef.position = b3Add(Build.BodyDef.position, WorldOffset);
-            Build.LastBodyPosition = Box3DUtils::FromB3Vec3(Build.BodyDef.position);
-            break;
-        }
 
         if (!HasBodyCapacity(1))
         {
@@ -529,9 +495,6 @@ namespace Lumina::Physics
                 case b3_meshShape:
                     b3CreateMeshShape(BodyId, &Build.ShapeDef, Shape.Mesh, Shape.Scale);
                     break;
-                case b3_heightShape:
-                    b3CreateHeightFieldShape(BodyId, &Build.ShapeDef, Shape.HeightField);
-                    break;
                 default:
                     break;
             }
@@ -569,16 +532,26 @@ namespace Lumina::Physics
             b3Body_SetMassData(BodyId, MassData);
         }
 
+        const bool bLocksMotion = Build.bLockLinear[0] || Build.bLockLinear[1] || Build.bLockLinear[2] || Build.FreeRotationAxis != Constants::kIndexNone;
+        if (Build.BodyDef.type == b3_dynamicBody && bLocksMotion)
+        {
+            LockBodyMotion(BodyId, Build);
+        }
+
         StoreBodyMaterial(Handle, Build);
         AdoptBodyGeometry(Handle, Build);
 
+        if (World->GetEntityRegistry().IsDisabled(Entity))
+        {
+            b3Body_Disable(BodyId);
+        }
         return Handle;
     }
 
     void FBox3DPhysicsScene::AdoptBodyGeometry(uint32 Handle, FRigidBodyBuildResult& Build)
     {
         Build.OwnedHulls.Reset();
-        if (Build.Geometry.Mesh || Build.Geometry.HeightField || Build.Geometry.Shape)
+        if (Build.Geometry.Mesh || Build.Geometry.Shape)
         {
             BodyGeometry.Add(Handle, Move(Build.Geometry));
         }
@@ -642,7 +615,7 @@ namespace Lumina::Physics
         Shape->bConvex = Cook.bConvex;
         if (Cook.bConvex)
         {
-            Shape->Hull.Reset(b3CreateHull(Points, (int32)VertexCount, B3_MAX_HULL_VERTICES));
+            Shape->Hull.Reset(Box3DUtils::CreateHull(Points, (int32)VertexCount));
         }
         else
         {

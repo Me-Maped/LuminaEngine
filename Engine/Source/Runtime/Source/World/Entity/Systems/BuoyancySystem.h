@@ -1,5 +1,7 @@
 #pragma once
 
+#include "World/Entity/Components/EntityTags.h"
+
 #include "EntitySystem.h"
 #include "Core/Object/ObjectMacros.h"
 #include "World/Entity/Components/BuoyancyComponent.h"
@@ -22,7 +24,7 @@ namespace Lumina
 
     private:
 
-        ECS::TQuery<ECS::Read<SWaterComponent>, ECS::Read<STransformComponent>> Waters;
+        ECS::TQuery<ECS::Read<SWaterComponent>, ECS::Read<SGlobalTransformComponent>> Waters;
         ECS::TQuery<ECS::Read<SBuoyancyComponent>, ECS::Read<SRigidBodyComponent>> Floaters;
     };
 }

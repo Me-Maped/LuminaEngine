@@ -7,6 +7,9 @@ namespace Lumina
     {
         TAtomic<uint32> GReflectionProbeRebakeRequests{0};
 
+        // Frames with no material, mesh or pipeline still finishing before a bake that caught one in flight is retaken.
+        constexpr uint32 kProbeContentSettleFrames = 30u;
+
         FAutoConsoleCommand GCmdRebakeReflectionProbes(
             "r.ReflectionProbes.Rebake",
             "Recapture every reflection probe. Needed after moving world geometry, which does not itself "
@@ -22,9 +25,23 @@ namespace Lumina
             return HashExtractValue(Spline.bClosedLoop, Key);
         }
 
-        uint64 ProbeInputKey(const SReflectionProbeComponent& Probe, const FTransform& World)
+        uint64 ProbeInputKey(const SReflectionProbeComponent& Probe, const FTransform& World, EReflectionQuality Quality)
         {
-            return HashExtractValue(World, HashExtractValue(Probe, 0));
+            return HashExtractValue(Quality, HashExtractValue(World, HashExtractValue(Probe, 0)));
+        }
+
+        // Each quality step doubles the face size, and High keeps the probe's own resolution.
+        uint32 ScaleProbeFaceSize(uint32 FaceSize, EReflectionQuality Quality, uint32 MinSize, uint32 MaxSize)
+        {
+            const int32 Steps = (int32)Quality - (int32)EReflectionQuality::High;
+            const uint32 Scaled = Steps >= 0 ? FaceSize << Steps : FaceSize >> -Steps;
+            return Math::Clamp(Scaled, MinSize, MaxSize);
+        }
+
+        // R11G11B10 at four bytes a texel, six faces per probe, and a third more for the mip chain.
+        uint64 ProbeArrayBytes(uint32 FaceSize, uint32 NumProbes)
+        {
+            return (uint64)FaceSize * FaceSize * 6u * NumProbes * 4u * 4u / 3u;
         }
 
         bool MatrixNearlyEqual(const FMatrix4& A, const FMatrix4& B, float Epsilon)
@@ -53,7 +70,7 @@ namespace Lumina
         LUMINA_PROFILE_SCOPE();
         const bool bDataMayHaveChanged = PoolMayHaveChanged(Registry, ECS::GetComponentTypeID<SSplineComponent>(), SplinePoolWatch);
 
-        auto SplineView = Registry.View<ECS::Read<SSplineComponent>, ECS::Read<STransformComponent>, ECS::Without<SDisabledTag>>();
+        auto SplineView = Registry.View<ECS::Read<SSplineComponent>, ECS::Read<SGlobalTransformComponent>, ECS::Without<SDisabledTag>>();
         Jobs::Spawn(Jobs::EJobPriority::Normal, ExtractLatch, [this, &Frame, SplineView, bDataMayHaveChanged]
         {
             ExtractSplines(Frame, SplineView, bDataMayHaveChanged);
@@ -73,7 +90,7 @@ namespace Lumina
         Points.Reset();
         Samples.Reset();
 
-        SplineView.ForEach([&](ECS::FEntity Entity, const SSplineComponent& Spline, const STransformComponent& Transform)
+        SplineView.ForEach([&](ECS::FEntity Entity, const SSplineComponent& Spline, const SGlobalTransformComponent& Transform)
         {
             // The opt-in is the whole point, since pure authoring data must cost no upload.
             if (!Spline.bSendToGPU || Spline.Points.IsEmpty())
@@ -86,10 +103,10 @@ namespace Lumina
 
             // A pool nothing wrote cannot hold new points, so only a possible write pays for hashing them.
             const uint64 DataKey = (bDataMayHaveChanged || !Cache.bValid) ? SplineDataKey(Spline) : Cache.DataKey;
-            const uint64 Key     = HashExtractValue(Transform.GetWorldTransformCached(), DataKey);
+            const uint64 Key     = HashExtractValue(Transform.Transform, DataKey);
             if (!Cache.bValid || Cache.Key != Key)
             {
-                BuildSplineCache(Cache, Entity, Spline, Transform.GetWorldMatrixCached());
+                BuildSplineCache(Cache, Entity, Spline, Transform.GetMatrix());
                 Cache.Key    = Key;
                 Cache.bValid = true;
             }
@@ -153,7 +170,7 @@ namespace Lumina
         }
     }
 
-    FDefaultSceneRenderer::FProbeSortEntry FDefaultSceneRenderer::MakeProbeSortEntry(const SReflectionProbeComponent& Probe, const FMatrix4& WorldMatrix)
+    FDefaultSceneRenderer::FProbeSortEntry FDefaultSceneRenderer::MakeProbeSortEntry(const SReflectionProbeComponent& Probe, const FMatrix4& WorldMatrix, uint32 CaptureFaceSize)
     {
         const FVector3 Extent = (Probe.Shape == EReflectionProbeShape::Sphere)
                                     ? FVector3(Math::Max(Probe.Extent.x, 0.001f))
@@ -174,10 +191,11 @@ namespace Lumina
         Entry.Capture.Position      = CaptureWorld;
         Entry.Capture.NearPlane     = Math::Max(Probe.CaptureNearPlane, 0.001f);
         Entry.Capture.FarPlane      = Math::Max(Probe.CaptureFarPlane, Entry.Capture.NearPlane + 1.0f);
-        Entry.Capture.FaceSize      = GetReflectionProbeFaceSize(Probe.Resolution);
+        Entry.Capture.FaceSize      = CaptureFaceSize;
         Entry.Capture.bAlwaysUpdate = (Probe.UpdateMode == EReflectionProbeUpdateMode::Always);
         Entry.Capture.bClearToColor = (Probe.ClearMode == EReflectionProbeClearMode::SolidColor);
         Entry.Capture.ClearColor    = Probe.BackgroundColor;
+        Entry.Capture.LayerMask     = Probe.CaptureLayers.Bits;
 
         Entry.Priority = Probe.Priority;
         return Entry;
@@ -189,11 +207,12 @@ namespace Lumina
 
         ProbeSortScratch.Reset();
 
-        auto ProbeView = Registry.View<ECS::Read<SReflectionProbeComponent>, ECS::Read<STransformComponent>, ECS::Without<SDisabledTag>>();
+        auto ProbeView = Registry.View<ECS::Read<SReflectionProbeComponent>, ECS::Read<SGlobalTransformComponent>, ECS::Without<SDisabledTag>>();
 
         bool  bChanged = false;
         int32 Visited  = 0;
-        ProbeView.ForEach([&](ECS::FEntity Entity, const SReflectionProbeComponent& Probe, const STransformComponent& Transform)
+        const EReflectionQuality Quality = GetDefault<CRendererSettings>()->ReflectionQuality;
+        ProbeView.ForEach([&](ECS::FEntity Entity, const SReflectionProbeComponent& Probe, const SGlobalTransformComponent& Transform)
         {
             if (!Probe.bEnabled)
             {
@@ -210,11 +229,12 @@ namespace Lumina
             Cache.SeenSerial = ExtractSerial;
 
             // Computed rather than cached, since probes extract before this frame's transforms resolve.
-            const FTransform WorldTransform = Transform.GetWorldTransform();
-            const uint64     Key   = ProbeInputKey(Probe, WorldTransform);
+            const FTransform WorldTransform = Transform.Transform;
+            const uint64     Key   = ProbeInputKey(Probe, WorldTransform, Quality);
             if (!Cache.bValid || Cache.Key != Key)
             {
-                Cache.Entry  = MakeProbeSortEntry(Probe, WorldTransform.GetMatrix());
+                const uint32 FaceSize = ScaleProbeFaceSize(GetReflectionProbeFaceSize(Probe.Resolution), Quality, MinProbeFaceSize, MaxProbeFaceSize);
+                Cache.Entry  = MakeProbeSortEntry(Probe, WorldTransform.GetMatrix(), FaceSize);
                 Cache.Key    = Key;
                 Cache.bValid = true;
                 bChanged     = true;
@@ -274,6 +294,7 @@ namespace Lumina
 
             DiffReflectionProbesAgainstBake(Frame);
         }
+        SizeReflectionProbeArray(Frame);
 
         const uint32 RebakeRequests = GReflectionProbeRebakeRequests.load(std::memory_order_relaxed);
         if (RebakeRequests != LastSeenRebakeRequest)
@@ -283,6 +304,26 @@ namespace Lumina
         }
 
         BakedProbeMask |= CompletedProbeBakes.exchange(0, std::memory_order_acq_rel);
+
+        // A bake taken while materials or pipelines were still compiling captured stand-ins, so Once probes retake it after loading goes quiet.
+        const uint32 ContentGeneration = FMeshResolveCache::Get().GetTableGeneration();
+        if (ContentGeneration != ProbeObservedGeneration || bProbeBakeFellBack.exchange(false, std::memory_order_acq_rel))
+        {
+            ProbeObservedGeneration = ContentGeneration;
+            ProbeQuietFrames        = 0;
+            bProbeContentStale      = true;
+        }
+        else if (bProbeContentStale && ++ProbeQuietFrames >= kProbeContentSettleFrames && PendingProbeBakes.IsEmpty())
+        {
+            bProbeContentStale = false;
+            for (int32 i = 0; i < Probes.Num(); ++i)
+            {
+                if (!Captures[i].bAlwaysUpdate)
+                {
+                    PendingProbeBakes.Add(i);
+                }
+            }
+        }
 
         if (Frame.ReflectionProbes.bNeedsRebake)
         {
@@ -306,6 +347,40 @@ namespace Lumina
         ScheduleReflectionProbeBake(Frame);
     }
 
+    void FDefaultSceneRenderer::SizeReflectionProbeArray(FFrameData& Frame)
+    {
+        using namespace SceneRendererExtractProbesInternal;
+
+        auto& Bake = Frame.ReflectionProbes;
+        uint32 FaceSize = MinProbeFaceSize;
+        for (const FReflectionProbeCapture& Capture : Bake.Captures)
+        {
+            FaceSize = Math::Max(FaceSize, Capture.FaceSize);
+        }
+
+        // A power of two, so growing the set rarely reallocates and rebakes the whole array, while one probe pays for one slice.
+        uint32 NumProbes = 1;
+        while (NumProbes < (uint32)Bake.Captures.Num() && NumProbes < MaxReflectionProbes)
+        {
+            NumProbes <<= 1;
+        }
+        while (FaceSize > MinProbeFaceSize && ProbeArrayBytes(FaceSize, NumProbes) > ProbeArrayBudgetBytes)
+        {
+            FaceSize >>= 1;
+        }
+
+        Bake.ArrayFaceSize = FaceSize;
+        Bake.ArrayProbes   = NumProbes;
+        if (FaceSize != RequestedProbeArrayFaceSize || NumProbes != RequestedProbeArrayProbes)
+        {
+            RequestedProbeArrayFaceSize = FaceSize;
+            RequestedProbeArrayProbes   = NumProbes;
+            // A new array starts black, so every probe bakes again into it.
+            Bake.bNeedsRebake   = true;
+            Bake.bLayoutChanged = true;
+        }
+    }
+
     void FDefaultSceneRenderer::DiffReflectionProbesAgainstBake(FFrameData& Frame)
     {
         using namespace SceneRendererExtractProbesInternal;
@@ -327,7 +402,8 @@ namespace Lumina
                 || Math::Abs(Probes[i].CapturePosition.z - LastExtractedProbes[i].CapturePosition.z) > ProbeEpsilon
                 || (Captures[i].FaceSize  != LastExtractedCaptures[i].FaceSize)
                 || (Captures[i].NearPlane != LastExtractedCaptures[i].NearPlane)
-                || (Captures[i].FarPlane  != LastExtractedCaptures[i].FarPlane);
+                || (Captures[i].FarPlane  != LastExtractedCaptures[i].FarPlane)
+                || (Captures[i].LayerMask != LastExtractedCaptures[i].LayerMask);
         }
 
         if (bContentChanged)

@@ -37,7 +37,7 @@ namespace Lumina
         FTerrainDirty Dirties[8];
         int32 NumTerrains = 0;
 
-        Terrains.ForEach([&](ECS::FEntity Entity, const STerrainComponent& Terrain, const STransformComponent& Transform)
+        Terrains.ForEach([&](ECS::FEntity Entity, const STerrainComponent& Terrain, const SGlobalTransformComponent& Transform)
         {
             const FIntVector2 Min = Terrain.CPUState.FoliageDirtyMin;
             const FIntVector2 Max = Terrain.CPUState.FoliageDirtyMax;
@@ -49,7 +49,7 @@ namespace Lumina
             FTerrainDirty& D = Dirties[NumTerrains++];
             D.Entity  = Entity;
             D.Terrain = &Terrain;
-            D.Origin  = Transform.GetWorldLocation();
+            D.Origin  = Transform.Transform.GetLocation();
 
             if (Terrain.Resolution > 1)
             {
@@ -76,7 +76,8 @@ namespace Lumina
             {
                 return;
             }
-            SFoliageComponent& Foliage = FoliageMut.GetMut();
+            // Stamped below only when an instance really moved, so a still field never reads as Changed.
+            SFoliageComponent& Foliage = FoliageMut.BypassChangeDetection();
 
             // Each instance reads the shared terrains and writes only its own Position.y.
             std::atomic<bool> bMovedAny{ false };
@@ -129,8 +130,7 @@ namespace Lumina
             if (bMovedAny.load(std::memory_order_relaxed))
             {
                 Foliage.MarkInstancesChanged();
-
-                DirtyTracker->Mark(Entity, EPrimitiveSource::Foliage, EPrimitiveDirty::Data);
+                (void)FoliageMut.GetMut();
             }
         });
 

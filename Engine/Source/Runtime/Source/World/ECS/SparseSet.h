@@ -5,6 +5,8 @@
 #include "Signal.h"
 #include "Containers/Vector.h"
 #include "Memory/Memory.h"
+#include "Core/Math/SIMD/VInt8.h"
+#include <bit>
 
 namespace Lumina::ECS
 {
@@ -86,6 +88,10 @@ namespace Lumina::ECS
                           : Packed + static_cast<size_t>(DenseIndex) * ElementSize;
         }
     };
+
+    // Bevy's MAX_CHANGE_AGE and CHECK_TICK_THRESHOLD, sized so the oldest stamp between checks stays under 2^31.
+    inline constexpr uint32 kMaxChangeAge = 1u << 30;
+    inline constexpr uint32 kChangeTickCheckInterval = 1u << 28;
 
     // One component pool, entity mapping and payload together. No virtuals, so nothing here dispatches.
     class FSparseSet
@@ -262,8 +268,128 @@ namespace Lumina::ECS
 
         RUNTIME_API void StampAllChanges(uint32 Tick);
 
-        // Wrap-safe, so a stamp from before a counter wrap reads as changed rather than as old.
+        // The newest stamp anywhere in the pool, so a reader skips the whole pool when nothing landed since it last looked.
+        NODISCARD FORCEINLINE uint32 GetLastStampTick() const { return LastStampTick.load(std::memory_order_relaxed); }
+        NODISCARD FORCEINLINE bool HasAnyChangeSince(uint32 Since) const { return bTrackChanges && IsNewerTick(GetLastStampTick(), ClampSince(Since)); }
+
+        // Each live row in [Begin, End) stamped after Since, as Func(Entity, DenseIndex), in dense order. Undefined on an untracked pool.
+        template<typename TFunc>
+        void ForEachChangedSince(uint32 Since, TFunc&& Func, uint32 Begin = 0, uint32 End = Constants::kIndexNoneU32) const
+        {
+            Since = ClampSince(Since);
+            if (!HasAnyChangeSince(Since))
+            {
+                return;
+            }
+            const uint32* Ticks = ChangeTicks.GetData();
+            const FEntity* Rows = Dense.GetData();
+            const uint32 NumRows = End < static_cast<uint32>(Dense.Num()) ? End : static_cast<uint32>(Dense.Num());
+            uint32 Row = Begin;
+            for (; Row + SIMD::VInt8::Width <= NumRows; Row += SIMD::VInt8::Width)
+            {
+                uint32 Lanes = NewerTickLanes(Ticks + Row, Since);
+                // A block that all changed walks in order, cheaper than peeling one lane bit at a time.
+                if (Lanes == kAllTickLanes)
+                {
+                    for (uint32 Lane = Row; Lane < Row + SIMD::VInt8::Width; ++Lane)
+                    {
+                        if (!Rows[Lane].IsTombstone())
+                        {
+                            Func(Rows[Lane], Lane);
+                        }
+                    }
+                    continue;
+                }
+                for (; Lanes != 0; Lanes &= Lanes - 1)
+                {
+                    const uint32 Lane = Row + static_cast<uint32>(std::countr_zero(Lanes));
+                    if (!Rows[Lane].IsTombstone())
+                    {
+                        Func(Rows[Lane], Lane);
+                    }
+                }
+            }
+            for (; Row < NumRows; ++Row)
+            {
+                if (IsNewerTick(Ticks[Row], Since) && !Rows[Row].IsTombstone())
+                {
+                    Func(Rows[Row], Row);
+                }
+            }
+        }
+
+        // Every live row stamped after Since, once each and in dense order, gathered across workers for a large pool. A reader keeps its own Since, as a Bevy system keeps its last run.
+        RUNTIME_API void CollectChangedSince(uint32 Since, TVector<FEntity>& Out) const;
+
+        // Whether more than Limit rows were stamped after Since, destroyed ones included, stopping once that is known.
+        NODISCARD bool HasMoreChangesSince(uint32 Since, uint32 Limit) const
+        {
+            Since = ClampSince(Since);
+            if (!HasAnyChangeSince(Since))
+            {
+                return false;
+            }
+            const uint32* Ticks = ChangeTicks.GetData();
+            const uint32 NumRows = static_cast<uint32>(Dense.Num());
+            uint32 Count = 0;
+            uint32 Row = 0;
+            for (; Row + SIMD::VInt8::Width <= NumRows; Row += SIMD::VInt8::Width)
+            {
+                Count += static_cast<uint32>(std::popcount(NewerTickLanes(Ticks + Row, Since)));
+                if (Count > Limit)
+                {
+                    return true;
+                }
+            }
+            for (; Row < NumRows; ++Row)
+            {
+                Count += IsNewerTick(Ticks[Row], Since) ? 1u : 0u;
+            }
+            return Count > Limit;
+        }
+
+        // Exact while both ticks are within 2^31 of now, which CheckChangeTicks and ClampSince keep true.
         NODISCARD static constexpr bool IsNewerTick(uint32 Stamp, uint32 Since) { return static_cast<int32>(Stamp - Since) > 0; }
+
+        static constexpr uint32 kAllTickLanes = (1u << SIMD::VInt8::Width) - 1u;
+
+        // IsNewerTick over eight consecutive ticks, one bit per lane.
+        NODISCARD static FORCEINLINE uint32 NewerTickLanes(const uint32* Ticks, uint32 Since)
+        {
+            const SIMD::VInt8 Age = SIMD::VInt8::Load(reinterpret_cast<const int32*>(Ticks)) - SIMD::VInt8::Broadcast(static_cast<int32>(Since));
+            return static_cast<uint32>(SIMD::MoveMask(SIMD::CmpGt(Age, SIMD::VInt8::Zero())));
+        }
+
+        // Bevy's clamp on a tick older than MAX_CHANGE_AGE, so a long-idle reader or row still orders against the present.
+        NODISCARD static constexpr uint32 ClampChangeTick(uint32 Tick, uint32 Now) { return Now - Tick > kMaxChangeAge ? Now - kMaxChangeAge : Tick; }
+
+        // What a raw tick compare must test against, since the reader holding Since may not have run for a very long time.
+        NODISCARD FORCEINLINE uint32 ClampSince(uint32 Since) const { return ClampChangeTick(Since, ChangeClock->load(std::memory_order_relaxed)); }
+
+        // Bevy's check_change_ticks for this pool, pulling every stamp older than kMaxChangeAge up to the oldest age still ordered.
+        RUNTIME_API void CheckChangeTicks(uint32 Now);
+
+        // Bevy's RemovedComponents, every entity a tracked pool lost after Since; one removed and added again is reported here and still held.
+        template<typename TFunc>
+        void ForEachRemovedSince(uint32 Since, TFunc&& Func) const
+        {
+            Since = ClampSince(Since);
+            for (const FRemoval& Removal : Removals)
+            {
+                if (IsNewerTick(Removal.Tick, Since))
+                {
+                    Func(Removal.Entity);
+                }
+            }
+        }
+
+        NODISCARD FORCEINLINE bool HasRemovalsSince(uint32 Since) const { return !Removals.IsEmpty() && IsNewerTick(Removals.Last().Tick, ClampSince(Since)); }
+
+        // True when a removal after Since already rotated out, so a reader that skipped frames rescans rather than keep what is gone.
+        NODISCARD FORCEINLINE bool HasDroppedRemovalsSince(uint32 Since) const { return bDroppedRemovals && IsNewerTick(DroppedRemovalTick, ClampSince(Since)); }
+
+        // Keeps the removals of this frame and the one before, as Bevy's double-buffered removal messages do. Main thread, at frame end.
+        RUNTIME_API void RotateRemovals();
 
         // Always true for a held element of an untracked pool, so a reader that never enabled tracking stays correct.
         NODISCARD FORCEINLINE bool HasChangedSince(FEntity Entity, uint32 Since) const { return HasTickSince(ChangeTicks, Entity, Since); }
@@ -283,7 +409,7 @@ namespace Lumina::ECS
         NODISCARD FORCEINLINE bool HasTickSince(const TVector<uint32>& Ticks, FEntity Entity, uint32 Since) const
         {
             const uint32 DenseIndex = FindLiveDense(Entity);
-            return DenseIndex != InvalidDenseIndex && (!bTrackChanges || IsNewerTick(Ticks[static_cast<int32>(DenseIndex)], Since));
+            return DenseIndex != InvalidDenseIndex && (!bTrackChanges || IsNewerTick(Ticks[static_cast<int32>(DenseIndex)], ClampSince(Since)));
         }
 
         // Process-wide, so stamps stay comparable across a registry swap.
@@ -435,6 +561,9 @@ namespace Lumina::ECS
         // Lives on the pool rather than beside it, so a type-erased write fires the same hooks a typed one does.
         FComponentSignals Signals;
 
+        // Set the first time a requirement inserts this type, after which an explicit add of it takes over rather than conflicts.
+        bool bInsertedByRequirement = false;
+
     private:
 
         friend class FRegistry;
@@ -443,7 +572,13 @@ namespace Lumina::ECS
 
         RUNTIME_API uint32 AllocateSlotSlow(FEntity Entity);
 
-        RUNTIME_API void StampChange(uint32 DenseIndex);
+        // Inline, since a write to a tracked pool stamps on every mutable access.
+        FORCEINLINE void StampChange(uint32 DenseIndex)
+        {
+            const uint32 Tick = ChangeClock->load(std::memory_order_relaxed);
+            SetChangeTickAt(DenseIndex, Tick);
+            NoteStampTick(Tick);
+        }
 
         // Exchanges two live elements with their entities, sparse slots and ticks.
         RUNTIME_API void SwapDenseSlots(uint32 A, uint32 B);
@@ -482,6 +617,7 @@ namespace Lumina::ECS
 
         uint32* LayoutEpoch = nullptr;
         std::atomic<uint32>* LayoutGeneration = nullptr;
+        const std::atomic<uint32>* ChangeClock = nullptr;
 
         // Starts in a range of its own per pool, so a swapped-in pool never repeats an epoch a reader cached.
         std::atomic<uint64> WriteEpoch{ 0 };
@@ -497,6 +633,18 @@ namespace Lumina::ECS
         // Empty unless bTrackChanges, and then always as long as Dense.
         TVector<uint32> ChangeTicks;
         TVector<uint32> AddedTicks;
+
+        struct FRemoval
+        {
+            FEntity Entity;
+            uint32  Tick = 0;
+        };
+
+        // Oldest first, so the frame rotation drops a prefix; empty unless bTrackChanges.
+        TVector<FRemoval> Removals;
+        int32 RemovalsBeforeThisFrame = 0;
+        uint32 DroppedRemovalTick = 0;
+        bool bDroppedRemovals = false;
 
         // One growing block for a packed pool. Null when the pool is paged or holds a tag.
         uint8* PackedData = nullptr;
@@ -523,6 +671,18 @@ namespace Lumina::ECS
         uint32 FreeDenseHead = InvalidDenseIndex;
 
         FOwningGroup* OwningGroup = nullptr;
+    };
+    // A reader's last run, as a Bevy system keeps one. Advance returns the tick to test stamps against and moves past every stamp made so far.
+    struct FChangeCursor
+    {
+        uint32 LastRun = 0;
+
+        uint32 Advance()
+        {
+            const uint32 Since = LastRun;
+            LastRun = FSparseSet::AdvanceChangeTick();
+            return Since;
+        }
     };
 }
 

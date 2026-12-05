@@ -19,6 +19,14 @@ namespace Lumina
 
         // Koschmieder extinction ln(50)/V, where contrast falls to 2%.
         constexpr float FogContrastThreshold = 3.912f;
+
+        // Bands that widen with height, so climbing a hill keeps the IBL while a flight rebakes it every few hundred meters.
+        float IBLAltitudeBand(float CameraY)
+        {
+            constexpr float BandBase = 200.0f;
+            constexpr float BandsPerDoubling = 4.0f;
+            return std::floor(std::log2(1.0f + Math::Max(CameraY, 0.0f) / BandBase) * BandsPerDoubling);
+        }
     }
 
     const SEnvironmentComponent* FDefaultSceneRenderer::ExtractEnvironment(ECS::FRegistry& Registry, FFrameData& Frame)
@@ -40,9 +48,16 @@ namespace Lumina
         Frame.Volumetrics.bIBLDirty                = false;
         Frame.Volumetrics.bIBLConvolutionDirty     = false;
 
-        EnvironmentView.ForEach([&bHasEnvironment, &Frame, &EnvironmentParams, &ActiveEnv] (const SEnvironmentComponent& Env)
+        EnvironmentView.ForEach([&bHasEnvironment, &Frame, &EnvironmentParams, &ActiveEnv] (const SEnvironmentComponent& Source)
         {
-            ActiveEnv = &Env;
+            ActiveEnv = &Source;
+
+            // The storm look is the renderer's own copy, so the level's component never changes under the weather.
+            SEnvironmentComponent Env = Source;
+            if (Frame.Weather.bActive)
+            {
+                Frame.Weather.State.Params.Environment.ApplyTo(Env);
+            }
 
             // bRenderSky gates the sky pass; ambient/skylight still flow when off (indoor scenes).
             bHasEnvironment = Env.bRenderSky;
@@ -88,6 +103,10 @@ namespace Lumina
                                                         Env.bMoonOpposeSun ? 1.0f : 0.0f);
             EnvironmentParams.MoonDirection = FVector4(Env.MoonDirection, 0.0f);
             EnvironmentParams.GalaxyParams  = FVector4(Env.GalaxyIntensity, Env.GalaxyTilt, 0.0f, 0.0f);
+            EnvironmentParams.AtmosphereParams = FVector4(Math::Max(Env.AerosolDensity, 0.0f),
+                                                          Env.MoonPhase - std::floor(Env.MoonPhase),
+                                                          (float)SKY_SOLAR_ILLUMINANCE * Frame.Volumetrics.MoonlitSkyRatio,
+                                                          IBLAltitudeBand(Frame.ViewVolume.GetViewPosition().y));
 
             const float HDRIYaw = Math::Radians(Env.HDRIRotation);
             EnvironmentParams.HDRIParams    = FVector4(Math::Max(Env.HDRIIntensity, 0.0f),
@@ -158,7 +177,7 @@ namespace Lumina
     void FDefaultSceneRenderer::ScheduleFogExtract(ECS::FRegistry& Registry, FFrameData& Frame)
     {
         LUMINA_PROFILE_SCOPE();
-        auto Transforms    = Registry.GetStorage<STransformComponent>();
+        auto Transforms    = Registry.GetStorage<SGlobalTransformComponent>();
         auto CloudView     = Registry.View<ECS::Read<SCloudComponent>, ECS::Without<SDisabledTag>>();
         auto FogView       = Registry.View<ECS::Read<SExponentialHeightFogComponent>, ECS::Without<SDisabledTag>>();
         auto FogVolumeView = Registry.View<ECS::Read<SLocalFogVolumeComponent>, ECS::Without<SDisabledTag>>();
@@ -200,9 +219,9 @@ namespace Lumina
             const float FogDensity = FogContrastThreshold / Math::Max(Fog.FogVisibilityDistance, 1.0f);
 
             float BaseHeight = Fog.FogBaseHeight;
-            if (const STransformComponent* Transform = Transforms.TryGet(Entity))
+            if (const SGlobalTransformComponent* Transform = Transforms.TryRead(Entity))
             {
-                BaseHeight += Transform->GetWorldLocationCached().y;
+                BaseHeight += Transform->GetLocation().y;
             }
 
             FExponentialHeightFogParams& P = Frame.Volumetrics.FogParams;
@@ -275,7 +294,7 @@ namespace Lumina
             const float Density = FogContrastThreshold / Math::Max(Volume.VisibilityDistance, 1.0f);
 
             FGPUFogVolume& Item = Frame.Volumetrics.FogVolumes.EmplaceGetRef();
-            Item.WorldToVolume = Math::Inverse(Math::Scale(Transforms.Get(Entity).GetWorldMatrixCached(), Extent));
+            Item.WorldToVolume = Math::Inverse(Math::Scale(Transforms.Read(Entity).GetMatrix(), Extent));
             Item.Albedo        = FVector4(Volume.Albedo, Density);
             Item.Emissive      = FVector4(Volume.EmissiveColor * Math::Max(Volume.EmissiveIntensity, 0.0f), 0.0f);
             Item.Params        = FVector4(Volume.bSphere ? 1.0f : 0.0f,

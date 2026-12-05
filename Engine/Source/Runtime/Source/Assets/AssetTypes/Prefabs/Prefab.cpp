@@ -23,6 +23,7 @@
 #include "World/World.h"
 #include "World/WorldManager.h"
 #include "Log/Log.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -31,6 +32,7 @@ namespace Lumina
         /** Component types skipped by the cross-registry copy pass. */
         bool IsNonReplicatedStorage(uint32 ID)
         {
+            if (ECS::FComponentTypeRegistry::Get().GetInfo((ECS::FComponentTypeID)ID).bDerived) return true;
             // Editor-only state must not leak between worlds and prefabs.
             if (ID == ECS::GetComponentTypeID<FSelectedInEditorComponent>()) return true;
             if (ID == ECS::GetComponentTypeID<FHideInSceneOutliner>()) return true;
@@ -47,7 +49,6 @@ namespace Lumina
             // The ledger lives on the instance root and is absent from the prefab, so it must survive every refresh.
             if (ID == ECS::GetComponentTypeID<SPrefabOverrideComponent>()) return true;
             if (ID == ECS::GetComponentTypeID<SRigidBodyComponent>())      return true;
-            if (ID == ECS::GetComponentTypeID<FNeedsTransformUpdate>())    return true;
             if (ID == ECS::GetComponentTypeID<FNeedsPhysicsBodyUpdate>())  return true;
             return false;
         }
@@ -377,20 +378,6 @@ namespace Lumina
             ForEachOwnInstanceNode(Registry, Root, Add);
             return Map;
         }
-
-        // Otherwise freshly spawned entities render at a stale position for one frame.
-        void MarkSubtreeTransformsDirty(ECS::FRegistry& Registry, ECS::FEntity Root)
-        {
-            if (!Registry.IsValid(Root))
-            {
-                return;
-            }
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Root);
-            Registry.GetHierarchy().ForEachDescendant(Root, [&](ECS::FEntity Desc)
-            {
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Desc);
-            });
-        }
     }
 
     bool CPrefab::IsInstanceTrackingComponent(uint32 ID)
@@ -565,15 +552,6 @@ namespace Lumina
         {
             ECS::Utils::RemapEntityReferences(Dest, DestE, OutMap, /*bClearUnmapped*/ true);
         }
-        
-        for (auto& [SrcE, DestE] : OutMap)
-        {
-            if (STransformComponent* DestTransform = Dest.TryGet<STransformComponent>(DestE))
-            {
-                DestTransform->Bind(Dest, DestE);
-                DestTransform->ResetDirtyState();
-            }
-        }
     }
 
     ECS::FEntity CPrefab::Instantiate(CWorld* TargetWorld, const FTransform& OffsetTransform, ECS::FEntity Parent)
@@ -658,7 +636,7 @@ namespace Lumina
 
             if (STransformComponent* RootTransform = WorldRegistry.TryGet<STransformComponent>(WorldRoot))
             {
-                RootTransform->SetLocalTransform(OffsetTransform);
+                RootTransform->SetTransform(OffsetTransform);
             }
             else
             {
@@ -669,9 +647,16 @@ namespace Lumina
             {
                 ECS::Utils::ReparentEntity(WorldRegistry, WorldRoot, Parent);
             }
-            
-            MarkSubtreeTransformsDirty(WorldRegistry, WorldRoot);
         }
+
+        // Placed and parented first, so OnReady sees where the instance landed.
+        TVector<ECS::FEntity> Spawned;
+        Spawned.Reserve(Map.Num());
+        for (const auto& [SrcE, DestE] : Map)
+        {
+            Spawned.Add(DestE);
+        }
+        EntityScripts::AdoptSpawned(WorldRegistry, Spawned);
 
         return WorldRoot;
     }
@@ -679,10 +664,10 @@ namespace Lumina
     void CPrefab::CapturePreCommitState()
     {
         ClearPreCommitState();
-        Registry.View<SPrefabComponent, STransformComponent>().ForEach(
+        Registry.View<SPrefabComponent, ECS::Read<STransformComponent>>().ForEach(
             [&](ECS::FEntity, const SPrefabComponent& Node, const STransformComponent& Transform)
         {
-            PreCommitTransforms[Node.StableID] = Transform.LocalTransform;
+            PreCommitTransforms[Node.StableID] = Transform.Transform;
         });
         Registry.View<SPrefabComponent, SEntityScriptComponent>().ForEach(
             [&](ECS::FEntity, const SPrefabComponent& Node, const SEntityScriptComponent& Scripts)
@@ -776,15 +761,15 @@ namespace Lumina
             {
                 continue;
             }
-            const STransformComponent* Authored = Registry.TryGet<STransformComponent>(*PrefabIt);
-            const STransformComponent* Placed = WorldRegistry.TryGet<STransformComponent>(WorldE);
+            const STransformComponent* Authored = Registry.TryGet<ECS::Read<STransformComponent>>(*PrefabIt);
+            const STransformComponent* Placed = WorldRegistry.TryGet<ECS::Read<STransformComponent>>(WorldE);
             if (Authored == nullptr || Placed == nullptr)
             {
                 continue;
             }
             auto Previous = PreCommitTransforms.Find(StableID);
-            const bool bUntouched = Previous != nullptr && Placed->LocalTransform == (*Previous);
-            if (bUntouched || Placed->LocalTransform == Authored->LocalTransform)
+            const bool bUntouched = Previous != nullptr && Placed->Transform == (*Previous);
+            if (bUntouched || Placed->Transform == Authored->Transform)
             {
                 Followers.Add(WorldE);
             }
@@ -924,7 +909,7 @@ namespace Lumina
         {
             for (const SPrefabPropertyOverride& O : Ledger->PropertyOverrides)
             {
-                OverriddenLeaves[O.EntityStableID][O.ComponentType].Add(O.PropertyPath);
+                OverriddenLeaves[O.EntityStableID][O.ComponentType].Add(PrefabOverride::CanonicalPath(O.ComponentType, O.PropertyPath));
             }
             for (const SPrefabComponentRef& C : Ledger->AddedComponents)
             {
@@ -1030,11 +1015,11 @@ namespace Lumina
                     {
                         // Gizmo moves record no override, so only a child still at the old prefab value follows the edit.
                         auto Previous = PreCommitTransforms.Find(NodeID);
-                        const FTransform& Authored = static_cast<const STransformComponent*>(SrcCompPtr)->LocalTransform;
+                        const FTransform& Authored = static_cast<const STransformComponent*>(SrcCompPtr)->Transform;
                         STransformComponent& Placed = WorldRegistry.Get<STransformComponent>(WorldE);
-                        if (Previous != nullptr && (*Previous) != Authored && Placed.LocalTransform == (*Previous))
+                        if (Previous != nullptr && (*Previous) != Authored && Placed.Transform == (*Previous))
                         {
-                            Placed.SetLocalTransform(Authored);
+                            Placed.SetTransform(Authored);
                         }
                     }
                     continue;
@@ -1217,9 +1202,6 @@ namespace Lumina
         }
 
         WorldRegistry.Get<SPrefabInstanceComponent>(InstanceRoot).AppliedRevision = Revision;
-
-        // Newly added entities + reparented ones need their world matrices recomputed.
-        MarkSubtreeTransformsDirty(WorldRegistry, InstanceRoot);
     }
 
     void CPrefab::RefreshStaleInstances(CWorld* World)
@@ -1550,9 +1532,10 @@ namespace Lumina
         }
 
         // The delta records it separately by StableID, so it is never diffed as component data.
+        // A derived component follows the components it is computed from, so a delta never strips or carries it on its own.
         bool IsStructuralStorage(uint32 ID)
         {
-            return ID == ECS::GetComponentTypeID<SPrefabComponent>();
+            return ID == ECS::GetComponentTypeID<SPrefabComponent>() || ECS::FComponentTypeRegistry::Get().GetInfo((ECS::FComponentTypeID)ID).bDerived;
         }
 
         void RemapAllHandles(ECS::FRegistry& Registry, const THashMap<ECS::FEntity, ECS::FEntity>& Map)
@@ -2358,7 +2341,7 @@ namespace Lumina
                 {
                     if (Override.EntityStableID == Target.NodeID && Override.ComponentType == Target.ComponentType->GetName())
                     {
-                        Paths.Add(Override.PropertyPath);
+                        Paths.Add(PrefabOverride::CanonicalPath(Override.ComponentType, Override.PropertyPath));
                     }
                 }
             }

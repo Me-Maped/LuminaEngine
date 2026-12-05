@@ -93,13 +93,13 @@ namespace Lumina
                 return;
             }
 
-            const STransformComponent* Xform = Transforms.TryGet<STransformComponent>(Entity);
+            const SGlobalTransformComponent* Xform = Transforms.TryGet<SGlobalTransformComponent>(Entity);
             if (Xform == nullptr)
             {
                 return;
             }
 
-            const VTransform World = Xform->GetWorldTransformCached();
+            const VTransform World = Xform->Transform;
             const FVector3 Location = World.GetLocation();
 
             const SMeshComponent* Mesh = StaticMeshes.TryGet<SStaticMeshComponent>(Entity);

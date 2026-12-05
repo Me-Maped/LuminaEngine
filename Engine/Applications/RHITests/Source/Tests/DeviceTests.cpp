@@ -7,7 +7,7 @@ namespace Lumina::RHITests
 {
     RHI_TEST(Device, DeviceInfoIsPopulated)
     {
-        const RHI::FGPUDeviceInfo Info = RHI::GetDeviceInfo();
+        const RHI::FDeviceCaps& Info = RHI::GetDeviceCaps();
         RHI_CHECK(!Info.Name.IsEmpty());
         RHI_CHECK(!Info.APIName.IsEmpty());
         RHI_CHECK(Info.VendorID != 0);
@@ -16,17 +16,13 @@ namespace Lumina::RHITests
     RHI_MESH_TEST(Device, MeshWorkGroupLimitIsUsable)
     {
         // Every meshlet draw folds its grid against this. Zero would silently drop every draw.
-        RHI_CHECK(RHI::GetMaxMeshWorkGroupCount() > 0);
+        RHI_CHECK(RHI::GetDeviceCaps().MaxMeshWorkGroupCount > 0);
     }
 
-    RHI_TEST(Device, ClampCPUWriteSliceFitsBudget)
+    RHI_TEST(Device, CPUWriteSliceCapLeavesRoom)
     {
-        // Asking for more than the BAR heap can hold must come back smaller, not fail and not lie.
-        const uint64 Huge = 64ull * 1024 * 1024 * 1024;
-        const uint64 Clamped = RHI::ClampCPUWriteSlice("RHITests", Huge, RHI::kFramesInFlight);
-
-        RHI_CHECK(Clamped > 0);
-        RHI_CHECK(Clamped <= Huge);
+        // Every CPU-written ring is sized from this, so zero would leave the transient and staging rings empty.
+        RHI_CHECK(RHI::GetCPUWriteSliceCap(RHI::kFramesInFlight) > 0);
     }
 
     RHI_TEST(Device, GlobalHeapExists)

@@ -22,6 +22,9 @@ namespace Lumina
 
         // Republishes the distance field and impostor textures on the same header slot, so cached instances need no new address.
         RUNTIME_API void RefreshTextures(FMeshResource& Resource);
+
+        // Rewrites the header alone, for a setting it carries that needs no new texture.
+        RUNTIME_API void RefreshHeader(FMeshResource& Resource);
     }
 
     REFLECT()
@@ -35,6 +38,7 @@ namespace Lumina
 
         void Serialize(FArchive& Ar) override;
         void PostLoad() override;
+        void PostPropertyChange(FProperty* ChangedProperty) override;
         void OnReferencesReplaced() override;
         void OnDestroy() override;
 
@@ -55,6 +59,9 @@ namespace Lumina
 
         bool HasImpostor() const;
 
+        // The projected diameter this mesh swaps to its impostor under, given the renderer's threshold, so a dense mesh swaps sooner than a sparse one.
+        float GetImpostorTransitionPixels(float BasePixels) const;
+
         // Replaces the baked impostor and publishes it on the live header. Leaves the package clean for the caller to dirty.
         void SetImpostor(FMeshImpostor&& Impostor);
 
@@ -67,6 +74,10 @@ namespace Lumina
 
         FORCEINLINE FMeshResource& GetMeshResource() const { return *MeshResources.get(); }
         FORCEINLINE const FMeshResource* TryGetMeshResource() const { return MeshResources.get(); }
+
+        // A mesh made at runtime has no published resource until its upload lands, which readers must not dereference.
+        FORCEINLINE bool HasPublishedMeshlets() const { return MeshResources != nullptr && !MeshResources->MeshletData.IsEmpty(); }
+        FORCEINLINE const FMeshResource* TryGetNewestMeshResource() const { return PendingMeshResources ? PendingMeshResources.get() : MeshResources.get(); }
 
         // The staged resource while one waits to publish, so an edit builds on the newest geometry.
         FORCEINLINE const FMeshResource& GetNewestMeshResource() const { return PendingMeshResources ? *PendingMeshResources : *MeshResources; }
@@ -116,6 +127,10 @@ namespace Lumina
         // Seeded from the import dialog and applied by the mesh editor's Build Distance Field, so a field changes without the source file.
         PROPERTY(Editable, Category = "Distance Field", DisplayName = "Settings")
         SDistanceFieldBuildSettings DistanceFieldSettings;
+
+        // Views, resolution and coverage take effect on the next bake, and the transition scale at once.
+        PROPERTY(Editable, Category = "Impostor", DisplayName = "Settings")
+        SImpostorSettings ImpostorSettings;
 
         // The file this mesh was last imported from, which Reimport From File opens on, empty for procedural meshes.
         PROPERTY(Hidden)

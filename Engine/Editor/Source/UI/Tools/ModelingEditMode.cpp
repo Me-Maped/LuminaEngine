@@ -4,7 +4,9 @@
 #include <cmath>
 
 #include "Core/Math/Math.h"
+#include "Tools/ComponentVisualizers/ComponentVisualizerContext.h"
 #include "Tools/UI/ImGui/ImGuiX.h"
+#include "Tools/UI/ImGui/ImGuiKeyCapture.h"
 #include "World/ECS/Registry.h"
 #include "World/Entity/Components/CameraComponent.h"
 #include "World/Entity/Components/DynamicMeshComponent.h"
@@ -36,24 +38,9 @@ namespace Lumina
                 return false;
             }
 
-            const float W = Math::Max(ViewportSize.x, 1.0f);
-            const float H = Math::Max(ViewportSize.y, 1.0f);
-
-            const float Sx = (PixelWithinViewport.x / W) * 2.0f - 1.0f;
-            const float Sy = 1.0f - (PixelWithinViewport.y / H) * 2.0f;
-
-            const FViewVolume& View    = Camera.GetViewVolume();
-            const FVector3     Forward = View.GetForwardVector();
-            const FVector3     Up      = View.GetUpVector();
-            const FVector3     Right   = Math::Normalize(Math::Cross(Up, Forward));
-
-            const float AspectRatio = W / H;
-            const float TanHalfFov  = std::tan(Math::Radians(View.GetFOV()) * 0.5f);
-
-            OutOrigin = Camera.GetPosition();
-            OutDir    = Math::Normalize(Forward
-                                      + Right * (Sx * TanHalfFov * AspectRatio)
-                                      + Up    * (Sy * TanHalfFov));
+            FVisualizerView View;
+            View.SetFromCamera(Camera, ImVec2(0.0f, 0.0f), ViewportSize);
+            View.ScreenToRay(PixelWithinViewport, OutOrigin, OutDir);
             return true;
         }
 
@@ -181,9 +168,9 @@ namespace Lumina
         for (auto&& [Entity, Terrain] : Registry.View<STerrainComponent>().Each())
         {
             FVector3 TerrainOrigin(0.0f);
-            if (const STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity))
+            if (const STransformComponent* Transform = Registry.TryGet<ECS::Read<STransformComponent>>(Entity))
             {
-                TerrainOrigin = Transform->GetWorldLocation();
+                TerrainOrigin = World->GetEntityTransform(Entity).GetLocation();
             }
 
             FVector3 Hit;
@@ -200,14 +187,14 @@ namespace Lumina
         }
 
         // Blockout shapes are traced as their own oriented boxes, which is what makes stacking land flush.
-        for (auto&& [Entity, Shape, Transform] : Registry.View<SBlockoutComponent, STransformComponent>().Each())
+        for (auto&& [Entity, Shape, Global] : Registry.View<ECS::Read<SBlockoutComponent>, ECS::Read<SGlobalTransformComponent>>().Each())
         {
             FVector3 LocalMin, LocalMax;
             BlockoutMesh::GetLocalBounds(Shape, LocalMin, LocalMax);
 
             // A camera sitting inside a shape reports distance zero, which would win every trace.
             float Distance = 0.0f;
-            if (RaycastLocalBox(RayOrigin, RayDir, Transform.GetWorldMatrix(), LocalMin, LocalMax, Distance)
+            if (RaycastLocalBox(RayOrigin, RayDir, Global.GetMatrix(), LocalMin, LocalMax, Distance)
                 && Distance > kMinimumTraceDistance && Distance < BestDistance)
             {
                 BestDistance = Distance;
@@ -305,7 +292,7 @@ namespace Lumina
             return;
         }
 
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+        if (ImGuiX::ConsumeKeyPress(ImGuiKey_Escape))
         {
             if (bDragging)
             {

@@ -34,6 +34,7 @@
 #include "Tools/PrimitiveManager/PrimitiveManager.h"
 #include "Tools/UI/ImGui/ImGuiFonts.h"
 #include "Tools/UI/ImGui/ImGuiDragDrop.h"
+#include "Tools/UI/ImGui/ImGuiKeyCapture.h"
 #include "imgui_internal.h"
 #include "Tools/UI/ImGui/ImGuiX.h"
 #include "Tools/UI/ImGui/EditorColors.h"
@@ -69,6 +70,7 @@
 #include "World/Entity/Components/TerrainComponent.h"
 #include "Containers/Algorithm.h"
 #include "Containers/StringFormat.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -1102,6 +1104,7 @@ namespace Lumina
             SocketCtx = FSocketEditContext();
             BuildSocketPickerData(Entity, SocketCtx);
             WorldCtx.World = World.Get();
+            WorldCtx.Entity = SelectedEntities.Num() > 1 ? ECS::NullEntity : Entity;
 
             // Lets a parameter picker on a component list the graph that entity actually runs.
             const SAnimationGraphComponent* AnimGraph = GetSceneRegistry().TryGet<SAnimationGraphComponent>(Entity);
@@ -1136,7 +1139,7 @@ namespace Lumina
             return;
         }
 
-        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<SSkeletalMeshComponent>(Parent))
+        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<ECS::Read<SSkeletalMeshComponent>>(Parent))
         {
             if (CSkeleton* Skeleton = SkeletalUtils::GetSkeletonAsset(*SkeletalMesh))
             {
@@ -1149,7 +1152,7 @@ namespace Lumina
                 Out.Skeleton = Skeleton->GetSkeletonResource();
             }
         }
-        else if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<SStaticMeshComponent>(Parent))
+        else if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<ECS::Read<SStaticMeshComponent>>(Parent))
         {
             if (StaticMesh->StaticMesh.IsValid())
             {
@@ -1171,7 +1174,7 @@ namespace Lumina
         return Copy;
     }
 
-    void FSceneEditorTool::DuplicateAndSelect(TSpan<const ECS::FEntity> Entities, FName Label)
+    TVector<ECS::FEntity> FSceneEditorTool::DuplicateAndSelect(TSpan<const ECS::FEntity> Entities, FName Label)
     {
         BeginCreationTransaction();
 
@@ -1185,7 +1188,7 @@ namespace Lumina
             }
         }
 
-        TInlineVector<ECS::FEntity, 64> Duplicates;
+        TVector<ECS::FEntity> Duplicates;
         for (ECS::FEntity Entity : EditorEntityUtils::GatherHierarchyRoots(GetSceneRegistry().GetHierarchy(), Duplicable))
         {
             const ECS::FEntity New = DuplicateEntityForScene(Entity);
@@ -1198,7 +1201,7 @@ namespace Lumina
         if (Duplicates.IsEmpty())
         {
             AbortTransaction();
-            return;
+            return Duplicates;
         }
 
         // Selecting the copies is what lets a second Ctrl+D, or an Alt drag, move the new ones.
@@ -1210,6 +1213,24 @@ namespace Lumina
         EndTransaction(Label);
         MarkSceneEntitiesDirty();
         OutlinerListView.MarkTreeDirty();
+        return Duplicates;
+    }
+
+    void FSceneEditorTool::BeginGizmoDrag(const TVector<ECS::FEntity>& Dragged)
+    {
+        // Only the dragged transforms, since a whole-registry record serializes the level twice per drag.
+        BeginTransformTransaction(Dragged);
+        bImGuizmoUsedOnce = true;
+    }
+
+    void FSceneEditorTool::EndGizmoDrag()
+    {
+        if (!bImGuizmoUsedOnce)
+        {
+            return;
+        }
+        EndTransaction("Transform");
+        bImGuizmoUsedOnce = false;
     }
 
     bool FSceneEditorTool::HandleAltDragCopy(bool bInputTaken)
@@ -1368,9 +1389,6 @@ namespace Lumina
             return;
         }
 
-        // Fires on every op, not just the commit, so scrubbing a transform field tracks live in the viewport.
-        const bool bTransformEdited = Event.OuterType == STransformComponent::StaticStruct();
-
         // Null for script-defined structs, which carry no compile-time struct ops.
         FStructOps* PeerOps = Event.OuterType->GetStructOps();
 
@@ -1412,12 +1430,6 @@ namespace Lumina
             }
 
             Registry.MarkChangedRaw(WantOps->GetTypeID(), Entity);
-
-            // The same bypass as the focus instance, since the copy above is a raw property store.
-            if (bTransformEdited)
-            {
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
-            }
 
             // A back-to-prefab edit leaves zero divergent leaves, which clears the override record.
             CPrefab::RecaptureComponentOverrides(Registry, Entity, Event.OuterType);
@@ -2046,20 +2058,50 @@ namespace Lumina
         const auto IsRemoved = [&Removed](ECS::FEntity Entity) { return Removed.Contains(Entity); };
         PendingOutlinerAdds.RemoveAll(IsRemoved);
 
-        if (!PendingFolderRemovals.IsEmpty())
+        PrunePendingFolderRemovals();
+        PendingOutlinerRemovals.Reset();
+    }
+
+    void FSceneEditorTool::PrunePendingFolderRemovals()
+    {
+        if (PendingFolderRemovals.IsEmpty())
         {
-            if (SSceneFolderComponent* Folders = GetEditableSceneFolders())
-            {
-                Folders->RemoveEntitiesIf(IsRemoved);
-            }
-            for (ECS::FEntity Entity : PendingFolderRemovals)
-            {
-                EntityFolderCache.Remove(Entity);
-            }
+            return;
         }
 
-        PendingOutlinerRemovals.Reset();
+        if (SSceneFolderComponent* Folders = GetEditableSceneFolders())
+        {
+            THashSet<ECS::FEntity> Removed;
+            Removed.Reserve(PendingFolderRemovals.Num());
+            for (ECS::FEntity Entity : PendingFolderRemovals)
+            {
+                Removed.Add(Entity);
+            }
+            Folders->RemoveEntitiesIf([&Removed](ECS::FEntity Entity) { return Removed.Contains(Entity); });
+        }
+        for (ECS::FEntity Entity : PendingFolderRemovals)
+        {
+            EntityFolderCache.Remove(Entity);
+        }
         PendingFolderRemovals.Reset();
+    }
+
+    void FSceneEditorTool::BeginDestroyTransaction(const TVector<ECS::FEntity>& Doomed)
+    {
+        FEditorTool::BeginDestroyTransaction(Doomed);
+
+        // A deleted entity leaves its folder, so undo has to bring the membership back with it.
+        if (SupportsSceneFolders())
+        {
+            RecordSceneFolderSnapshot();
+        }
+    }
+
+    void FSceneEditorTool::EndTransaction(FName Name)
+    {
+        // Before the commit, so the step's after-image never files an entity the step destroyed.
+        PrunePendingFolderRemovals();
+        FEditorTool::EndTransaction(Name);
     }
 
     void FSceneEditorTool::FlushOutlinerPending()
@@ -2429,7 +2471,6 @@ namespace Lumina
         else
         {
             BeginDestroyTransaction(Contents);
-            RecordSceneFolderSnapshot();
         }
 
         // Deepest first, so each folder's survivors land in a parent that is still there.
@@ -2512,7 +2553,7 @@ namespace Lumina
             // Folders only hold unparented entities, so filing one detaches it from its entity parent.
             if (Registry.GetHierarchy().GetParent(Entity) != ECS::NullEntity)
             {
-                ECS::Utils::RemoveFromParent(Registry, Entity);
+                ECS::Utils::ReparentEntity(Registry, Entity, ECS::NullEntity);
             }
 
             if (Folders != nullptr)
@@ -3422,10 +3463,10 @@ namespace Lumina
             ImGui::PopStyleColor();
             ImGui::SameLine();
             ImGuiX::TextTooltip(LOCF("Translation (Location)"));
-            FVector3 CameraLocation = CameraTransform.GetWorldLocation();
+            FVector3 CameraLocation = World->GetEntityTransform(EditorEntity).GetLocation();
             if (ImGui::DragFloat3("T", Math::ValuePtr(CameraLocation), 0.01f))
             {
-                CameraTransform.SetLocalLocation(CameraLocation);
+                CameraTransform.SetLocation(CameraLocation);
             }
 
             ImGui::PushStyleColor(ImGuiCol_Text, EditorColors::Success());
@@ -3433,27 +3474,27 @@ namespace Lumina
             ImGui::PopStyleColor();
             ImGuiX::TextTooltip(LOCF("Rotation (Euler Angles)"));
             ImGui::SameLine();
-            const FQuat CameraRotation = CameraTransform.GetLocalRotation();
+            const FQuat CameraRotation = CameraTransform.GetRotation();
             if (!Math::IsSameRotation(CameraRotation, CameraEulerRotationSource))
             {
-                CameraEulerDegrees = CameraTransform.GetLocalRotationAsEuler();
+                CameraEulerDegrees = CameraTransform.GetRotationAsEuler();
                 CameraEulerRotationSource = CameraRotation;
             }
 
             if (ImGui::DragFloat3("R", Math::ValuePtr(CameraEulerDegrees), 0.01f))
             {
-                CameraTransform.SetLocalRotationFromEuler(CameraEulerDegrees);
-                CameraEulerRotationSource = CameraTransform.GetLocalRotation();
+                CameraTransform.SetRotationFromEuler(CameraEulerDegrees);
+                CameraEulerRotationSource = CameraTransform.GetRotation();
             }
 
             ImGui::Separator();
             if (ImGui::Button(LOC("Reset Position"), ImVec2(-1, 0)))
             {
-                World->GetComponent<STransformComponent>(EditorEntity).SetLocalLocation(FVector3(0.0f));
+                World->GetComponent<STransformComponent>(EditorEntity).SetLocation(FVector3(0.0f));
             }
             if (ImGui::Button(LOC("Reset Rotation"), ImVec2(-1, 0)))
             {
-                World->GetComponent<STransformComponent>(EditorEntity).SetLocalRotation(FQuat(1.0f, 0.0f, 0.0f, 0.0f));
+                World->GetComponent<STransformComponent>(EditorEntity).SetRotation(FQuat(1.0f, 0.0f, 0.0f, 0.0f));
             }
             ImGui::Spacing();
             if (ImGui::Button(LOC("Close"), ImVec2(-1, 0)))
@@ -3656,6 +3697,84 @@ namespace Lumina
         EditorEntityUtils::ToggleGizmoMode(GuizmoMode);
     }
 
+    void FSceneEditorTool::RegisterSceneEditorActions()
+    {
+        // Hotkeys are suppressed while right-mouse flying so W/E/R/Q act as fly keys, not mode switches.
+        auto Hovered = [this] { return bViewportHovered && !CameraState.bWasLooking; };
+        auto SelectionEditable = [this] { return bViewportHovered || bOutlinerActive; };
+
+        RegisterAction({LOC("Translate Mode"), LOC("Gizmo"), LOC("Switch the gizmo to translate (move) mode"),
+            FInputChord{ImGuiKey_W}, [this] { GuizmoOp = ImGuizmo::TRANSLATE; }, Hovered});
+
+        RegisterAction({LOC("Rotate Mode"), LOC("Gizmo"), LOC("Switch the gizmo to rotate mode"),
+            FInputChord{ImGuiKey_E}, [this] { GuizmoOp = ImGuizmo::ROTATE; }, Hovered});
+
+        RegisterAction({LOC("Scale Mode"), LOC("Gizmo"), LOC("Switch the gizmo to scale mode"),
+            FInputChord{ImGuiKey_R}, [this] { GuizmoOp = ImGuizmo::SCALE; }, Hovered});
+
+        RegisterAction({LOC("Toggle Local/World"), LOC("Gizmo"), LOC("Switch the gizmo between world-space and entity-local space"),
+            FInputChord{ImGuiKey_X}, [this] { ToggleGuizmoMode(); }, Hovered});
+
+        RegisterAction({LOC("Cycle Gizmo"), LOC("Gizmo"), LOC("Cycle the gizmo through translate, rotate and scale"),
+            FInputChord{ImGuiKey_Space}, [this] { CycleGuizmoOp(); }, Hovered});
+
+        RegisterAction({LOC("Focus Selection"), LOC_ICON(LE_ICON_VIDEO_OUTLINE, "View"), LOC("Frame the camera on the last-selected entity"),
+            FInputChord{ImGuiKey_F}, [this] { FocusViewportToEntity(GetLastSelectedEntity()); }});
+
+        RegisterAction({LOC("Copy Entities"), LOC_ICON(LE_ICON_CURSOR_DEFAULT_OUTLINE, "Selection"), LOC("Copy the selection to the entity clipboard"),
+            FInputChord{ImGuiKey_C, true}, [this] { CopySelection(); }, SelectionEditable});
+
+        RegisterAction({LOC("Duplicate Entities"), LOC_ICON(LE_ICON_CURSOR_DEFAULT_OUTLINE, "Selection"), LOC("Duplicate the selection in place"),
+            FInputChord{ImGuiKey_D, true}, [this] { DuplicateSelection(); }, SelectionEditable});
+
+        RegisterAction({LOC("Paste Entities"), LOC_ICON(LE_ICON_CURSOR_DEFAULT_OUTLINE, "Selection"), LOC("Paste the entities last copied"),
+            FInputChord{ImGuiKey_V, true}, [this] { PasteCopies(); }, SelectionEditable});
+
+        // A picked visualizer handle takes Delete for itself.
+        RegisterAction({LOC("Delete Selection"), LOC_ICON(LE_ICON_CURSOR_DEFAULT_OUTLINE, "Selection"), LOC("Delete every selected entity"),
+            FInputChord{ImGuiKey_Delete}, [this] { DeleteSelection(); },
+            [this, SelectionEditable] { return SelectionEditable() && !HasVisualizerSubSelection(); }});
+    }
+
+    void FSceneEditorTool::CopySelection()
+    {
+        ClearCopies();
+        for (ECS::FEntity Selected : SelectedEntities)
+        {
+            if (GetSceneRegistry().IsValid(Selected))
+            {
+                AddEntityToCopies(Selected);
+            }
+        }
+    }
+
+    void FSceneEditorTool::DuplicateSelection()
+    {
+        const TVector<ECS::FEntity> Selection(SelectedEntities.begin(), SelectedEntities.end());
+        DuplicateAndSelect(TSpan<const ECS::FEntity>(Selection.GetData(), Selection.Num()), "Duplicate");
+    }
+
+    void FSceneEditorTool::PasteCopies()
+    {
+        TVector<ECS::FEntity> Sources;
+        GetSceneRegistry().View<FCopiedTag>().ForEach([&](ECS::FEntity Tagged) { Sources.Add(Tagged); });
+        if (!Sources.IsEmpty())
+        {
+            DuplicateAndSelect(TSpan<const ECS::FEntity>(Sources.GetData(), Sources.Num()), "Paste");
+        }
+    }
+
+    void FSceneEditorTool::DeleteSelection()
+    {
+        for (ECS::FEntity Selected : SelectedEntities)
+        {
+            if (GetSceneRegistry().IsValid(Selected) && CanDeleteEntity(Selected))
+            {
+                EntityDestroyRequests.Enqueue(Selected);
+            }
+        }
+    }
+
     void FSceneEditorTool::UpdateCameraPreview()
     {
         bCameraPreviewActive = false;
@@ -3693,13 +3812,10 @@ namespace Lumina
 
         // A non-active camera has no resolved ViewVolume, so the view is built from its transform.
         const SCameraComponent& Camera = Registry.Get<SCameraComponent>(Selected);
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Selected);
-        (void)Transform.GetWorldMatrix();   // ensure the world transform is current
-
-        const FVector3 Position = Transform.GetWorldLocation();
-        const FQuat Rotation = Transform.GetWorldRotation();
-        const FVector3 Forward  = Rotation * FVector3(0.0f, 0.0f, 1.0f);
-        const FVector3 Up       = Rotation * FVector3(0.0f, 1.0f, 0.0f);
+        const FTransform CameraWorld = World->GetEntityTransform(Selected);
+        const FVector3 Position = CameraWorld.GetLocation();
+        const FVector3 Forward  = CameraWorld.TransformDirection(FVector3(0.0f, 0.0f, 1.0f));
+        const FVector3 Up       = CameraWorld.TransformDirection(FVector3(0.0f, 1.0f, 0.0f));
 
         // ViewVolume only tracks the property for the active camera, so a selected one would be stale.
         FViewVolume View(Camera.FOV, (float)CameraPreviewWidth / (float)CameraPreviewHeight);
@@ -3960,7 +4076,7 @@ namespace Lumina
             }
             else if (!VisualizerBindingScratch.IsEmpty())
             {
-                ECS::Utils::ResolveAllDirtyTransforms(Registry);
+                ECS::Utils::PropagateTransforms(Registry);
 
                 auto DrawFor = [&](ECS::FEntity Entity)
                 {
@@ -3990,7 +4106,8 @@ namespace Lumina
                     });
                 }
 
-                if (Context.bInputEnabled && ImGui::IsKeyPressed(ImGuiKey_Escape))
+                // Claimed only with a handle picked, so Escape stays free for anything else while there is nothing to clear.
+                if (Context.bInputEnabled && HasVisualizerSubSelection() && ImGuiX::ConsumeKeyPress(ImGuiKey_Escape))
                 {
                     VisualizerInteraction.ClearSelection();
                 }
@@ -4028,7 +4145,7 @@ namespace Lumina
         ExpandVisualizerEntities(DrawList);
 
         ECS::FRegistry& Registry = GetSceneRegistry();
-        ECS::Utils::ResolveAllDirtyTransforms(Registry);
+        ECS::Utils::PropagateTransforms(Registry);
 
         Jobs::ParallelFor((uint32)DrawList.Num(), [&](uint32 Index)
         {
@@ -4204,7 +4321,7 @@ namespace Lumina
             const bool bEnter = ImGuiX::InputText("##Tag", TextModalBuffer, ImGuiInputTextFlags_EnterReturnsTrue);
 
             const FName Tag = TextModalBuffer.IsEmpty() ? FName() : FName(*TextModalBuffer);
-            const bool bExists = !Tag.IsNone() && ECS::Utils::EntityHasTag(Tag, Registry, Entity);
+            const bool bExists = !Tag.IsNone() && ECS::Utils::EntityHasTag(Registry, Entity, Tag);
             if (bExists)
             {
                 ImGui::TextColored(EditorColors::Warning(), LOC("The entity already carries this tag."));
@@ -4438,10 +4555,10 @@ namespace Lumina
             ImGui::PopStyleVar();
 
             ImGui::EndHorizontal();
-            ImGui::PopStyleVar(3);
 
             ImGui::EndTable();
         }
+        ImGui::PopStyleVar(3);
 
         ImGui::Spacing();
 

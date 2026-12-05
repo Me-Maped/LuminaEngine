@@ -12,6 +12,7 @@
 #include "World/Entity/Components/RagdollComponent.h"
 #include "World/Entity/Components/RagdollLocomotionComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina::Physics
 {
@@ -681,7 +682,7 @@ namespace Lumina::Physics
     // Holds the root on the animated root under the entity, firmly enough to stand but loosely enough to be knocked about.
     void FBox3DPhysicsScene::FollowRagdollRoot(ECS::FEntity Owner, FPhysicsRagdollHandle& Ragdoll, const SRagdollComponent& Component)
     {
-        const STransformComponent* Transform = World->GetEntityRegistry().TryGet<STransformComponent>(Owner);
+        const STransformComponent* Transform = World->GetEntityRegistry().TryGet<ECS::Read<STransformComponent>>(Owner);
         const b3BodyId Root = Ragdoll.Bodies[0];
         if (Transform == nullptr || !b3Body_IsValid(Root))
         {
@@ -694,7 +695,7 @@ namespace Lumina::Physics
         const int32 RootBone = Ragdoll.JointToBone[0];
         const FMatrix4 Global = Component.TargetGlobals.Num() == Ragdoll.Skeleton->GetNumBones()
             ? Component.TargetGlobals[RootBone] : Math::Inverse(Ragdoll.Skeleton->GetBone(RootBone).InvBindMatrix);
-        AnimPose::DecomposeTRS(Transform->GetWorldMatrix() * Global, TargetPosition, TargetRotation, Scale);
+        AnimPose::DecomposeTRS(ECS::Utils::ComputeWorldTransform(World->GetEntityRegistry(), Owner).GetMatrix() * Global, TargetPosition, TargetRotation, Scale);
 
         const FVector3 Gravity = Box3DUtils::FromB3Vec3(b3World_GetGravity(WorldId));
         const float    M       = Math::Max(MeasureRagdoll(Ragdoll).Mass, 1e-3f);

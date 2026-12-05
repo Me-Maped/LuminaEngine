@@ -34,8 +34,8 @@ namespace Lumina
         RHI::EQueueType HardwareQueueOf(RHI::FCmdListH CL)
         {
             const RHI::EQueueType Queue = RHI::GetCommandListQueue(CL);
-            if ((Queue == RHI::EQueueType::Compute && !RHI::SupportsAsyncCompute())
-                || (Queue == RHI::EQueueType::Transfer && !RHI::SupportsAsyncTransfer()))
+            if ((Queue == RHI::EQueueType::Compute && !RHI::GetDeviceCaps().bAsyncCompute)
+                || (Queue == RHI::EQueueType::Transfer && !RHI::GetDeviceCaps().bAsyncTransfer))
             {
                 return RHI::EQueueType::Graphics;
             }
@@ -114,7 +114,14 @@ namespace Lumina
 
     bool FGPUProfiler::IsEnabled() const
     {
-        return GGPUProfilerEnabled && RHI::SupportsTimestamps();
+#if !defined(LE_SHIPPING)
+        // The stats block shows the pass timings, so it runs the profiler for as long as it is up.
+        if (RHI::IsCollectingStats())
+        {
+            return RHI::GetDeviceCaps().bTimestamps;
+        }
+#endif
+        return GGPUProfilerEnabled && RHI::GetDeviceCaps().bTimestamps;
     }
 
     void FGPUProfiler::SetEnabled(bool bEnabled)
@@ -232,7 +239,7 @@ namespace Lumina
     {
         const uint32 Claimed   = Slot.NumClaimed.load(std::memory_order_relaxed);
         const uint32 NumScopes = Math::Min(Claimed, MaxScopesPerFrame);
-        const double PeriodNs  = RHI::GetTimestampPeriodNs();
+        const double PeriodNs  = RHI::GetDeviceCaps().TimestampPeriodNs;
         if (NumScopes == 0 || PeriodNs <= 0.0)
         {
             return;
@@ -320,11 +327,22 @@ namespace Lumina
             Out.Queue       = Pending.Queue;
             Out.StartMs     = (double)(Begin - Origin) * ToMs;
             Out.EndMs       = (double)(End - Origin) * ToMs;
+            Out.SelfMs      = Out.DurationMs();
 
             FrameEnd = Math::Max(FrameEnd, End);
             if (Pending.ParentIndex == Constants::kIndexNone)
             {
                 RootIntervals[(uint32)Pending.Queue].Add(FInterval{ Begin, End });
+            }
+        }
+
+        // A child records on its parent's command list, so siblings run in order and their sum never exceeds the parent.
+        for (const FGPUProfileScope& Scope : Latest.Scopes)
+        {
+            if (Scope.ParentIndex != Constants::kIndexNone)
+            {
+                FGPUProfileScope& Parent = Latest.Scopes[Scope.ParentIndex];
+                Parent.SelfMs = Math::Max(0.0, Parent.SelfMs - Scope.DurationMs());
             }
         }
 
@@ -336,6 +354,12 @@ namespace Lumina
         Latest.AsyncOverlapMs = (double)IntersectionLength(RootIntervals[(uint32)RHI::EQueueType::Graphics],
                                                             RootIntervals[(uint32)RHI::EQueueType::Compute]) * ToMs;
         Latest.TotalMs = (double)(FrameEnd - Origin) * ToMs;
+
+        const TVector<FInterval>& Graphics = RootIntervals[(uint32)RHI::EQueueType::Graphics];
+        const bool bFollowsResolved = !Graphics.IsEmpty() && LastGraphicsEnd != 0 && Slot.FrameNumber == LastFrameNumber + 1;
+        Latest.GraphicsIdleBeforeMs = bFollowsResolved && Graphics[0].Begin >= LastGraphicsEnd ? (double)(Graphics[0].Begin - LastGraphicsEnd) * ToMs : -1.0;
+        LastGraphicsEnd = Graphics.IsEmpty() ? 0 : Graphics.Last().End;
+        LastFrameNumber = Slot.FrameNumber;
         bHasResolvedFrame = true;
 
         FrameTimeHistory.Add((float)Latest.TotalMs);

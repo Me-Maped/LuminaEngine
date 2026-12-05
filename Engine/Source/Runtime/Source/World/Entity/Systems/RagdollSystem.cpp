@@ -17,6 +17,7 @@
 #include "World/Entity/Components/SkeletalMeshComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "Renderer/SkeletonResource.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -78,7 +79,7 @@ namespace Lumina
 
         if (Stage == EUpdateStage::PrePhysics)
         {
-            Ragdolls.ForEach([&](ECS::FEntity Entity, ECS::TMut<SRagdollComponent> RagdollMut, const SSkeletalMeshComponent& Mesh, const STransformComponent& Transform)
+            Ragdolls.ForEach([&](ECS::FEntity Entity, ECS::TMut<SRagdollComponent> RagdollMut, const SSkeletalMeshComponent& Mesh, const SGlobalTransformComponent& Transform)
             {
                 const SRagdollComponent& Ragdoll = RagdollMut.Get();
                 if (Ragdoll.State == ERagdollState::Powered)
@@ -120,7 +121,7 @@ namespace Lumina
                         Globals[i] = (*Source)[i] * AnimPose::GetBindGlobalMatrix(Skeleton, i);
                     }
 
-                    Context.Defer([Entity, Skeleton, Globals = Move(Globals), EntityToWorld = Transform.GetWorldMatrix()](const SExclusiveContext& Exclusive)
+                    Context.Defer([Entity, Skeleton, Globals = Move(Globals), EntityToWorld = Transform.Transform.GetMatrix()](const SExclusiveContext& Exclusive)
                     {
                         Physics::IPhysicsScene* Scene = Exclusive.GetPhysicsScene();
                         ECS::FRegistry& Registry = Exclusive.GetRegistry();
@@ -163,7 +164,7 @@ namespace Lumina
         }
         else if (Stage == EUpdateStage::PostPhysics)
         {
-            Ragdolls.ForEach([&](ECS::FEntity Entity, ECS::TMut<SRagdollComponent> RagdollMut, const SSkeletalMeshComponent& ReadMesh, const STransformComponent& Transform)
+            Ragdolls.ForEach([&](ECS::FEntity Entity, ECS::TMut<SRagdollComponent> RagdollMut, const SSkeletalMeshComponent& ReadMesh, const SGlobalTransformComponent& Transform)
             {
                 const SRagdollComponent& Ragdoll = RagdollMut.Get();
                 if (Ragdoll.RealizedState == ERagdollState::Inactive || !Ragdoll.Ragdoll || !PhysicsQueries->IsRagdollReady(*Ragdoll.Ragdoll))
@@ -178,7 +179,7 @@ namespace Lumina
                     return;
                 }
 
-                SSkeletalMeshComponent& Mesh = PoseTargets.Get<SSkeletalMeshComponent>(Entity);
+                SSkeletalMeshComponent& Mesh = *PoseTargets.TryGetUntracked<SSkeletalMeshComponent>(Entity);
 
                 // Optionally follow the ragdoll root so culling bounds track it, and read bones back there, unless the root follows the entity instead.
                 const bool bRootFollowsEntity = Ragdoll.State == ERagdollState::Powered && Ragdoll.RootDrive == ERagdollRootDrive::FollowEntity;
@@ -191,14 +192,14 @@ namespace Lumina
                     FTransform World;
                     World.SetLocation(RootPos);
                     World.SetRotation(RootRot);
-                    World.SetScale(Transform.GetWorldScale());
-                    Context.Patch<STransformComponent>(Entity, [World](STransformComponent& Driven) { Driven.SetWorldTransform(World); });
+                    World.SetScale(Transform.Transform.GetScale());
+                    Context.Defer([Entity, World](const SExclusiveContext& Exclusive) { ECS::Utils::SetEntityWorldTransform(Exclusive.GetRegistry(), Entity, World); });
 
                     WorldToEntity = Math::Inverse(AnimPose::ComposeTRS(RootPos, RootRot, World.GetScale()));
                 }
                 else
                 {
-                    WorldToEntity = Math::Inverse(Transform.GetWorldMatrix());
+                    WorldToEntity = Math::Inverse(Transform.Transform.GetMatrix());
                 }
 
                 PhysicsQueries->ReadRagdollPose(*Ragdoll.Ragdoll, WorldToEntity, Skeleton, Mesh.BoneTransforms);

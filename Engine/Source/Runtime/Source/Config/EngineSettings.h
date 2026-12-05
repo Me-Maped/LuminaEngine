@@ -247,6 +247,9 @@ namespace Lumina
         PROPERTY(Editable, Color, Category = "Surfaces")
         FVector4 RowBgActive = FVector4(0.160f, 0.175f, 0.215f, 1.00f);
 
+        PROPERTY(Editable, Color, Category = "Surfaces", ToolTip = "Outline drawn around each property category in the details panel.")
+        FVector4 PropertyCategoryBorder = FVector4(0.30f, 0.33f, 0.41f, 1.00f);
+
         // Kept last, since the style refresh hashes the run of colors from Accent through this one.
         PROPERTY(Editable, Color, Category = "Surfaces", ToolTip = "Component and script header bars in the details panel. Hover and pressed shades derive from it.")
         FVector4 ComponentHeader = FVector4(0.175f, 0.190f, 0.235f, 1.00f);
@@ -296,9 +299,29 @@ namespace Lumina
         Ultra,
     };
 
+    // Each step doubles the probe resolution, High keeping every probe's own, and High and Ultra store sixteen-bit GBuffer normals for mirror coats.
+    REFLECT()
+    enum class EReflectionQuality : uint8
+    {
+        Low,
+        Medium,
+        High,
+        Ultra,
+    };
+
     // Low and Medium trace at half resolution, High and Ultra at full; each step up also walks further per ray.
     REFLECT()
     enum class ESSRQuality : uint8
+    {
+        Low,
+        Medium,
+        High,
+        Ultra,
+    };
+
+    // Each step up marches the cloud layer and its light toward the sun in more steps.
+    REFLECT()
+    enum class ECloudQuality : uint8
     {
         Low,
         Medium,
@@ -415,6 +438,10 @@ namespace Lumina
         PROPERTY(Editable, Category = "Volumetric Fog", ClampMin = 1, ClampMax = 32)
         int32 CloudShadowSteps = 8;
 
+        // Scales each cloud component's march and light steps, half at Low and one and a half at Ultra.
+        PROPERTY(Editable, Category = "Volumetric Clouds")
+        ECloudQuality CloudQuality = ECloudQuality::High;
+
         // Largest face a point light's cube shadow may claim. Higher is sharper, but every tap touches more cache lines.
         PROPERTY(Editable, Category = "Shadows", ClampMin = 128, ClampMax = 1024)
         int32 PointShadowResolution = 512;
@@ -435,6 +462,10 @@ namespace Lumina
         PROPERTY(Editable, Category = "Shadows")
         EShadowQuality ShadowQuality = EShadowQuality::High;
 
+        // Past this camera distance a caster's sun shadow drops its material's sway and joins the shadow cache, though the camera still sees it sway. 0 keeps every shadow swaying.
+        PROPERTY(Editable, Category = "Shadows", ClampMin = 0.0f, Units = "m")
+        float ShadowSwayDistance = 40.0f;
+
         // Small opaque sun shadow casters rasterize in compute, where tiny triangles cost far less than in the hardware rasterizer.
         PROPERTY(Editable, Category = "Shadows")
         bool bVirtualShadowComputeRaster = true;
@@ -454,6 +485,10 @@ namespace Lumina
         // Sharpens textures seen at a glancing angle, such as floors and roads, for a little bandwidth. 1 turns it off.
         PROPERTY(Editable, Category = "Textures", ClampMin = 1, ClampMax = 16)
         int32 MaxAnisotropy = 16;
+
+        // Scales every probe's capture and the shared array it is stored in, from a quarter of its own resolution at Low to double at Ultra.
+        PROPERTY(Editable, Category = "Reflection Probes")
+        EReflectionQuality ReflectionQuality = EReflectionQuality::High;
 
         /** Trace reflections against the depth buffer, falling back to the prefiltered cube off-screen. */
         PROPERTY(Editable, Category = "Screen Space Reflections")
@@ -583,7 +618,7 @@ namespace Lumina
 
         // Slices and steps per pixel, 0 low to 3 ultra. Below ultra the trace runs at half resolution and upsamples.
         PROPERTY(Editable, Category = "Ambient Occlusion", ClampMin = 0, ClampMax = 3)
-        int32 GTAOQualityLevel = 2;
+        int32 GTAOQualityLevel = 3;
 
         /** Edge-aware denoise passes. 0 disabled, 1 sharp, 2 medium, 3 soft. */
         PROPERTY(Editable, Category = "Ambient Occlusion", ClampMin = 0, ClampMax = 3)

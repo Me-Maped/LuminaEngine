@@ -130,15 +130,23 @@ namespace Lumina::ECS
             requires (CDataComponent<T> || sizeof...(TArgs) == 0)
         {
             const TComponentStorage<T> Storage = AssureStorage<T>();
+            if (Storage.Contains(Entity))
+            {
+                // A requirement may have inserted it already, so the explicit add replaces it with the value it asked for.
+                DEBUG_ASSERT(Storage.GetSet()->bInsertedByRequirement, "Emplace on an entity that already holds the component, which GetOrEmplace or EmplaceOrReplace is for");
+                return EmplaceOrReplace<T>(Entity, Forward<TArgs>(Args)...);
+            }
             if constexpr (CDataComponent<T>)
             {
                 T& Value = Storage.Emplace(Entity, Forward<TArgs>(Args)...);
+                InsertRequiredOf<T>(Entity);
                 Storage.GetSet()->Signals.OnConstruct.Broadcast(*this, Entity);
                 return Value;
             }
             else
             {
                 Storage.Emplace(Entity);
+                InsertRequiredOf<T>(Entity);
                 Storage.GetSet()->Signals.OnConstruct.Broadcast(*this, Entity);
             }
         }
@@ -154,12 +162,20 @@ namespace Lumina::ECS
             if constexpr (CDataComponent<T>)
             {
                 T& Value = Storage.EmplaceOrReplace(Entity, Forward<TArgs>(Args)...);
+                if (!bExisted)
+                {
+                    InsertRequiredOf<T>(Entity);
+                }
                 (bExisted ? Signals.OnUpdate : Signals.OnConstruct).Broadcast(*this, Entity);
                 return Value;
             }
             else
             {
                 Storage.EmplaceOrReplace(Entity);
+                if (!bExisted)
+                {
+                    InsertRequiredOf<T>(Entity);
+                }
                 (bExisted ? Signals.OnUpdate : Signals.OnConstruct).Broadcast(*this, Entity);
             }
         }
@@ -177,6 +193,7 @@ namespace Lumina::ECS
                     return *Existing;
                 }
                 T& Value = Storage.Emplace(Entity, Forward<TArgs>(Args)...);
+                InsertRequiredOf<T>(Entity);
                 Storage.GetSet()->Signals.OnConstruct.Broadcast(*this, Entity);
                 return Value;
             }
@@ -187,6 +204,7 @@ namespace Lumina::ECS
                     return;
                 }
                 Storage.Emplace(Entity);
+                InsertRequiredOf<T>(Entity);
                 Storage.GetSet()->Signals.OnConstruct.Broadcast(*this, Entity);
             }
         }
@@ -316,7 +334,7 @@ namespace Lumina::ECS
         RUNTIME_API FSparseSet& AssureStorage(FComponentTypeID TypeID);
 
         // The existing value, or a default one emplaced with OnConstruct fired. Null for a tag.
-        RUNTIME_API void* GetOrEmplaceRaw(FComponentTypeID TypeID, FEntity Entity);
+        RUNTIME_API void* GetOrEmplaceRaw(FComponentTypeID TypeID, FEntity Entity, FComponentInit Init = nullptr);
 
         // A copy of Source, or a default value when Source is null, firing OnConstruct when added and OnUpdate when replaced.
         RUNTIME_API void* EmplaceOrReplaceRaw(FComponentTypeID TypeID, FEntity Entity, const void* Source);
@@ -373,6 +391,19 @@ namespace Lumina::ECS
         NODISCARD FORCEINLINE FSparseSet* FindStorage(uint32 TypeID) const
         {
             return TypeID < static_cast<uint32>(StoragesByTypeID.Num()) ? StoragesByTypeID[TypeID] : nullptr;
+        }
+
+        // The pool of the registered disabling component, whose holders every system query skips by default.
+        NODISCARD FORCEINLINE const FSparseSet* FindDisablingStorage() const
+        {
+            const FComponentTypeID Disabling = FComponentTypeRegistry::Get().GetDisablingComponent();
+            return Disabling != InvalidComponentTypeID ? FindStorage(Disabling) : nullptr;
+        }
+
+        NODISCARD FORCEINLINE bool IsDisabled(FEntity Entity) const
+        {
+            const FSparseSet* Disabling = FindDisablingStorage();
+            return Disabling != nullptr && Disabling->Contains(Entity);
         }
 
         // Only the pools this registry actually created, so a type-erased pass never walks the empty ones.
@@ -508,6 +539,47 @@ namespace Lumina::ECS
         // Opens a new change tick and expires references cached into tracked pools, so their next write stamps. Main thread, between ticks.
         RUNTIME_API uint32 AdvanceChangeTick();
 
+        // Bevy's required components, inserted default-constructed and transitively before the requiring one's construct signal, so its hooks see them.
+        RUNTIME_API void InsertRequired(FComponentTypeID TypeID, FEntity Entity);
+
+        template<typename T>
+        FORCEINLINE void InsertRequiredOf(FEntity Entity)
+        {
+            if constexpr (TComponentTraits<T>::bHasRequired)
+            {
+                T::Requires::ForEachEntry([&](auto Tag)
+                {
+                    using TEntry = typename decltype(Tag)::type;
+                    using C = typename TEntry::Component;
+                    if constexpr (!std::is_same_v<C, T>)
+                    {
+                        const TComponentStorage<C> Storage = AssureStorage<C>();
+                        if (Storage.Contains(Entity))
+                        {
+                            return;
+                        }
+                        if constexpr (CDataComponent<C>)
+                        {
+                            TEntry::Initialize(Storage.Emplace(Entity));
+                        }
+                        else
+                        {
+                            Storage.Emplace(Entity);
+                        }
+                        Storage.GetSet()->bInsertedByRequirement = true;
+                        InsertRequiredOf<C>(Entity);
+                        Storage.GetSet()->Signals.OnConstruct.Broadcast(*this, Entity);
+                    }
+                });
+            }
+        }
+
+        // Bevy's check_change_ticks, a sweep of every tracked pool once per kChangeTickCheckInterval ticks. Main thread, between ticks.
+        RUNTIME_API void CheckChangeTicks();
+
+        // Ages every pool's removal log by a frame, so a removal stays readable through the frame after the one it happened in.
+        RUNTIME_API void RotateRemovals();
+
 
         //~ Context
 
@@ -632,6 +704,8 @@ namespace Lumina::ECS
 
         // Cold, so a hash map is the right shape here even though the primary pools are an array.
         THashMap<uint64, TUniquePtr<FSparseSet>> NamedStorages;
+
+        uint32 LastChangeTickCheck = 0;
 
         FRegistryContext Context;
 

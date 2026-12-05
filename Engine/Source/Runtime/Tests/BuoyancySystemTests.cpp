@@ -13,18 +13,12 @@
 #include "World/Entity/Components/WaterComponent.h"
 #include "World/Entity/Systems/BuoyancySystem.h"
 #include "WorldTestAccess.h"
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
 
 namespace
 {
-    void BindBuoyancyTestTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     struct FBuoyancyTestWorld
     {
         CWorld*                    World  = nullptr;
@@ -40,7 +34,6 @@ namespace
             World = NewObject<CWorld>(nullptr, FName("BuoyancySystemTestWorld"), FGuid::New(), OF_Transient);
             WorldOwner = World;
             Registry().Ctx().Emplace<CWorld*>(World);
-            Registry().GetSignals<STransformComponent>().OnConstruct.Connect<&BindBuoyancyTestTransform>();
             if (Physics::GetPhysicsContext() == nullptr)
             {
                 Physics::Initialize();
@@ -62,7 +55,7 @@ namespace
         ECS::FEntity SpawnWater(float X, bool bBuoyancy)
         {
             const ECS::FEntity Entity = Registry().Create();
-            Registry().Emplace<STransformComponent>(Entity).SetLocalLocation(FVector3(X, 0.0f, 0.0f));
+            Registry().Emplace<STransformComponent>(Entity).SetLocation(FVector3(X, 0.0f, 0.0f));
             SWaterComponent& Water = Registry().Emplace<SWaterComponent>(Entity);
             Water.Extent = FVector2(10.0f, 10.0f);
             Water.bBuoyancy = bBuoyancy;
@@ -72,7 +65,7 @@ namespace
         ECS::FEntity SpawnFloater(float X, float Y)
         {
             const ECS::FEntity Entity = Registry().Create();
-            Registry().Emplace<STransformComponent>(Entity).SetLocalLocation(FVector3(X, Y, 0.0f));
+            Registry().Emplace<STransformComponent>(Entity).SetLocation(FVector3(X, Y, 0.0f));
             SRigidBodyComponent& Body = Registry().Emplace<SRigidBodyComponent>(Entity);
             Body.BodyType = EBodyType::Dynamic;
             Body.bUseGravity = true;
@@ -86,10 +79,10 @@ namespace
         // Steps physics once, which readies freshly spawned bodies and runs their queued commands.
         void StepPhysics(double Dt)
         {
-            ECS::Utils::ResolveAllDirtyTransforms(Registry());
+            ECS::Utils::PropagateTransforms(Registry());
             Scene().Update(Dt);
             Scene().DispatchPendingEvents();
-            ECS::Utils::ResolveAllDirtyTransforms(Registry());
+            ECS::Utils::PropagateTransforms(Registry());
         }
     };
 

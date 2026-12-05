@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Agent/AgentToolset.h"
 #include "Agent/AgentTool.h"
 #include "Containers/ConcurrentQueue.h"
 #include "Containers/String.h"
@@ -76,7 +77,7 @@ namespace Lumina
         PROPERTY()
         int32 Players = 0;
 
-        // Start only. standalone, listen or dedicated. Empty keeps the current setting.
+        // Start only. standalone, listen, or client behind a hidden dedicated server. Empty keeps the current setting.
         PROPERTY()
         FString NetMode;
     };
@@ -296,6 +297,29 @@ namespace Lumina
     };
 
     REFLECT()
+    struct MCPEDITOR_API SEditorModeParams
+    {
+        GENERATED_BODY()
+
+        // Display name of the viewport mode to switch to, such as Terrain, and empty only lists them.
+        PROPERTY()
+        FString Mode;
+    };
+
+    REFLECT()
+    struct MCPEDITOR_API SEditorModeResult
+    {
+        GENERATED_BODY()
+
+        // Every viewport mode in the order the mode picker lists them.
+        PROPERTY()
+        TVector<FString> Modes;
+
+        PROPERTY()
+        FString Active;
+    };
+
+    REFLECT()
     struct MCPEDITOR_API SEditorOpenParams
     {
         GENERATED_BODY()
@@ -308,9 +332,13 @@ namespace Lumina
         PROPERTY()
         FString File;
 
-        // World path to travel the running game to, such as /Game/Content/Maps/Venezuela, with ?listen or ?port=N.
+        // World path to travel the running game to, such as /Game/Content/Maps/Venezuela, with ?listen or ?port=N. With nothing playing it opens for editing.
         PROPERTY()
         FString Level;
+
+        // Drop the shown world's unsaved edits when another world replaces it, which is otherwise refused.
+        PROPERTY()
+        bool bDiscardUnsaved = false;
     };
 
     REFLECT()
@@ -318,11 +346,11 @@ namespace Lumina
     {
         GENERATED_BODY()
 
-        // Id of the tab now showing Asset or File.
+        // Id of the tab now showing Asset, File, or a Level opened for editing.
         PROPERTY()
         FString Tab;
 
-        // The map Level is traveling to.
+        // The map Level is traveling to or was opened for editing.
         PROPERTY()
         FString Map;
     };
@@ -404,6 +432,8 @@ namespace Lumina
         View,
         Frame,
         Arrange,
+        Copy,
+        Paste,
     };
 
     REFLECT()
@@ -418,9 +448,24 @@ namespace Lumina
         PROPERTY()
         FString Tab;
 
-        // Frame only. Node ids to frame and select. Empty frames every node.
+        // Frame selects and frames these, Copy copies them, and empty means every node for Frame and the selection for Copy.
         PROPERTY()
         TVector<int64> Nodes;
+
+        // Copy and Paste only. Node ids leading into a nested canvas, as the animgraph tools take them. Empty is the canvas the tab shows.
+        PROPERTY()
+        TVector<int64> GraphPath;
+
+        // Paste only. Text a Copy returned, or empty for whatever the system clipboard holds.
+        PROPERTY()
+        FString Text;
+
+        // Paste only. The canvas point the copied set centers on.
+        PROPERTY()
+        float X = 0.0f;
+
+        PROPERTY()
+        float Y = 0.0f;
     };
 
     REFLECT()
@@ -456,6 +501,14 @@ namespace Lumina
 
         PROPERTY()
         TVector<int64> Offscreen;
+
+        // Copy only. The text it put on the system clipboard, which Paste or Ctrl+V in any graph tab accepts.
+        PROPERTY()
+        FString Text;
+
+        // Paste only. The new nodes' ids.
+        PROPERTY()
+        TVector<int64> Pasted;
     };
 
     REFLECT()
@@ -532,6 +585,17 @@ namespace Lumina
         // Capture this tab's own world, such as an asset editor's preview, instead of the active one.
         PROPERTY()
         FString Tab;
+
+        // Render the active world at exactly this size, such as 3840 by 2160, instead of the viewport's; 0 keeps the viewport's.
+        PROPERTY()
+        int32 Width = 0;
+
+        PROPERTY()
+        int32 Height = 0;
+
+        // Frames rendered at the new size before the one kept, so temporal passes and exposure settle.
+        PROPERTY()
+        int32 WarmupFrames = 30;
     };
 
     REFLECT()
@@ -677,14 +741,91 @@ namespace Lumina
             TConcurrentQueue<FMouseButtonInput> Buttons;
             TConcurrentQueue<FMouseMoveInput> Moves;
             FDelegateHandle PumpedHandle;
+            float LastMoveX = 0.0f;
+            float LastMoveY = 0.0f;
+            bool bHasLastMove = false;
 
             void Forward();
         };
 
-        MCPEDITOR_API void RegisterEditorSessionTools(FStringView Owner);
-        MCPEDITOR_API void UnregisterEditorSessionTools();
+        // editor.input forwards through the input pump, whose delegate outlives this DLL, so the server binds and unbinds it.
+        MCPEDITOR_API void BindEditorInputPump();
+        MCPEDITOR_API void UnbindEditorInputPump();
 
         // editor.screenshot's viewport capture; call on the game thread.
-        Agent::FToolResult CaptureEditorScene(const SScreenshotParams& In, SScreenshotResult& Out);
+        FString CaptureEditorScene(const SScreenshotParams& In, SScreenshotResult& Out);
     }
+
+    // Editor control, from tabs, modes, play sessions and input to screenshots, the log and the console.
+    REFLECT(NoCSharp)
+    class MCPEDITOR_API CEditorToolset : public CAgentToolset
+    {
+        GENERATED_BODY()
+
+    public:
+
+        // Undo or Redo steps in the scene target, or in Tab when given, which is any open tab such as a material or animation graph editor.
+        FUNCTION()
+        static FString History(const SEditorHistoryParams& Params, SEditorHistoryResult& Result);
+
+        // Start, Stop, Pause or Resume play-in-editor on the open world, or report its State. Start can run a networked session with several players.
+        FUNCTION()
+        static FString Play(const SEditorPlayParams& Params, SPlayState& Result);
+
+        // List open editor tabs, Focus or Close one, Float it to a screen rect, or Target it so the scene, entity and undo tools act on it, such as a prefab editor. Changes land on the next frames. editor.tools opens tool windows.
+        FUNCTION()
+        static FString Tabs(const SEditorTabsParams& Params, SEditorTabsResult& Result);
+
+        // List the editor's tool windows from the Tools and File menus, such as Profiler, Memory, Settings, Terminal, Code and plugin tools, with which are open. Open shows one by Name, focusing it if open; Close hides it.
+        FUNCTION()
+        static FString Tools(const SEditorToolsParams& Params, SEditorToolsResult& Result);
+
+        // List the world editor's viewport modes, such as Select, Terrain and Foliage, or switch to one by its Mode name.
+        FUNCTION()
+        static FString Mode(const SEditorModeParams& Params, SEditorModeResult& Result);
+
+        // Open an Asset in its editor tab, a text File in its own editor, or travel the running game to a Level at the start of the next frame. With no game running, a Level opens in the world editor instead. Set exactly one.
+        FUNCTION()
+        static FString Open(const SEditorOpenParams& Params, SEditorOpenResult& Result);
+
+        // Send Text, Mouse or Key input to the game viewport as a real device would, giving it input focus first. Mouse moves to a viewport pixel and optionally clicks.
+        FUNCTION(AnyThread)
+        static FString Input(const SEditorInputParams& Params, SEditorInputResult& Result);
+
+        // For a material, material function, animation or audio graph tab. View reports the visible canvas rect and offscreen nodes, Frame pans to Nodes, Arrange lays the canvas out by its links as one undo step. Copy puts Nodes (or the selection) on the clipboard as JSON text and returns it, and Paste builds Text (or the clipboard) at X, Y as Ctrl+V does.
+        FUNCTION()
+        static FString Graph(const SEditorGraphParams& Params, SEditorGraphResult& Result);
+
+        // Show a folder in the content browser, optionally with text in its search box. The tiles build on the next frame.
+        FUNCTION(ReadOnly)
+        static FString ContentBrowser(const SBrowseFolderParams& Params, SBrowseFolderResult& Result);
+
+        // Recompile and reload the project's C# scripts and wait for the new generation. LoadedTypes of zero means compilation failed; editor.log_tail has the errors.
+        FUNCTION(AnyThread)
+        static FString ReloadScripts(const SScriptReloadParams& Params, SScriptReloadResult& Result);
+
+        // Save every package with unsaved changes, as File > Save All does. Open asset editors do their own save work.
+        FUNCTION()
+        static FString SaveAll(const SSaveAllParams& Params, SSaveAllResult& Result);
+
+        // Close the editor without any prompt. Refuses while packages are unsaved unless bSaveFirst or bDiscardUnsaved. Play is stopped first and the exit lands a few frames later.
+        FUNCTION()
+        static FString Quit(const SQuitParams& Params, SQuitResult& Result);
+
+        // Query, Resize, Move, Minimize, Restore or Maximize the editor's main window. The OS window changes at once; the swapchain and viewports follow on the next frames.
+        FUNCTION()
+        static FString Window(const SWindowParams& Params, SWindowState& Result);
+
+        // Capture the active viewport, at its own size or at Width by Height, or with Source EditorUI the whole editor window, to an image file and report where it landed.
+        FUNCTION(ReadOnly, AnyThread)
+        static FString Screenshot(const SScreenshotParams& Params, SScreenshotResult& Result);
+
+        // Return the newest lines from the editor log, filtered by level and text.
+        FUNCTION(ReadOnly)
+        static FString LogTail(const SLogTailParams& Params, SLogTailResult& Result);
+
+        // Run a console command, or read or set a console variable, as the console panel would.
+        FUNCTION()
+        static FString ConsoleExec(const SConsoleExecParams& Params, SConsoleExecResult& Result);
+    };
 }

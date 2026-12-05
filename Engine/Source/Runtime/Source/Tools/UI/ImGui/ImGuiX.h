@@ -15,8 +15,6 @@
 #include "Platform/GenericPlatform.h"
 #include "Renderer/RHITexture.h"
 
-struct ImGuiWindow;
-
 namespace Lumina
 {
     class CClass;
@@ -199,6 +197,9 @@ namespace Lumina::ImGuiX
     RUNTIME_API bool SelectAllCheckbox(const char* Label, uint32 NumChecked, uint32 NumTotal, bool& bOutCheckAll);
     RUNTIME_API bool ToggleSwitch(const char* Label, bool* Value);
 
+    // Count equal segments picked by click, drag or Left/Right, true on the frame the pick changes; an *Index out of range highlights none.
+    RUNTIME_API bool SegmentedControl(const char* Label, int32* Index, const char* const Items[], int32 Count, float Width = 0.0f);
+
     // Top-left position that centers a lone icon glyph in a rectangle: on its advance across, and on its ink vertically.
     RUNTIME_API ImVec2 CenteredIconPos(const char* Icon, const ImVec2& Min, const ImVec2& Max);
 
@@ -220,6 +221,7 @@ namespace Lumina::ImGuiX
         AlwaysValue  = 1 << 2,   // always draw the formatted value, right-aligned over the track
         Glow         = 1 << 3,   // soft halo behind the knob
         ReadOnly     = 1 << 4,   // render normally but ignore input
+        Logarithmic  = 1 << 5,   // even steps per decade, for ranges such as sizes that span several orders of magnitude
     };
 
     ENUM_CLASS_FLAGS(ESliderFlags);
@@ -314,7 +316,7 @@ namespace Lumina::ImGuiX
         constexpr uint32 GDisplayModeLinear = 2u;
         constexpr uint32 GDisplayModeScene  = 3u;
 
-        // Mirrors FImGuiArgs' display fields in Includes/ImGuiCommon.slang.
+        // Mirrors FImGuiDraw's display fields in Includes/ImGuiCommon.slang.
         struct FImGuiDisplayState
         {
             uint32 DisplayMode = 0;     // IMGUI_DISPLAY_*
@@ -327,9 +329,6 @@ namespace Lumina::ImGuiX
         RUNTIME_API ImDrawCallback GetDisplayStateCallback();
     }
 
-    RUNTIME_API void RenderWindowOuterBorders(ImGuiWindow* Window);
-    RUNTIME_API bool UpdateWindowManualResize(ImGuiWindow* Window, ImVec2& NewSize, ImVec2& NewPosition);
-    
     namespace Notifications
     {
         enum class EType

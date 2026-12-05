@@ -10,6 +10,7 @@
 #include "Tools/UI/ImGui/ImGuiDesignIcons.h"
 #include "Tools/UI/ImGui/ImGuiDragDrop.h"
 #include "Tools/UI/ImGui/ImGuiX.h"
+#include "Tools/UI/ImGui/ImGuiKeyCapture.h"
 #include "UI/Properties/PropertyTable.h"
 #include "World/ECS/Registry.h"
 #include "World/World.h"
@@ -527,13 +528,13 @@ namespace Lumina
                 continue;
             }
 
-            if (const STransformComponent* Transform = World->TryGetComponent<STransformComponent>(Entity))
+            if (const STransformComponent* Transform = World->TryGetComponent<ECS::Read<STransformComponent>>(Entity))
             {
                 FAutoKeyPose& Pose = AutoKeyWatch[i];
                 Pose.Entity = Entity;
-                Pose.Location = Transform->GetLocalLocation();
-                Pose.Rotation = Math::Degrees(Math::YawFirstEulerAngles(Transform->GetLocalRotation()));
-                Pose.Scale = Transform->GetLocalScale();
+                Pose.Location = Transform->GetLocation();
+                Pose.Rotation = Math::Degrees(Math::YawFirstEulerAngles(Transform->GetRotation()));
+                Pose.Scale = Transform->GetScale();
             }
         }
     }
@@ -557,18 +558,18 @@ namespace Lumina
                 continue;
             }
 
-            const STransformComponent* Transform = World->TryGetComponent<STransformComponent>(Entity);
+            const STransformComponent* Transform = World->TryGetComponent<ECS::Read<STransformComponent>>(Entity);
             if (Transform == nullptr)
             {
                 continue;
             }
 
             const FAutoKeyPose& Watched = AutoKeyWatch[i];
-            const FVector3 Rotation = Math::Degrees(Math::YawFirstEulerAngles(Transform->GetLocalRotation()));
+            const FVector3 Rotation = Math::Degrees(Math::YawFirstEulerAngles(Transform->GetRotation()));
 
-            const bool bMoved = Math::LengthSquared(Transform->GetLocalLocation() - Watched.Location) > PositionEpsilonSq
+            const bool bMoved = Math::LengthSquared(Transform->GetLocation() - Watched.Location) > PositionEpsilonSq
                              || Math::LengthSquared(Rotation - Watched.Rotation) > AngleEpsilonSq
-                             || Math::LengthSquared(Transform->GetLocalScale() - Watched.Scale) > PositionEpsilonSq;
+                             || Math::LengthSquared(Transform->GetScale() - Watched.Scale) > PositionEpsilonSq;
 
             if (bMoved)
             {
@@ -690,7 +691,7 @@ namespace Lumina
                 bPlaying = !bPlaying;
             }
 
-            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            if (bPlaying && ImGuiX::ConsumeKeyPress(ImGuiKey_Escape))
             {
                 bPlaying = false;
             }
@@ -2038,7 +2039,7 @@ namespace Lumina
             return;
         }
 
-        const STransformComponent* Transform = World->TryGetComponent<STransformComponent>(Entity);
+        const STransformComponent* Transform = World->TryGetComponent<ECS::Read<STransformComponent>>(Entity);
         if (Transform == nullptr)
         {
             return;
@@ -2049,9 +2050,9 @@ namespace Lumina
             CSequenceTrack_Transform* Track = FindOrCreateTransformTrack(BindingIndex);
             const float Time = Sequence->SnapToFrame(PlayTime);
 
-            SequencerEditModeInternal::KeyVector(Track->Location, Time, Transform->GetLocalLocation(), false);
-            SequencerEditModeInternal::KeyVector(Track->Rotation, Time, Math::Degrees(Math::YawFirstEulerAngles(Transform->GetLocalRotation())), false);
-            SequencerEditModeInternal::KeyVector(Track->Scale, Time, Transform->GetLocalScale(), false);
+            SequencerEditModeInternal::KeyVector(Track->Location, Time, Transform->GetLocation(), false);
+            SequencerEditModeInternal::KeyVector(Track->Rotation, Time, Math::Degrees(Math::YawFirstEulerAngles(Transform->GetRotation())), false);
+            SequencerEditModeInternal::KeyVector(Track->Scale, Time, Transform->GetScale(), false);
             Track->Rotation.UnwindAngles();
             SequencerEditModeInternal::RefreshTangents(Track);
         });
@@ -2066,12 +2067,12 @@ namespace Lumina
             return false;
         }
 
-        auto View = World->View<FEditorComponent, STransformComponent>();
+        auto View = World->View<FEditorComponent, ECS::Read<STransformComponent>>();
         for (ECS::FEntity Entity : View)
         {
-            const STransformComponent& Transform = View.Get<STransformComponent>(Entity);
-            OutLocation = Transform.GetWorldLocation();
-            OutRotation = Math::Degrees(Math::YawFirstEulerAngles(Transform.GetWorldRotation()));
+            const FTransform CameraWorld = World->GetEntityTransform(Entity);
+            OutLocation = CameraWorld.GetLocation();
+            OutRotation = Math::Degrees(Math::YawFirstEulerAngles(CameraWorld.GetRotation()));
             return true;
         }
 

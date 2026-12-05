@@ -1,6 +1,7 @@
 #include "RuntimePCH.h"
 #include "RHIUpload.h"
 #include "RHICore.h"
+#include "RHIInternal.h"
 
 #include "Core/Math/Math.h"
 #include "Core/Threading/Atomic.h"
@@ -13,7 +14,7 @@ namespace Lumina::RHI
 {
     namespace
     {
-        // Twice what one frame used to stage, since a ring can hand the space back as soon as a batch finishes.
+        // Twice one frame's staging, since a ring can hand the space back as soon as a batch finishes.
         constexpr uint64 kStagingRingRequest = 128 * Constants::kMiB;
 
         // A buffer upload past this goes in pieces, so one large write cannot occupy the whole ring.
@@ -34,7 +35,7 @@ namespace Lumina::RHI
             uint64      Size           = 0;
             uint32      RowPitchTexels = 0;         // Texture
             uint32      Mip            = 0;         // the destination mip
-            uint32      Layer          = 0;         // Texture/TextureCopy (array slice; 0 for non-array)
+            uint32      Layer          = 0;         // array slice for Texture and TextureCopy, 0 for non-array
             uint32      SourceMip      = 0;         // TextureCopy
             uint32      SourceLayer    = 0;         // TextureCopy
             uint32      Width          = 0;         // mip extent, 0 derives from the description
@@ -518,7 +519,7 @@ namespace Lumina::RHI
         void Initialize()
         {
             FStagingRing& Ring = GUpload.Ring;
-            Ring.Capacity = ClampCPUWriteSlice("Staging", kStagingRingRequest, 1);
+            Ring.Capacity = Internal::ClampCPUWriteSlice("Staging", kStagingRingRequest, 1);
             Ring.Memory   = Malloc(Ring.Capacity, kDefaultAlign, EMemoryType::CPUWrite);
             SetDebugName(Ring.Memory.Gpu, "Upload.StagingRing");
             Ring.Head = 0;
@@ -536,7 +537,7 @@ namespace Lumina::RHI
 
             WaitDeviceIdle();
 
-            // Anything still queued never reached the GPU; retire any dedicated staging it owns.
+            // Anything still queued never reached the GPU, so retire any dedicated staging it owns.
             TVector<FGPUAllocation> Orphaned;
             {
                 FScopeLock Lock(GUpload.Mutex);
@@ -570,7 +571,7 @@ namespace Lumina::RHI
             GUpload.bInitialized = false;
         }
 
-        // Bounds the linear written-list scans; retiring a window early with a barrier is always safe.
+        // Bounds the linear written-list scans, and retiring a window early with a barrier is always safe.
         constexpr SIZE_T kMaxWrittenTracked = 128;
 
         struct FFlushTarget
@@ -794,7 +795,7 @@ namespace Lumina::RHI
 
                     if (Write != Read)
                     {
-                        GUpload.Queue[Write] = GUpload.Queue[Read];   // trivially copyable; no owned members
+                        GUpload.Queue[Write] = GUpload.Queue[Read];   // trivially copyable, with no owned members
                     }
                     ++Write;
                 }

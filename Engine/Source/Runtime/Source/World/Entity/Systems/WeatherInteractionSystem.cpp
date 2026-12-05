@@ -80,14 +80,6 @@ namespace Lumina
             return 0.0f;
         }
 
-        float MaxAxisScale(const FMatrix4& Matrix)
-        {
-            const float X = Math::Length(FVector3(Matrix * FVector4(1.0f, 0.0f, 0.0f, 0.0f)));
-            const float Y = Math::Length(FVector3(Matrix * FVector4(0.0f, 1.0f, 0.0f, 0.0f)));
-            const float Z = Math::Length(FVector3(Matrix * FVector4(0.0f, 0.0f, 1.0f, 0.0f)));
-            return Math::Max(Math::Max(X, Y), Z);
-        }
-
         void AddResolved(SWeatherInteractorComponent& Interactor, int32 BoneIndex, const FVector3& Offset, float Radius)
         {
             FWeatherContactRuntime& Contact = Interactor.Runtime.EmplaceGetRef();
@@ -228,7 +220,7 @@ namespace Lumina
         const FVector3 Camera     = bHasCamera ? View.ViewVolume.GetViewPosition() : FVector3(0.0f);
 
         TInlineVector<FWaterSurfaceSource, kMaxWaterBodies> Waters;
-        WaterSources.ForEach([&](ECS::FEntity Entity, const SWaterComponent& Water, const STransformComponent& Transform)
+        WaterSources.ForEach([&](ECS::FEntity Entity, const SWaterComponent& Water, const SGlobalTransformComponent& Transform)
         {
             if (!Water.bInteractive)
             {
@@ -239,13 +231,13 @@ namespace Lumina
                 LOG_WARN_ONCE("CWeatherInteractionSystem: more than {} interactive water bodies in one update, entity {} and later are dropped.", kMaxWaterBodies, Entity.Value);
                 return;
             }
-            Waters.Emplace(&Water, Math::Inverse(WaterToWorld(Water, Transform.GetWorldMatrix())), Transform.GetWorldLocation().y);
+            Waters.Emplace(&Water, Math::Inverse(WaterToWorld(Water, Transform.Transform.GetMatrix())), Transform.Transform.GetLocation().y);
         });
 
         Physics::IPhysicsQueries* Physics = Context.GetPhysics();
         const ECS::FHierarchy& Hierarchy = Context.GetHierarchy();
 
-        Interactors.ForEach([&](ECS::FEntity Entity, ECS::TMut<SWeatherInteractorComponent> InteractorMut, const STransformComponent& Transform)
+        Interactors.ForEach([&](ECS::FEntity Entity, ECS::TMut<SWeatherInteractorComponent> InteractorMut, const SGlobalTransformComponent& Transform)
         {
             if (!InteractorMut.Get().bEnabled)
             {
@@ -266,10 +258,14 @@ namespace Lumina
                 ResolveContacts(Entity, Interactor, Skeletal, Skeleton, Static);
             }
 
-            const FMatrix4 EntityWorld = Transform.GetWorldMatrix();
-            const float    Scale       = MaxAxisScale(EntityWorld);
-            const float    RootY       = Transform.GetWorldLocation().y;
-            const bool     bNearCamera = !bHasCamera || Math::Distance(Transform.GetWorldLocation(), Camera) < kMaxContactDistance;
+            const FTransform World     = Transform.Transform;
+            const FVector3   WorldScale = Math::Abs(World.GetScale());
+            const float      Scale     = Math::Max(Math::Max(WorldScale.x, WorldScale.y), WorldScale.z);
+            const FVector3   Root      = World.GetLocation();
+            const float      RootY     = Root.y;
+            const bool       bNearCamera = !bHasCamera || Math::Distance(Root, Camera) < kMaxContactDistance;
+            // Only a bone contact composes with a bone matrix, so the entity matrix is built just for skeletons.
+            const FMatrix4   EntityWorld = Skeleton != nullptr ? World.GetMatrix() : FMatrix4::Identity();
 
             // The ray from a foot must pass through the body carrying it, so its own entity and every ancestor are ignored.
             SRayCastSettings Ray;
@@ -283,12 +279,10 @@ namespace Lumina
 
             for (FWeatherContactRuntime& Contact : Interactor.Runtime)
             {
-                FMatrix4 ContactWorld = EntityWorld;
-                if (Contact.BoneIndex != Constants::kIndexNone && Skeleton != nullptr && Contact.BoneIndex < Skeleton->GetNumBones())
-                {
-                    ContactWorld = EntityWorld * BoneComponentMatrix(*Skeletal, *Skeleton, Contact.BoneIndex);
-                }
-                const FVector3 Position = FVector3(ContactWorld * FVector4(Contact.Offset, 1.0f));
+                const bool bOnBone = Contact.BoneIndex != Constants::kIndexNone && Skeleton != nullptr && Contact.BoneIndex < Skeleton->GetNumBones();
+                const FVector3 Position = bOnBone
+                    ? FVector3((EntityWorld * BoneComponentMatrix(*Skeletal, *Skeleton, Contact.BoneIndex)) * FVector4(Contact.Offset, 1.0f))
+                    : World.TransformPosition(Contact.Offset);
                 const float    Radius   = Contact.Radius * Scale;
 
                 if (!Contact.bHasPrev || Math::Distance(Position, Contact.PrevPosition) > kTeleportDistance)
@@ -413,7 +407,7 @@ namespace Lumina
             {
                 Interactor.ExposureCountdown = kExposureIntervalFrames - 1u + (Entity.Value % 3u);
                 SRayCastSettings Cover = Ray;
-                Cover.Start = Transform.GetWorldLocation() + FVector3(0.0f, 1.5f * Scale, 0.0f);
+                Cover.Start = Transform.Transform.GetLocation() + FVector3(0.0f, 1.5f * Scale, 0.0f);
                 Cover.End   = Cover.Start - FallDirection * kExposureRayLength;
                 const TOptional<SRayResult> Roof = Physics->CastRay(Cover);
                 Interactor.RainExposure = Roof.IsSet() && Roof->bHit ? 0.0f : 1.0f;

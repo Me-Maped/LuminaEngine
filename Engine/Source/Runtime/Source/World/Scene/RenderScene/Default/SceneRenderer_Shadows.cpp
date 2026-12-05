@@ -5,8 +5,6 @@ namespace Lumina
 {
     namespace
     {
-        // Covers a 4x4 open-world terrain tiling with shadow casting enabled on every tile.
-        constexpr uint32 kMaxTerrainHeightfields = 16u;
         constexpr uint32 kTerrainShadowSteps      = 48u;
 
         // How far past a receiver a distance-field caster can still shade it.
@@ -53,8 +51,12 @@ namespace Lumina
             RHI::TGPUSpan<FTransform3x4>      RetainedTransforms;
             RHI::TGPUSpan<FInstanceStatic>    RetainedStatic;
             RHI::TGPUSpan<uint32>             LargeObjects;
+            RHI::TGPUSpan<uint32>             MoverBits;
+            uint32                            Casters;
+            uint32                            _Pad[3];
             FDFObjectGrid                     Grid;
         };
+        static_assert(offsetof(FDFGridCullArgs, Grid) == 112);
 
         // Mirror of FPushConstants in DistanceFieldGridBin.slang.
         struct FDFGridBinArgs
@@ -70,19 +72,6 @@ namespace Lumina
             RHI::TGPUSpan<uint32> CellCounts;
         };
 
-        // Mirror of FTerrainHeightfield in TerrainHeightfield.slang.
-        struct FTerrainHeightfieldGPU
-        {
-            FVector2 OriginXZ;
-            float    Stride;
-            float    OriginY;
-            float    MaxHeight;
-            float    Resolution;
-            uint32   HeightmapIndex;
-            float    _Pad;
-        };
-        static_assert(sizeof(FTerrainHeightfieldGPU) == 32);
-
         // Mirror of FPushConstants in WorldDistanceFieldUpdate.slang.
         struct FWorldDFUpdateArgs
         {
@@ -91,11 +80,8 @@ namespace Lumina
             uint32                          Levels[FWorldDistanceField::kLevels];
             uint32                          _Pad;
             FDFObjectGrid                   Grid;
-            uint32                          NumTerrains;
-            uint32                          _Pad1[3];
-            FTerrainHeightfieldGPU          Terrains[kMaxTerrainHeightfields];
         };
-        static_assert(offsetof(FWorldDFUpdateArgs, Grid) == 160 && offsetof(FWorldDFUpdateArgs, Terrains) == 288);
+        static_assert(offsetof(FWorldDFUpdateArgs, Grid) == 160);
 
         // Mirror of FPushConstants in DistanceFieldAO.slang.
         struct FDistanceFieldAOArgs
@@ -109,9 +95,16 @@ namespace Lumina
             float         MaxDistance;
             float         ViewDistance;
             FWorldDistanceFieldGPU Field;
-            uint32        NumTerrains;
-            FTerrainHeightfieldGPU Terrains[kMaxTerrainHeightfields];
+            uint32        bMovers;
+            uint32        _Pad0;
+            FDFObjectGrid Movers;
         };
+        static_assert(offsetof(FDistanceFieldAOArgs, Movers) == 192);
+
+        // Columns of the near mover grid across DF AO's view distance, each a few meters wide.
+        constexpr uint32 kDFAOMoverGridDimension = 32u;
+        // Mirror of kConeTanHalf in DistanceFieldAO.slang, how wide a cone grows per meter it travels.
+        constexpr float  kDFAOConeTanHalf = 0.55f;
 
         // The field update reads a built grid's spans, and a grid of no cells, which no brick column falls inside, when there is none.
         FDFObjectGrid MakeGridArgs(const FDistanceFieldGrid& Grid, const FDistanceFieldGridPlacement& Placement)
@@ -136,39 +129,6 @@ namespace Lumina
         }
 
 
-        // Every casting terrain, not only those in view, since a ridge behind the camera still shades and occludes what is in front. Returns how many there were.
-        template<typename TExtracts, typename TStates>
-        uint32 GatherTerrainHeightfields(const TExtracts& Extracts, const TStates& States, FTerrainHeightfieldGPU (&Out)[kMaxTerrainHeightfields], uint32& OutCount)
-        {
-            OutCount = 0u;
-            uint32 NumCasting = 0u;
-            for (const auto& Terrain : Extracts)
-            {
-                if (!Terrain.bCastShadow || Terrain.Resolution < 2)
-                {
-                    continue;
-                }
-                ++NumCasting;
-                const auto StateIt = States.Find(Terrain.Entity);
-                if (OutCount >= kMaxTerrainHeightfields || StateIt == nullptr || !StateIt->HeightmapTexture)
-                {
-                    continue;
-                }
-
-                const FVector3 Origin = FVector3(Terrain.WorldMatrix[3]);
-                const float    Half   = Terrain.TileWorldSize * 0.5f;
-
-                FTerrainHeightfieldGPU& Record = Out[OutCount++];
-                Record.OriginXZ       = FVector2(Origin.x - Half, Origin.z - Half);
-                Record.Stride         = Terrain.TileWorldSize / (float)(Terrain.Resolution - 1);
-                Record.OriginY        = Origin.y;
-                Record.MaxHeight      = Terrain.MaxHeight;
-                Record.Resolution     = (float)Terrain.Resolution;
-                Record.HeightmapIndex = (uint32)StateIt->HeightmapTexture.GetResourceID();
-            }
-            return NumCasting;
-        }
-
         // Mirror of FPushConstants in SunFarShadow.slang.
         struct FSunFarShadowArgs
         {
@@ -179,14 +139,12 @@ namespace Lumina
             float    TanHalfAngle;
             float    TerrainMaxDistance;
             uint32   TerrainSteps;
-            uint32   NumTerrains;
-            float    _Pad;
+            uint32   _Pad[2];
             FWorldDistanceFieldGPU Field;
             float    DFNear;
             float    DFFar;
             float    DFMaxTrace;
             uint32   bDistanceField;
-            FTerrainHeightfieldGPU Terrains[kMaxTerrainHeightfields];
         };
 
         // Mirror of FPushConstants in SunContactShadow.slang.
@@ -209,7 +167,9 @@ namespace Lumina
         // Past this distance the reach covers too few pixels for the march to find a gap the shadow map misses.
         constexpr float kSunContactMinPixels = 2.0f;
 
-        // Matches kTile in SunContactShadow.slang, whose groups resolve their ordered jitter in shared memory.
+        // Matches the trace's numthreads in SunContactShadow.slang.
+        constexpr uint32 kSunContactTraceGroup = 8u;
+        // Matches kTile in SunContactResolve.slang, whose groups resolve their ordered jitter in shared memory.
         constexpr uint32 kSunContactTile = 16u;
     }
 
@@ -276,18 +236,13 @@ namespace Lumina
         Args.ToSun              = Settings.ToSun;
         Args.TanHalfAngle       = Settings.TanHalfAngle;
         Args.TerrainMaxDistance = Settings.TerrainDistance;
-        Args.TerrainSteps       = kTerrainShadowSteps;
+        // The pass also runs for distance field shadows alone, so the light's terrain switch has to reach the shader.
+        Args.TerrainSteps       = Settings.bTerrain ? kTerrainShadowSteps : 0u;
         Args.DFNear             = Settings.DFNear;
         Args.DFFar              = Settings.DFFar;
         Args.DFMaxTrace         = kSunDFMaxTrace;
         Args.Field              = MakeWorldDistanceFieldArgs();
         Args.bDistanceField     = (Settings.bDistanceField && Args.Field.NumLevels > 0u) ? 1u : 0u;
-
-        const uint32 NumCastingTerrains = GatherTerrainHeightfields(Frame.Extracts.TerrainExtracts, TerrainGPUStates, Args.Terrains, Args.NumTerrains);
-        if (NumCastingTerrains > kMaxTerrainHeightfields)
-        {
-            LOG_WARN_ONCE("Renderer: the sun far shadow needed {} casting terrains but can only hold {}, so far shadows lose casters.", NumCastingTerrains, kMaxTerrainHeightfields);
-        }
 
         // Runs even with nothing to trace yet, since the lighting reads whatever this leaves in the mask.
         DispatchCompute(CL, TraceCS, Args,
@@ -311,8 +266,9 @@ namespace Lumina
         }
 
         static const FShaderH ContactCS = FShaderLibrary::Get("SunContactShadow.slang");
+        static const FShaderH ResolveCS = FShaderLibrary::Get("SunContactResolve.slang");
         const int32 OutputSlot = Mask.GetMipUAVIndex(0);
-        if (!ContactCS || OutputSlot < 0)
+        if (!ContactCS || !ResolveCS || OutputSlot < 0)
         {
             return;
         }
@@ -333,6 +289,16 @@ namespace Lumina
         Args.MinPixels      = kSunContactMinPixels;
 
         DispatchCompute(CL, ContactCS, Args,
+            RenderUtils::GetGroupCount(Args.ScreenSize[0], kSunContactTraceGroup),
+            RenderUtils::GetGroupCount(Args.ScreenSize[1], kSunContactTraceGroup), 1);
+
+        RHI::CmdBarrier(CL,
+            RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite,
+            RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite);
+
+        // The trace filled red whether or not the far trace ran, so the resolve always reads the mask back.
+        Args.FarMaskIndex = (uint32)Mask.GetResourceID();
+        DispatchCompute(CL, ResolveCS, Args,
             RenderUtils::GetGroupCount(Args.ScreenSize[0], kSunContactTile),
             RenderUtils::GetGroupCount(Args.ScreenSize[1], kSunContactTile), 1);
 
@@ -356,10 +322,14 @@ namespace Lumina
         ScenePrimitives.SetStreamDistanceFieldSpheres(bWanted);
         if (!bWanted)
         {
+            // Nothing that moves while the field is off reaches it, so it starts over rather than coming back stale.
+            if (WorldDFIdleFrames == 0u)
+            {
+                WorldDistanceField.Reset();
+            }
             if (WorldDFIdleFrames < kIdleReleaseFrames && ++WorldDFIdleFrames == kIdleReleaseFrames)
             {
                 Out.bRelease = true;
-                WorldDistanceField.Reset();
             }
             return;
         }
@@ -429,11 +399,11 @@ namespace Lumina
                 Known->Min = Min;
                 Known->Max = Max;
             }
-            else if (Terrain.HeightUpload == 1u)
+            else if (Terrain.HeightChange == FFrameData::EHeightChange::Full)
             {
                 WorldDistanceField.TouchBox(Min, Max);
             }
-            else if (Terrain.HeightUpload == 2u)
+            else if (Terrain.HeightChange == FFrameData::EHeightChange::Rect)
             {
                 const float Stride = Terrain.TileWorldSize / (float)(Terrain.Resolution - 1);
                 WorldDistanceField.TouchBox(FVector3(Min.x + Terrain.HeightRectMin.x * Stride, Min.y, Min.z + Terrain.HeightRectMin.y * Stride),
@@ -467,6 +437,7 @@ namespace Lumina
                 RetireSceneImage(Level);
             }
             WorldDFGrid.Release();
+            DFAOMoverGrid.Release();
             bWorldDFAwaitingFresh = true;
         }
         // Once per frame, since every view of it shares the one camera-centered field.
@@ -542,10 +513,8 @@ namespace Lumina
             Placement.SpherePad = FWorldDistanceField::Band(Level) + FWorldDistanceField::VoxelSize(Level);
             Placement.MinRadius = FWorldDistanceField::MinCasterRadius(Level);
 
-            GatherTerrainHeightfields(RenderFrame->Extracts.TerrainExtracts, TerrainGPUStates, Args.Terrains, Args.NumTerrains);
-
             // An empty scene has no grid to build and no caster to merge, so its bricks rightly come out empty.
-            if (BuildDistanceFieldGrid(CL, WorldDFGrid, Placement))
+            if (BuildDistanceFieldGrid(CL, WorldDFGrid, Placement, EDistanceFieldGridCasters::Settled))
             {
                 Args.Grid = MakeGridArgs(WorldDFGrid, Placement);
                 RHI::Barriers::ComputeToCompute(CL);
@@ -571,7 +540,7 @@ namespace Lumina
         }
     }
 
-    bool FDefaultSceneRenderer::BuildDistanceFieldGrid(RHI::FCmdListH CL, FDistanceFieldGrid& Grid, const FDistanceFieldGridPlacement& Placement)
+    bool FDefaultSceneRenderer::BuildDistanceFieldGrid(RHI::FCmdListH CL, FDistanceFieldGrid& Grid, const FDistanceFieldGridPlacement& Placement, EDistanceFieldGridCasters Casters)
     {
         Grid.bReady = false;
         const FFrameData& Frame = *RenderFrame;
@@ -651,7 +620,13 @@ namespace Lumina
         Args.RetainedTransforms  = { RetainedTransformBuffer, RetainedSlots };
         Args.RetainedStatic      = { RetainedStaticBuffer, RetainedSlots };
         Args.LargeObjects        = { Grid.LargeObjects, kDFGridMaxLargeCasters };
+        Args.Casters             = (uint32)Casters;
         Args.Grid                = MakeGridArgs(Grid, Placement);
+        const TVector<uint32>& MoverBits = Frame.WorldDF.Update.MoverBits;
+        if (!MoverBits.IsEmpty())
+        {
+            Args.MoverBits = RHI::CopyTransientArray(MoverBits.GetData(), (uint32)MoverBits.Num());
+        }
         Grid.bReady = false;
 
         // Only the blocks holding a distance-field caster, unless the block table is not current.
@@ -755,7 +730,26 @@ namespace Lumina
         Args.MaxDistance   = MaxDistance;
         Args.ViewDistance  = ViewDistance;
         Args.Field         = MakeWorldDistanceFieldArgs();
-        GatherTerrainHeightfields(RenderFrame->Extracts.TerrainExtracts, TerrainGPUStates, Args.Terrains, Args.NumTerrains);
+
+        // The world field leaves out whatever is still moving, so those casters are traced from their own fields where they are this frame.
+        if (Args.Field.NumLevels > 0u && !RenderFrame->WorldDF.Update.MoverBits.IsEmpty())
+        {
+            const FVector3 Camera = RenderFrame->ViewVolume.GetViewPosition();
+            FDistanceFieldGridPlacement Placement;
+            Placement.Right     = FVector3(1.0f, 0.0f, 0.0f);
+            Placement.Up        = FVector3(0.0f, 0.0f, 1.0f);
+            Placement.Origin    = FVector2(Camera.x - ViewDistance, Camera.z - ViewDistance);
+            Placement.CellSize  = 2.0f * ViewDistance / (float)kDFAOMoverGridDimension;
+            Placement.Dimension = kDFAOMoverGridDimension;
+            // A pixel gathers its movers from its own cell, so each is binned over everywhere its cones could reach it from.
+            Placement.SpherePad = MaxDistance * (1.0f + kDFAOConeTanHalf);
+            if (BuildDistanceFieldGrid(CL, DFAOMoverGrid, Placement, EDistanceFieldGridCasters::Moving))
+            {
+                Args.Movers  = MakeGridArgs(DFAOMoverGrid, Placement);
+                Args.bMovers = 1u;
+                RHI::Barriers::ComputeToCompute(CL);
+            }
+        }
 
         DispatchCompute(CL, TraceCS, Args,
             RenderUtils::GetGroupCount(Args.OutputSize[0], 8u),

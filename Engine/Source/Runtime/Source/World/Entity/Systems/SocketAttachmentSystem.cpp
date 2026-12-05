@@ -9,6 +9,7 @@
 #include "BuoyancySystem.h"
 #include "RagdollSystem.h"
 
+#include "Animation/AnimGpuClip.h"
 #include "Animation/BindPose.h"
 #include "Animation/SkeletalMeshUtils.h"
 #include "Assets/AssetTypes/Mesh/StaticMesh/StaticMesh.h"
@@ -62,6 +63,8 @@ namespace Lumina
         QueuesNoCommands();
 
         RequireUpdate(EUpdateStage::PrePhysics);
+        // Again after physics, since a ragdoll writes its parent's bones there and the cache skips every other parent.
+        RequireUpdate(EUpdateStage::PostPhysics);
         RequireUpdate(EUpdateStage::Paused);
         // Last of the transform writers before physics, so an attachment follows its parent's final pose for the frame.
         RunsAfter<CAnimationSystem, CEntityScriptSystem, CMovementComponentSystem, CProjectileSystem, CPathFollowSystem, CBuoyancySystem, CRagdollSystem>();
@@ -129,12 +132,20 @@ namespace Lumina
                 // An unchanged pose, with nobody else having moved the child, leaves nothing to do.
                 const bool bPosed = SkeletalMesh->BoneTransforms.Num() == Skeleton->GetNumBones();
                 const bool bPoseUnchanged = Entry.PoseSerial == SkeletalMesh->PoseSerial && !SkeletalMesh->bRenderBonesDirty;
-                if (Entry.bWritten && bPoseUnchanged && SameTransform(Transform.LocalTransform, Entry.LastLocal))
+                if (Entry.bWritten && bPoseUnchanged && SameTransform(Transform.Transform, Entry.LastLocal))
                 {
                     return;
                 }
                 Entry.PoseSerial = SkeletalMesh->PoseSerial;
-                SocketTransform = bPosed ? SkeletalMesh->BoneTransforms[Entry.Bone] * Entry.Post : Entry.Post;
+                if (SkeletalMesh->bGpuPose && SkeletalMesh->GpuSkeleton == Skeleton)
+                {
+                    const FMatrix4 BoneGlobal = Anim::EvaluateWeightedBoneGlobal(*SkeletalMesh->GpuSkeleton, SkeletalMesh->GpuSamples, SkeletalMesh->GpuRootLockBone, Entry.Bone);
+                    SocketTransform = BoneGlobal * Skeleton->GetBone(Entry.Bone).InvBindMatrix * Entry.Post;
+                }
+                else
+                {
+                    SocketTransform = bPosed ? SkeletalMesh->BoneTransforms[Entry.Bone] * Entry.Post : Entry.Post;
+                }
             }
             else if (const SStaticMeshComponent* StaticMesh = StaticParents.TryGet<SStaticMeshComponent>(Parent))
             {
@@ -150,7 +161,7 @@ namespace Lumina
                     Entry.bResolved  = ResolveStatic(*StaticMesh, Attachment, Entry);
                     Entry.bWritten   = false;
                 }
-                if (!Entry.bResolved || (Entry.bWritten && SameTransform(Transform.LocalTransform, Entry.LastLocal)))
+                if (!Entry.bResolved || (Entry.bWritten && SameTransform(Transform.Transform, Entry.LastLocal)))
                 {
                     return;
                 }
@@ -163,15 +174,15 @@ namespace Lumina
 
             // The equality check keeps static sockets and frozen poses from re-dirtying every frame.
             const FTransform NewLocal(SocketTransform);
-            if (NewLocal != Transform.LocalTransform)
+            if (NewLocal != Transform.Transform)
             {
-                TransformMut->SetLocalTransform(NewLocal);
+                TransformMut->SetTransform(NewLocal);
             }
-            Entry.LastLocal = Transform.LocalTransform;
+            Entry.LastLocal = Transform.Transform;
             Entry.bWritten  = true;
         };
 
-        // Each attachment writes only its own transform and cache slot, and SetLocalTransform is safe from any thread for disjoint entities.
+        // Each attachment writes only its own transform and cache slot, and SetTransform is safe from any thread for disjoint entities.
         Attachments.ParallelForEach(Attach, kSocketParallelGrain);
     }
 }

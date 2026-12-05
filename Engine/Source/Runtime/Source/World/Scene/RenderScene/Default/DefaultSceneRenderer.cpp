@@ -1,7 +1,9 @@
 #include "RuntimePCH.h"
 #include "SceneRendererInternal.h"
+#include "FileSystem/FileSystem.h"
 #include "Renderer/SMAA/AreaTex.h"
 #include "Renderer/SMAA/SearchTex.h"
+#include "Renderer/LTC/LTCTables.h"
 #include <bit>
 
 namespace Lumina
@@ -54,10 +56,8 @@ namespace Lumina
         {
             ECS::FRegistry& Registry = World->GetEntityRegistry();
 
-            MovedTransformConsumer = ECS::Utils::AddMovedTransformConsumer(Registry, true);
-            ScenePrimitives.SetMovedTransformConsumer(Registry, MovedTransformConsumer);
-
-            ScenePrimitives.Reset(&Registry);
+            ScenePrimitives.Reset();
+            LightSet.Attach(Registry);
         }
     }
 
@@ -71,11 +71,6 @@ namespace Lumina
         View.Upscaler    = bPrimary ? SelectUpscaler() : nullptr;
         View.Size        = bPrimary ? ComputeRenderSize(View.DisplaySize, View.Upscaler) : View.DisplaySize;
 
-        // Per-view clustered-lighting grid (built from this view's projection).
-        View.ClusterBuffer      = CreateSceneBuffer(sizeof(FCluster) * MaxClusters, "View.ClusterGrid");
-        View.ClusterRangeBuffer = CreateSceneBuffer(sizeof(uint32) * MaxClusters, "View.ClusterWordRanges");
-        View.bClusterGridDirty = true;   // fresh buffer has undefined contents.
-
         InitViewImages(View);
 
         return View;
@@ -86,7 +81,7 @@ namespace Lumina
         const FUIntVector2 ClampedSize = Math::Max(Size, FUIntVector2(1));
         for (int32 i = 1; i < SceneViews.Num(); ++i)
         {
-            if (!SceneViews[i].bEnabled && !SceneViews[i].bReservedForProbeBake && SceneViews[i].Size == ClampedSize)
+            if (!SceneViews[i].bEnabled && !SceneViews[i].bReservedForProbeBake && !SceneViews[i].bCapturePool && SceneViews[i].Size == ClampedSize)
             {
                 return i;
             }
@@ -137,6 +132,14 @@ namespace Lumina
             Shared.SMAASearch = RHI::Textures::Create(RHI::FTexture2DDesc{ .Width = SEARCHTEX_WIDTH, .Height = SEARCHTEX_HEIGHT, .Format = EFormat::R8_UNORM,
                                                                           .DebugName = "Shared.SMAASearch" });
             RHI::Textures::Upload(Shared.SMAASearch, 0, searchTexBytes, SEARCHTEX_SIZE, SEARCHTEX_WIDTH);
+
+            Shared.LTCMatrix = RHI::Textures::Create(RHI::FTexture2DDesc{ .Width = LTC::kTableSize, .Height = LTC::kTableSize, .Format = EFormat::RGBA32_FLOAT,
+                                                                         .DebugName = "Shared.LTCMatrix" });
+            RHI::Textures::Upload(Shared.LTCMatrix, 0, LTC::kMatrixTable, sizeof(LTC::kMatrixTable), LTC::kTableSize);
+
+            Shared.LTCAmplitude = RHI::Textures::Create(RHI::FTexture2DDesc{ .Width = LTC::kTableSize, .Height = LTC::kTableSize, .Format = EFormat::RG32_FLOAT,
+                                                                            .DebugName = "Shared.LTCAmplitude" });
+            RHI::Textures::Upload(Shared.LTCAmplitude, 0, LTC::kAmplitudeTable, sizeof(LTC::kAmplitudeTable), LTC::kTableSize);
 
             #if USING(WITH_EDITOR)
             const FString Dir = Paths::GetEngineResourceDirectory();
@@ -217,36 +220,24 @@ namespace Lumina
 
         if (World != nullptr)
         {
-            ECS::FRegistry& Registry = World->GetEntityRegistry();
-            // Before the consumer goes, so the interest the set raised is cleared on a consumer that still exists.
-            ScenePrimitives.Shutdown(Registry);
-            ECS::Utils::RemoveMovedTransformConsumer(Registry, MovedTransformConsumer);
-            MovedTransformConsumer = Constants::kIndexNoneU32;
+            ScenePrimitives.Reset();
+            LightSet.Detach();
         }
 
         RetireSceneImage(LightFunctionAtlas);
         RetireSceneImage(WidgetDepth);
 
-        // Per-view images + cluster buffers.
+        // Per-view images and light grids.
         for (FSceneView& View : SceneViews)
         {
             ReleaseViewImages(View);
-            if (View.ClusterBuffer)
-            {
-                RHI::Retire(View.ClusterBuffer);
-                View.ClusterBuffer = {};
-            }
-            if (View.ClusterRangeBuffer)
-            {
-                RHI::Retire(View.ClusterRangeBuffer);
-                View.ClusterRangeBuffer = {};
-            }
-            if (View.ClusterLightMaskBuffer)
-            {
-                RHI::Retire(View.ClusterLightMaskBuffer);
-                View.ClusterLightMaskBuffer = {};
-            }
+            View.ViewLightBuffer.Release();
+            View.LightTileMaskBuffer.Release();
+            View.LightGridBuffer.Release();
         }
+        RetainedLightBuffer.Release();
+        RetainedLightBoundsBuffer.Release();
+        RetainedLightLayerBuffer.Release();
         SceneViews.Reset();
         CurrentView = nullptr;
 
@@ -300,6 +291,7 @@ namespace Lumina
             }
         }
         WorldDFGrid.Release();
+        DFAOMoverGrid.Release();
         for (FSceneImage& Level : WorldDFLevels)
         {
             RetireSceneImage(Level);
@@ -308,6 +300,7 @@ namespace Lumina
         DistanceFieldBlockListBuffer.Release();
         SkinnedMeshletBoundsBuffer.Release();
         SkinnedMeshletConeBuffer.Release();
+        GpuPoses.Release();
         SurfaceDescBuffer.Release();
         for (FSceneBuffer& Arena : BoneArenaRing)
         {
@@ -344,6 +337,7 @@ namespace Lumina
         for (uint32 Slot = 0; Slot < RHI::kFramesInFlight; ++Slot)
         {
             RenderBucketRing[Slot].Release();
+            ViewDrawBaseRing[Slot].Release();
             MeshletDrawListRing[Slot].Release();
             MeshDrawArgsRing[Slot].Release();
             FrameScratchRing[Slot].Release();
@@ -371,16 +365,12 @@ namespace Lumina
         // Render-phase-owned terrain / particle GPU state.
         for (auto& [Entity, State] : TerrainGPUStates)
         {
-            RetireSceneImage(State.HeightmapTexture);
-            RetireSceneImage(State.NormalTexture);
-            RetireSceneImage(State.LayerWeightTexture);
-            FreeBuffer(State.ChunkInfoBuffer);
-            FreeBuffer(State.MeshletInfoBuffer);
-            FreeBuffer(State.VisibleMeshletBuffer);
-            FreeBuffer(State.ChunkLevelBuffer);
-            FreeBuffer(State.IndirectDrawBuffer);
+            State.ForEachBuffer([&](RHI::FGPUAllocation& Buffer) { FreeBuffer(Buffer); });
         }
         TerrainGPUStates.Reset();
+        RetireSceneImage(TerrainHeightAtlas);
+        RetireSceneImage(TerrainNormalAtlas);
+        RetireSceneImage(TerrainWeightAtlas);
 
         // Through the same release as a dying emitter, so a buffer added to the state cannot be missed here.
         for (auto& [Entity, States] : ParticleGPUStates)
@@ -465,10 +455,17 @@ namespace Lumina
 
     namespace
     {
+        // High and Ultra reflections keep sixteen bits per normal axis, since ten band every reflection on a mirror coat.
+        EFormat GBufferNormalFormat()
+        {
+            const CRendererSettings* Settings = GetDefault<CRendererSettings>();
+            return Settings != nullptr && Settings->ReflectionQuality >= EReflectionQuality::High ? EFormat::RGBA16_UNORM : EFormat::R10G10B10A2_UNORM;
+        }
+
         TConsoleVar<bool> CVarAsyncCompute(
             "r.AsyncCompute",
             true,
-            "Run the GTAO trace and aerial perspective on the async compute queue, overlapping the shadow raster.");
+            "Run the GTAO trace on the async compute queue, overlapping the shadow raster.");
 
         // Clockwise front faces because the projection bakes the Y-flip, and the caller sets the scene root since it is per-list too.
         RHI::FCmdListH OpenSceneCommandList(RHI::EQueueType Queue)
@@ -485,7 +482,7 @@ namespace Lumina
 
         bool IsAsyncComputeEnabled()
         {
-            return CVarAsyncCompute.GetValue() && RHI::SupportsAsyncCompute();
+            return CVarAsyncCompute.GetValue() && RHI::GetDeviceCaps().bAsyncCompute;
         }
 
         TConsoleVar<bool> CVarAsyncFrameCull(
@@ -542,464 +539,24 @@ namespace Lumina
 
         DropStaleFrozenOcclusion(Frame);
 
-        // Publish this frame's stats for the editor-side GetRenderStats() reader.
-        RenderStats = Frame.FrameStats;
-
-        RHI::FCmdListH CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
-
-        const bool bAsyncCompute = IsAsyncComputeEnabled();
-        const bool bCullOnCompute = bAsyncCompute && ShouldCullOnCompute(Frame);
-        bVirtualShadowsThisFrame = false;
-        RHI::FSemaphoreInfo AsyncComputeWait = {};
-        bool bShadingWaitSubmitted = false;
-
-        // Captures and probe bakes draw the scene again past the upscale, and a callback there may read anything.
-        const bool bLateSceneReaders = !Frame.Views.CaptureViews.IsEmpty() || Frame.ReflectionProbes.BakingProbe >= 0
-                                    || HasRenderCallbacks(ERenderStage::AfterPostProcess) || HasRenderCallbacks(ERenderStage::Overlay);
-
-        RHI::FCmdListH CullCL = CL;
-        if (bCullOnCompute)
+#if !defined(LE_SHIPPING)
+        if (RHI::IsCollectingStats())
         {
-            LUMINA_PROFILE_SECTION("Async Compute Handoff");
-            CullCL = OpenSceneCommandList(RHI::EQueueType::Compute);
-            RHI::CmdBeginMarker(CullCL, "RenderView Frame Cull");
+            RHI::GetLastFrameCommandCounts(RenderStats.NumDraws, RenderStats.NumDispatches);
         }
-
-        BeginFrameScratch(CullCL, Frame);
-        GrassCursorCursor = 0;
-        
-        {
-            RHI::CmdBeginMarker(CL, "RenderView Geometry");
-
-            {
-                // World-space widget RTs rasterize before the scene's widget pass samples them.
-                SCENE_GPU_SCOPE(CL, "RmlUi Widgets");
-                RmlUi::RenderWorldWidgets(World, CL);
-            }
-
-            ResetPass_Render(CL);
-
-            {
-                SCENE_GPU_SCOPE(CullCL, "Compile Draw Commands");
-                CompileDrawCommands_Render(CullCL);
-            }
-
-            if (bCullOnCompute)
-            {
-                LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                RHI::CmdEndMarker(CullCL);
-                RHI::CmdSetSceneRoot(CL, SceneBindings);
-            }
-
-            PrepareSceneColorForCallbacks(CL);
-            RunRenderCallbacks(CL, ERenderStage::FrameStart);
-
-            SkyCubeCapturePass(CL);
-            TexturePaintPass(CL);
-            TerrainUpdatePass(CL);
-            TerrainCullPass(CL);
-
-            {
-                SkinningPass(CL);
-
-                {
-                    SCENE_GPU_SCOPE(CL, "VisBuffer Early");
-                    VisBufferPass(CL, CurrentCameraEarlyView, /*bClear*/ true, ECullPhase::Early);
-                }
-                // Merged before the pyramid, so the late cull occludes against what compute drew as well.
-                VisBufferComputeRasterPass(CL, /*bLate*/ false);
-
-                // Before the pyramid, so custom geometry occludes the late cull like terrain does.
-                CallbackDepthPass(CL);
-                
-                if (!FrameSettings.bFreezeCulling)
-                {
-                    SCENE_GPU_SCOPE(CL, "Depth Pyramid (Mid)");
-                    DepthPyramidPass(CL);
-                }
-                
-                MeshletCullPass(CL, EMeshletSlice::Late);
-
-                {
-                    SCENE_GPU_SCOPE(CL, "VisBuffer Late");
-                    VisBufferPass(CL, CurrentCameraEarlyView, /*bClear*/ false, ECullPhase::Late);
-                }
-                VisBufferComputeRasterPass(CL, /*bLate*/ true);
-
-                CustomDepthStencilPass(CL);
-
-                // Shadow levels cull only now, against the pages the finished depth asks for, and ahead of GTAO so it cannot starve them.
-                if (bVirtualShadowsThisFrame)
-                {
-                    {
-                        SCENE_GPU_SCOPE(CL, "Virtual Shadow Pages");
-                        VirtualShadowPagePass(CL);
-                    }
-                    SCENE_GPU_SCOPE(CL, "Shadow Meshlet Cull");
-                    MeshletCullPass(CL, EMeshletSlice::Late, /*bShadowPhase*/ true);
-                }
-                CopyCullTotalsForReadback(CL);
-
-                // GTAO's prefilter is the last reader of depth before shading, so compute only ever needs GTAO's own working depth.
-                const bool bGTAOPrefiltered = GTAOPass(CL, EGTAOStage::Prefilter);
-
-                // On graphics before the working depth goes to compute, and long before the lighting reads it.
-                if (bGTAOPrefiltered && IsScreenSpaceGITraced())
-                {
-                    SCENE_GPU_SCOPE(CL, "Screen Space GI");
-                    ScreenSpaceGIPass(CL);
-                }
-                const FSceneImage& GTAOWorkingDepth = GetNamedImage(ENamedImage::GTAOWorkingDepth);
-
-                RHI::FCmdListH ComputeCL = CL;
-                RHI::FCmdListH GeometryCL = {};
-                if (bAsyncCompute)
-                {
-                    LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                    if (bGTAOPrefiltered)
-                    {
-                        RHI::CmdReleaseTexture(CL, GTAOWorkingDepth.Texture, RHI::EQueueType::Compute);
-                    }
-                    RHI::CmdEndMarker(CL);
-
-                    // Held until the overlap has recorded, so the staging fills run under the whole recording rather than its head.
-                    GeometryCL = CL;
-
-                    ComputeCL = OpenSceneCommandList(RHI::EQueueType::Compute);
-                    RHI::CmdSetSceneRoot(ComputeCL, SceneBindings);
-                    RHI::CmdBeginMarker(ComputeCL, "RenderView Async Compute");
-                    if (bGTAOPrefiltered)
-                    {
-                        RHI::CmdAcquireTexture(ComputeCL, GTAOWorkingDepth.Texture, RHI::EQueueType::Graphics);
-                    }
-                }
-
-                const bool bGTAOWritten = bGTAOPrefiltered && GTAOPass(ComputeCL, EGTAOStage::Trace);
-
-                bool bAerialWritten = false;
-                {
-                    SCENE_GPU_SCOPE(ComputeCL, "Aerial Perspective");
-                    bAerialWritten = AerialPerspectivePass(ComputeCL);
-                }
-
-                // Only what graphics reads goes back; GTAO's scratch images stay on compute and are rewritten each frame.
-                TInlineVector<RHI::FTextureH, 3> ComputeOutputs;
-                if (bGTAOWritten)
-                {
-                    ComputeOutputs.Add(GetNamedImage(ENamedImage::GTAOBlur).Texture);
-                }
-                if (bAerialWritten)
-                {
-                    ComputeOutputs.Add(GetNamedImage(ENamedImage::AerialInScatter).Texture);
-                    ComputeOutputs.Add(GetNamedImage(ENamedImage::AerialTransmittance).Texture);
-                }
-
-                if (bAsyncCompute)
-                {
-                    LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                    for (RHI::FTextureH Texture : ComputeOutputs)
-                    {
-                        RHI::CmdReleaseTexture(ComputeCL, Texture, RHI::EQueueType::Graphics);
-                    }
-                    RHI::CmdEndMarker(ComputeCL);
-
-                    CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
-                    RHI::CmdSetSceneRoot(CL, SceneBindings);
-                    RHI::CmdBeginMarker(CL, "RenderView Overlap");
-                }
-
-                // Nothing up to the lighting reads AO or the aerial LUTs, and the clusters are built here because the fog below needs them before the wait.
-                {
-                    SCENE_GPU_SCOPE(CL, "Cluster Build");
-                    ClusterBuildPass(CL);
-                }
-
-                {
-                    SCENE_GPU_SCOPE(CL, "Light Cull");
-                    LightCullPass(CL);
-                }
-
-                PointShadowPass(CL);
-                SpotShadowPass(CL);
-                VirtualShadowRasterPass(CL);
-
-                WeatherOcclusionPass(CL);
-                WeatherInteractionPass(CL);
-                GroundFogObstaclePass(CL);
-                GroundFogSimPass(CL);
-
-                LightFunctionPass(CL);
-
-                WorldDistanceFieldPass(CL);
-                SunFarShadowPass(CL);
-
-                IrradianceConvolutionPass(CL);
-                PrefilterEnvMapPass(CL);
-                DecalPass(CL);
-
-                // Shares the cloud noise volume with the clouds below, so both stay on the queue that baked it.
-                CloudShadowMapPass(CL);
-
-                {
-                    SCENE_GPU_SCOPE(CL, "Environment");
-                    EnvironmentPass(CL);
-                }
-
-                // Camera-only base for terrain and sky; the material pass then overwrites its own pixels.
-                if (IsVelocityWanted())
-                {
-                    SCENE_GPU_SCOPE(CL, "Velocity");
-                    VelocityPass(CL);
-                }
-
-                VisBufferClassifyPass(CL);
-                MaterialGBufferPass(CL);
-                SunContactShadowPass(CL);
-                // After the GBuffer for its smooth normals, which depth alone would facet.
-                DistanceFieldAOPass(CL);
-                VolumetricCloudPass(CL);
-                FroxelInjectPass(CL);
-                FroxelIntegratePass(CL);
-                FogShaftPass(CL);
-                GroundFogMarchPass(CL);
-
-                // Here rather than at the end, since nothing later reads the past and the next frame's cull may rewrite the present after this.
-                RHI::CmdBarrier(CL,
-                    RHI::EStageFlags::Compute | RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferWrite | RHI::EAccessFlags::ShaderWrite,
-                    RHI::EStageFlags::Transfer | RHI::EStageFlags::Compute,
-                    RHI::EAccessFlags::TransferRead | RHI::EAccessFlags::TransferWrite | RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite);
-                SnapshotMotionState(CL);
-
-                RHI::CmdEndMarker(CL);
-
-                // Its own submission, since the wait on the compute queue belongs only to the work that reads its outputs.
-                if (bAsyncCompute)
-                {
-                    LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                    // The retained re-send and its staging fills have to land before the first segment runs.
-                    WaitDeferredStageFills();
-
-                    // The cull waits for last frame's readers of what it rewrites, and the geometry waits for the cull.
-                    RHI::FSemaphoreInfo CullWait = {};
-                    if (bCullOnCompute)
-                    {
-                        const RHI::FSemaphoreInfo Gate = { RHI::GetQueueTimeline(RHI::EQueueType::Graphics), FrameCullGateValue };
-                        const uint64 CullValue = RHI::Submit(RHI::EQueueType::Compute, TSpan<const RHI::FCmdListH>{&CullCL, 1},
-                                                             FrameCullGateValue != 0 ? TSpan<const RHI::FSemaphoreInfo>{&Gate, 1}
-                                                                                     : TSpan<const RHI::FSemaphoreInfo>{});
-                        CullWait = { RHI::GetQueueTimeline(RHI::EQueueType::Compute), CullValue };
-                    }
-
-                    const uint64 GeometryValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&GeometryCL, 1},
-                                                             bCullOnCompute ? TSpan<const RHI::FSemaphoreInfo>{&CullWait, 1}
-                                                                            : TSpan<const RHI::FSemaphoreInfo>{});
-                    AsyncComputeWait = { RHI::GetQueueTimeline(RHI::EQueueType::Graphics), GeometryValue };
-                    const uint64 ComputeValue = RHI::Submit(RHI::EQueueType::Compute, TSpan<const RHI::FCmdListH>{&ComputeCL, 1},
-                                                            TSpan<const RHI::FSemaphoreInfo>{&AsyncComputeWait, 1});
-                    AsyncComputeWait = { RHI::GetQueueTimeline(RHI::EQueueType::Compute), ComputeValue };
-
-                    RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&CL, 1});
-                    CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
-                    RHI::CmdSetSceneRoot(CL, SceneBindings);
-                }
-                RHI::CmdBeginMarker(CL, "RenderView Shading");
-                if (bAsyncCompute)
-                {
-                    LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                    for (RHI::FTextureH Texture : ComputeOutputs)
-                    {
-                        RHI::CmdAcquireTexture(CL, Texture, RHI::EQueueType::Compute);
-                    }
-                }
-
-                {
-                    DeferredLightingPass(CL);
-
-                    #if USING(WITH_EDITOR)
-                    PickerResolvePass(CL);
-                    #endif
-                    #if !defined(LE_SHIPPING)
-                    SceneDebugViewPass(CL);
-                    #endif
-                }
-
-                #if !defined(LE_SHIPPING)
-                VelocityDebugPass(CL);
-                #endif
-
-                RunRenderCallbacks(CL, ERenderStage::AfterOpaque);
-                
-                ScreenSpaceReflectionsPass(CL);
-
-                // Lit opaque color before the atmosphere fogs it, which is what next frame's indirect diffuse bounces.
-                if (WantsScreenSpaceGI(*CurrentView))
-                {
-                    SCENE_GPU_SCOPE(CL, "Screen Space GI History");
-                    CaptureScreenSpaceGIHistory(CL);
-                }
-
-                // Before translucency, which fogs itself in BasePixelPass; this sees only opaque depth.
-                {
-                    SCENE_GPU_SCOPE(CL, "Atmosphere Composite");
-                    AtmosphereCompositePass(CL);
-                }
-
-                // After the composite, which would take water with nothing beneath it for sky; the water hazes itself.
-                WaterPass(CL);
-                TransparentPass(CL);
-                OITResolvePass(CL);
-                UnorderedTranslucentPass(CL);
-                BatchedTriangleDraw(CL);
-
-                {
-                    SCENE_GPU_SCOPE(CL, "Batched Lines");
-                    BatchedLineDraw(CL);
-                }
-
-                ParticleSimulatePass(CL);
-                ParticleSortPass(CL);
-                ParticleRenderPass(CL);
-
-                WeatherDrawPass(CL);
-                ReleaseIdleWeatherResources();
-                ReleaseIdleGroundFogResources();
-
-                {
-                    SCENE_GPU_SCOPE(CL, "Billboards");
-                    BillboardPass(CL);
-                }
-
-                SpritePass(CL);
-
-                // World-space text, pre-tone-map into HDR + Picker (one MRT pass), like billboards.
-                {
-                    SCENE_GPU_SCOPE(CL, "Text");
-                    TextPass(CL);
-                }
-
-                #if USING(WITH_EDITOR)
-                WidgetPickerPass(CL);
-                // After the last picker RT write; readback happens lazily in GetEntityAtPixel.
-                IssuePickerReadback(CL);
-                #endif
-
-                RunRenderCallbacks(CL, ERenderStage::AfterTranslucency);
-
-                UnderwaterPass(CL);
-                DepthOfFieldPass(CL);
-                BloomPass(CL);
-                AutoExposurePass(CL);
-
-                // The next frame's compute cull starts here, beside the upscale, unless something after it renders the scene again or it culls on graphics.
-                if (bCullOnCompute && !bLateSceneReaders)
-                {
-                    LUMINA_PROFILE_SECTION("Async Compute Handoff");
-                    RHI::CmdEndMarker(CL);
-                    WaitDeferredStageFills();
-                    FrameCullGateValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&CL, 1},
-                                                     TSpan<const RHI::FSemaphoreInfo>{&AsyncComputeWait, 1});
-                    bShadingWaitSubmitted = true;
-                    CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
-                    RHI::CmdSetSceneRoot(CL, SceneBindings);
-                    RHI::CmdBeginMarker(CL, "RenderView Post");
-                }
-
-                // After exposure, which an upscaler such as DLSS reads, and before anything runs at display resolution.
-                if (IsUpscalingView(*CurrentView))
-                {
-                    SCENE_GPU_SCOPE(CL, "Upscale");
-                    UpscalePass(CL);
-                }
-
-                {
-                    SCENE_GPU_SCOPE(CL, "Tone Mapping");
-                    ToneMappingPass(CL);
-                }
-
-                PostProcessMaterialPass(CL);
-
-                RunRenderCallbacks(CL, ERenderStage::AfterPostProcess);
-
-                if (IsSMAAEnabledFor(*CurrentView))
-                {
-                    SCENE_GPU_SCOPE(CL, "SMAA");
-                    SMAAEdgeDetectionPass(CL);
-                    SMAABlendWeightPass(CL);
-                    SMAANeighborhoodBlendPass(CL);
-                }
-
-                // Before the outline and the widgets, which own the resolved output and must not be blended.
-                if (IsSMAAT2xEnabled())
-                {
-                    SCENE_GPU_SCOPE(CL, "Temporal Resolve");
-                    TemporalResolvePass(CL);
-                }
-
-                #if USING(WITH_EDITOR)
-                // After the temporal resolve, since its lines are anti-aliased analytically and jitter would only blur them.
-                {
-                    SCENE_GPU_SCOPE(CL, "Editor Grid");
-                    EditorGridPass(CL);
-                }
-
-                // After SMAA so the neighborhood blend cannot smear the outline, before Widgets so UI wins.
-                SelectionOutlinePass(CL);
-                #endif
-
-                RunRenderCallbacks(CL, ERenderStage::Overlay);
-
-                WidgetPass(CL);
-
-                #if !defined(LE_SHIPPING)
-                DebugTextPass(CL);
-                #endif
-
-                for (const FFrameData::FCaptureViewData& Capture : Frame.Views.CaptureViews)
-                {
-                    if (Capture.SceneViewIndex <= 0 || Capture.SceneViewIndex >= SceneViews.Num())
-                    {
-                        continue;
-                    }
-
-                    SCENE_GPU_SCOPE(CL, "Capture View");
-
-                    FSceneView& View = SceneViews[Capture.SceneViewIndex];
-                    PointAtView(View);
-
-                    CurrentCameraEarlyView = Capture.CameraViewIndex;
-
-                    SetSceneRoot(CL, View,
-                        RHI::CopyTransient(MakeSecondaryViewGlobals(Capture.SceneGlobalData)));
-
-                    RenderCaptureView(CL);
-                }
-
-                ReflectionProbeBakePass(CL);
-            }
-
-            {
-                // Screen-space world UI composites onto the primary display-referred output.
-                SCENE_GPU_SCOPE(CL, "RmlUi World UI");
-                RmlUi::RenderWorldUI(World, CL);
-            }
-
-            Barriers::RasterToRead(CL);
-
-            RHI::CmdEndMarker(CL);
-        }
-
-        // After every material lane has run, so the accumulated mask is this frame's complete demand.
-        CollectStreamingFeedback(CL);
-
-        WaitDeferredStageFills();
-        const bool bWaitCompute = bAsyncCompute && !bShadingWaitSubmitted;
-        const uint64 FinalValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&CL, 1},
-                    bWaitCompute ? TSpan<const RHI::FSemaphoreInfo>{&AsyncComputeWait, 1} : TSpan<const RHI::FSemaphoreInfo>{});
-
-        if (!bShadingWaitSubmitted)
-        {
-            FrameCullGateValue = FinalValue;
-        }
+#endif
+
+        FFrameSegments Segments = BeginFrameSegments(Frame);
+        RenderGeometrySegment(Segments);
+        BeginComputeSegment(Segments);
+        RenderComputeSegment(Segments);
+        BeginOverlapSegment(Segments);
+        RenderOverlapSegment(Segments);
+        BeginShadingSegment(Segments);
+        RenderShadingSegment(Segments);
+        BeginPostSegment(Segments);
+        RenderPostSegment(Segments);
+        SubmitFrameSegments(Segments);
 
         if (FramesComposited == 0)
         {
@@ -1009,6 +566,484 @@ namespace Lumina
         ++FramesComposited;
 
         RenderFrame = nullptr;
+    }
+
+    FDefaultSceneRenderer::FFrameSegments FDefaultSceneRenderer::BeginFrameSegments(const FFrameData& Frame)
+    {
+        FFrameSegments Segments;
+        Segments.CL                = OpenSceneCommandList(RHI::EQueueType::Graphics);
+        Segments.bAsyncCompute     = IsAsyncComputeEnabled();
+        Segments.bCullOnCompute    = Segments.bAsyncCompute && ShouldCullOnCompute(Frame);
+        Segments.bLateSceneReaders = !Frame.Views.CaptureViews.IsEmpty() || Frame.ReflectionProbes.BakingProbe >= 0
+                                  || HasRenderCallbacks(ERenderStage::AfterPostProcess) || HasRenderCallbacks(ERenderStage::Overlay);
+        bVirtualShadowsThisFrame = false;
+
+        Segments.CullCL = Segments.CL;
+        if (Segments.bCullOnCompute)
+        {
+            LUMINA_PROFILE_SECTION("Async Compute Handoff");
+            Segments.CullCL = OpenSceneCommandList(RHI::EQueueType::Compute);
+            RHI::CmdBeginMarker(Segments.CullCL, "RenderView Frame Cull");
+        }
+
+        BeginFrameScratch(Segments.CullCL, Frame);
+        GrassCursorCursor = 0;
+        return Segments;
+    }
+
+    void FDefaultSceneRenderer::RenderGeometrySegment(FFrameSegments& Segments)
+    {
+        RHI::FCmdListH  CL             = Segments.CL;
+        RHI::FCmdListH  CullCL         = Segments.CullCL;
+        const bool      bCullOnCompute = Segments.bCullOnCompute;
+
+        RHI::CmdBeginMarker(CL, "RenderView Geometry");
+
+        {
+            // World-space widget RTs rasterize before the scene's widget pass samples them.
+            SCENE_GPU_SCOPE(CL, "RmlUi Widgets");
+            RmlUi::RenderWorldWidgets(World, CL);
+        }
+
+        ResetPass_Render(CL);
+
+        {
+            SCENE_GPU_SCOPE(CullCL, "Compile Draw Commands");
+            CompileDrawCommands_Render(CullCL);
+        }
+
+        if (bCullOnCompute)
+        {
+            LUMINA_PROFILE_SECTION("Async Compute Handoff");
+            RHI::CmdEndMarker(CullCL);
+            RHI::CmdSetSceneRoot(CL, SceneBindings);
+        }
+
+        PrepareSceneColorForCallbacks(CL);
+        RunRenderCallbacks(CL, ERenderStage::FrameStart);
+
+        AtmosphereLUTPass(CL);
+        {
+            // On graphics, since the sky pass below reads the same LUTs before the compute queue is waited on.
+            SCENE_GPU_SCOPE(CL, "Aerial Perspective");
+            AerialPerspectivePass(CL);
+        }
+        SkyCubeCapturePass(CL);
+        TexturePaintPass(CL);
+        TerrainUpdatePass(CL);
+        VirtualTexturePass(CL);
+        TerrainCullPass(CL);
+
+
+        SkinningPass(CL);
+
+        {
+            SCENE_GPU_SCOPE(CL, "VisBuffer Early");
+            VisBufferPass(CL, CurrentCameraEarlyView, /*bClear*/ true, ECullPhase::Early);
+        }
+        // Merged before the pyramid, so the late cull occludes against what compute drew as well.
+        VisBufferComputeRasterPass(CL, /*bLate*/ false);
+
+        // Before the pyramid, so custom geometry occludes the late cull like terrain does.
+        CallbackDepthPass(CL);
+
+        if (!FrameSettings.bFreezeCulling)
+        {
+            SCENE_GPU_SCOPE(CL, "Depth Pyramid (Mid)");
+            DepthPyramidPass(CL);
+        }
+
+        MeshletCullPass(CL, EMeshletSlice::Late);
+
+        {
+            SCENE_GPU_SCOPE(CL, "VisBuffer Late");
+            VisBufferPass(CL, CurrentCameraEarlyView, /*bClear*/ false, ECullPhase::Late);
+        }
+        VisBufferComputeRasterPass(CL, /*bLate*/ true);
+
+        CustomDepthStencilPass(CL);
+
+        // Shadow levels cull only now, against the pages the finished depth asks for, and ahead of GTAO so it cannot starve them.
+        if (bVirtualShadowsThisFrame)
+        {
+            {
+                SCENE_GPU_SCOPE(CL, "Virtual Shadow Pages");
+                VirtualShadowPagePass(CL);
+            }
+            SCENE_GPU_SCOPE(CL, "Shadow Meshlet Cull");
+            MeshletCullPass(CL, EMeshletSlice::Late, /*bShadowPhase*/ true);
+        }
+        #if !defined(LE_SHIPPING)
+        RenderStatsPass(CL);
+        #endif
+        CopyCullTotalsForReadback(CL);
+
+        // GTAO's prefilter is the last reader of depth before shading, so compute only ever needs GTAO's own working depth.
+        Segments.bGTAOPrefiltered = GTAOPass(CL, EGTAOStage::Prefilter);
+        if (Segments.bGTAOPrefiltered)
+        {
+            Segments.ToCompute.Add(GetNamedImage(ENamedImage::GTAOWorkingDepth).Texture);
+        }
+
+        // On graphics before the working depth goes to compute, and long before the lighting reads it.
+        if (Segments.bGTAOPrefiltered && IsScreenSpaceGITraced())
+        {
+            SCENE_GPU_SCOPE(CL, "Screen Space GI");
+            ScreenSpaceGIPass(CL);
+        }
+        else
+        {
+            // A skipped frame, such as a camera cut, leaves the accumulation describing a view that is gone.
+            CurrentView->bScreenSpaceGIAccumValid = false;
+        }
+    }
+
+    void FDefaultSceneRenderer::BeginComputeSegment(FFrameSegments& Segments)
+    {
+        Segments.ComputeCL = Segments.CL;
+        if (!Segments.bAsyncCompute)
+        {
+            return;
+        }
+
+        LUMINA_PROFILE_SECTION("Async Compute Handoff");
+        for (RHI::FTextureH Texture : Segments.ToCompute)
+        {
+            RHI::CmdReleaseTexture(Segments.CL, Texture, RHI::EQueueType::Compute);
+        }
+        RHI::CmdEndMarker(Segments.CL);
+        Segments.GeometryCL = Segments.CL;
+
+        Segments.ComputeCL = OpenSceneCommandList(RHI::EQueueType::Compute);
+        RHI::CmdSetSceneRoot(Segments.ComputeCL, SceneBindings);
+        RHI::CmdBeginMarker(Segments.ComputeCL, "RenderView Async Compute");
+        for (RHI::FTextureH Texture : Segments.ToCompute)
+        {
+            RHI::CmdAcquireTexture(Segments.ComputeCL, Texture, RHI::EQueueType::Graphics);
+        }
+    }
+
+    void FDefaultSceneRenderer::RenderComputeSegment(FFrameSegments& Segments)
+    {
+        // Only what graphics reads goes back; GTAO's scratch images stay on compute and are rewritten each frame.
+        if (Segments.bGTAOPrefiltered && GTAOPass(Segments.ComputeCL, EGTAOStage::Trace))
+        {
+            Segments.ToGraphics.Add(GetNamedImage(ENamedImage::GTAOBlur).Texture);
+        }
+    }
+
+    void FDefaultSceneRenderer::BeginOverlapSegment(FFrameSegments& Segments)
+    {
+        if (!Segments.bAsyncCompute)
+        {
+            return;
+        }
+
+        LUMINA_PROFILE_SECTION("Async Compute Handoff");
+        for (RHI::FTextureH Texture : Segments.ToGraphics)
+        {
+            RHI::CmdReleaseTexture(Segments.ComputeCL, Texture, RHI::EQueueType::Graphics);
+        }
+        RHI::CmdEndMarker(Segments.ComputeCL);
+
+        Segments.CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
+        RHI::CmdSetSceneRoot(Segments.CL, SceneBindings);
+        RHI::CmdBeginMarker(Segments.CL, "RenderView Overlap");
+    }
+
+    void FDefaultSceneRenderer::RenderOverlapSegment(FFrameSegments& Segments)
+    {
+        RHI::FCmdListH CL = Segments.CL;
+
+        // Nothing up to the lighting reads AO, and the light grid is built here because the fog below needs it before the wait.
+        {
+            SCENE_GPU_SCOPE(CL, "Light Cull");
+            LightCullPass(CL);
+        }
+
+        PointShadowPass(CL);
+        SpotShadowPass(CL);
+        VirtualShadowRasterPass(CL);
+
+        WeatherOcclusionPass(CL);
+        WeatherInteractionPass(CL);
+        GroundFogObstaclePass(CL);
+        GroundFogSimPass(CL);
+
+        LightFunctionPass(CL);
+
+        WorldDistanceFieldPass(CL);
+        SunFarShadowPass(CL);
+
+        IrradianceConvolutionPass(CL);
+        PrefilterEnvMapPass(CL);
+        DecalPass(CL);
+
+        // Shares the cloud noise volume with the clouds below, so both stay on the queue that baked it.
+        CloudShadowMapPass(CL);
+
+        {
+            SCENE_GPU_SCOPE(CL, "Environment");
+            EnvironmentPass(CL);
+        }
+
+        // Camera-only base for terrain and sky; the material pass then overwrites its own pixels.
+        if (IsVelocityWanted())
+        {
+            SCENE_GPU_SCOPE(CL, "Velocity");
+            VelocityPass(CL);
+        }
+
+        VisBufferClassifyPass(CL);
+        MaterialGBufferPass(CL);
+        SunContactShadowPass(CL);
+        // After the GBuffer for its smooth normals, which depth alone would facet.
+        DistanceFieldAOPass(CL);
+        VolumetricCloudPass(CL);
+        FroxelInjectPass(CL);
+        FroxelIntegratePass(CL);
+        FogShaftPass(CL);
+        GroundFogMarchPass(CL);
+
+        // Here rather than at the end, since nothing later reads the past and the next frame's cull may rewrite the present after this.
+        RHI::CmdBarrier(CL,
+            RHI::EStageFlags::Compute | RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferWrite | RHI::EAccessFlags::ShaderWrite,
+            RHI::EStageFlags::Transfer | RHI::EStageFlags::Compute,
+            RHI::EAccessFlags::TransferRead | RHI::EAccessFlags::TransferWrite | RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite);
+        SnapshotMotionState(CL);
+    }
+
+    void FDefaultSceneRenderer::BeginShadingSegment(FFrameSegments& Segments)
+    {
+        RHI::CmdEndMarker(Segments.CL);
+
+        // Its own submission, since the wait on the compute queue belongs only to the work that reads its outputs.
+        if (Segments.bAsyncCompute)
+        {
+            LUMINA_PROFILE_SECTION("Async Compute Handoff");
+            // The retained re-send and its staging fills have to land before the first segment runs.
+            WaitDeferredStageFills();
+
+            // The cull waits for last frame's readers of what it rewrites, and the geometry waits for the cull.
+            RHI::FSemaphoreInfo CullWait = {};
+            if (Segments.bCullOnCompute)
+            {
+                const RHI::FSemaphoreInfo Gate = { RHI::GetQueueTimeline(RHI::EQueueType::Graphics), FrameCullGateValue };
+                const uint64 CullValue = RHI::Submit(RHI::EQueueType::Compute, TSpan<const RHI::FCmdListH>{&Segments.CullCL, 1},
+                                                     FrameCullGateValue != 0 ? TSpan<const RHI::FSemaphoreInfo>{&Gate, 1}
+                                                                             : TSpan<const RHI::FSemaphoreInfo>{});
+                CullWait = { RHI::GetQueueTimeline(RHI::EQueueType::Compute), CullValue };
+            }
+
+            const uint64 GeometryValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&Segments.GeometryCL, 1},
+                                                     Segments.bCullOnCompute ? TSpan<const RHI::FSemaphoreInfo>{&CullWait, 1}
+                                                                             : TSpan<const RHI::FSemaphoreInfo>{});
+            Segments.AsyncComputeWait = { RHI::GetQueueTimeline(RHI::EQueueType::Graphics), GeometryValue };
+            const uint64 ComputeValue = RHI::Submit(RHI::EQueueType::Compute, TSpan<const RHI::FCmdListH>{&Segments.ComputeCL, 1},
+                                                    TSpan<const RHI::FSemaphoreInfo>{&Segments.AsyncComputeWait, 1});
+            Segments.AsyncComputeWait = { RHI::GetQueueTimeline(RHI::EQueueType::Compute), ComputeValue };
+
+            RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&Segments.CL, 1});
+            Segments.CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
+            RHI::CmdSetSceneRoot(Segments.CL, SceneBindings);
+        }
+
+        RHI::CmdBeginMarker(Segments.CL, "RenderView Shading");
+        if (Segments.bAsyncCompute)
+        {
+            LUMINA_PROFILE_SECTION("Async Compute Handoff");
+            for (RHI::FTextureH Texture : Segments.ToGraphics)
+            {
+                RHI::CmdAcquireTexture(Segments.CL, Texture, RHI::EQueueType::Compute);
+            }
+        }
+    }
+
+    void FDefaultSceneRenderer::RenderShadingSegment(FFrameSegments& Segments)
+    {
+        RHI::FCmdListH CL = Segments.CL;
+
+        {
+            DeferredLightingPass(CL);
+
+            #if USING(WITH_EDITOR)
+            PickerResolvePass(CL);
+            #endif
+            #if !defined(LE_SHIPPING)
+            SceneDebugViewPass(CL);
+            #endif
+        }
+
+        #if !defined(LE_SHIPPING)
+        VelocityDebugPass(CL);
+        #endif
+
+        RunRenderCallbacks(CL, ERenderStage::AfterOpaque);
+
+        ScreenSpaceReflectionsPass(CL);
+
+        // Lit opaque color before the atmosphere fogs it, which is what next frame's indirect diffuse bounces.
+        if (WantsScreenSpaceGI(*CurrentView))
+        {
+            SCENE_GPU_SCOPE(CL, "Screen Space GI History");
+            CaptureScreenSpaceGIHistory(CL);
+        }
+
+        // Before translucency, which fogs itself in BasePixelPass; this sees only opaque depth.
+        {
+            SCENE_GPU_SCOPE(CL, "Atmosphere Composite");
+            AtmosphereCompositePass(CL);
+        }
+
+        // After the composite, which would take water with nothing beneath it for sky; the water hazes itself.
+        WaterPass(CL);
+        TransparentPass(CL);
+        OITResolvePass(CL);
+        UnorderedTranslucentPass(CL);
+        BatchedTriangleDraw(CL);
+
+        {
+            SCENE_GPU_SCOPE(CL, "Batched Lines");
+            BatchedLineDraw(CL);
+        }
+
+        ParticleSimulatePass(CL);
+        ParticleSortPass(CL);
+        ParticleRenderPass(CL);
+
+        WeatherDrawPass(CL);
+        ReleaseIdleWeatherResources();
+        ReleaseIdleGroundFogResources();
+
+        {
+            SCENE_GPU_SCOPE(CL, "Billboards");
+            BillboardPass(CL);
+        }
+
+        SpritePass(CL);
+
+        // World-space text, pre-tone-map into HDR + Picker (one MRT pass), like billboards.
+        {
+            SCENE_GPU_SCOPE(CL, "Text");
+            TextPass(CL);
+        }
+
+        #if USING(WITH_EDITOR)
+        WidgetPickerPass(CL);
+        // After the last picker RT write; readback happens lazily in GetEntityAtPixel.
+        IssuePickerReadback(CL);
+        #endif
+
+        RunRenderCallbacks(CL, ERenderStage::AfterTranslucency);
+
+        UnderwaterPass(CL);
+        DepthOfFieldPass(CL);
+        BloomPass(CL);
+        AutoExposurePass(CL);
+    }
+
+    // The next frame's compute cull starts here, beside the upscale, unless something after it renders the scene again or it culls on graphics.
+    void FDefaultSceneRenderer::BeginPostSegment(FFrameSegments& Segments)
+    {
+        if (!Segments.bCullOnCompute || Segments.bLateSceneReaders)
+        {
+            return;
+        }
+
+        LUMINA_PROFILE_SECTION("Async Compute Handoff");
+        RHI::CmdEndMarker(Segments.CL);
+        WaitDeferredStageFills();
+        FrameCullGateValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&Segments.CL, 1},
+                                         TSpan<const RHI::FSemaphoreInfo>{&Segments.AsyncComputeWait, 1});
+        Segments.bShadingWaitSubmitted = true;
+        Segments.CL = OpenSceneCommandList(RHI::EQueueType::Graphics);
+        RHI::CmdSetSceneRoot(Segments.CL, SceneBindings);
+        RHI::CmdBeginMarker(Segments.CL, "RenderView Post");
+    }
+
+    void FDefaultSceneRenderer::RenderPostSegment(FFrameSegments& Segments)
+    {
+        RHI::FCmdListH CL = Segments.CL;
+
+        // After exposure, which an upscaler such as DLSS reads, and before anything runs at display resolution.
+        if (IsUpscalingView(*CurrentView))
+        {
+            SCENE_GPU_SCOPE(CL, "Upscale");
+            UpscalePass(CL);
+        }
+
+        {
+            SCENE_GPU_SCOPE(CL, "Tone Mapping");
+            ToneMappingPass(CL);
+        }
+
+        PostProcessMaterialPass(CL);
+
+        RunRenderCallbacks(CL, ERenderStage::AfterPostProcess);
+
+        if (IsSMAAEnabledFor(*CurrentView))
+        {
+            SCENE_GPU_SCOPE(CL, "SMAA");
+            SMAAEdgeDetectionPass(CL);
+            SMAABlendWeightPass(CL);
+            SMAANeighborhoodBlendPass(CL);
+        }
+
+        // Before the outline and the widgets, which own the resolved output and must not be blended.
+        if (IsSMAAT2xEnabled())
+        {
+            SCENE_GPU_SCOPE(CL, "Temporal Resolve");
+            TemporalResolvePass(CL);
+        }
+
+        #if USING(WITH_EDITOR)
+        // After the temporal resolve, since its lines are anti-aliased analytically and jitter would only blur them.
+        {
+            SCENE_GPU_SCOPE(CL, "Editor Grid");
+            EditorGridPass(CL);
+        }
+
+        // After SMAA so the neighborhood blend cannot smear the outline, before Widgets so UI wins.
+        SelectionOutlinePass(CL);
+        #endif
+
+        RunRenderCallbacks(CL, ERenderStage::Overlay);
+
+        WidgetPass(CL);
+
+        #if !defined(LE_SHIPPING)
+        DebugTextPass(CL);
+        #endif
+
+        RenderViewCaptures(CL);
+
+        ReflectionProbeBakePass(CL);
+
+        {
+            // Screen-space world UI composites onto the primary display-referred output.
+            SCENE_GPU_SCOPE(CL, "RmlUi World UI");
+            RmlUi::RenderWorldUI(World, CL);
+        }
+
+        Barriers::RasterToRead(CL);
+    }
+
+    void FDefaultSceneRenderer::SubmitFrameSegments(FFrameSegments& Segments)
+    {
+        RHI::CmdEndMarker(Segments.CL);
+
+        // After every material lane has run, so the accumulated mask is this frame's complete demand.
+        CollectStreamingFeedback(Segments.CL);
+
+        WaitDeferredStageFills();
+        const bool bWaitCompute = Segments.bAsyncCompute && !Segments.bShadingWaitSubmitted;
+        const uint64 FinalValue = RHI::Submit(RHI::EQueueType::Graphics, TSpan<const RHI::FCmdListH>{&Segments.CL, 1},
+                    bWaitCompute ? TSpan<const RHI::FSemaphoreInfo>{&Segments.AsyncComputeWait, 1} : TSpan<const RHI::FSemaphoreInfo>{});
+
+        if (!Segments.bShadingWaitSubmitted)
+        {
+            FrameCullGateValue = FinalValue;
+        }
     }
 
     FSceneGlobalData FDefaultSceneRenderer::MakeSecondaryViewGlobals(const FSceneGlobalData& ViewGlobals)
@@ -1037,43 +1072,87 @@ namespace Lumina
 
         PublishFogGlobals(Globals);
         PublishWeatherGlobals(Globals);
+        PublishVirtualTextureGlobals(Globals);
 
         return Globals;
     }
 
     void FDefaultSceneRenderer::RenderCaptureView(RHI::FCmdListH CL)
     {
-        TerrainCullPass(CL);
+        using ECaptureFeature = FFrameData::ECaptureFeature;
+        const bool bSky          = CaptureHas(ECaptureFeature::Sky);
+        const bool bVolumetrics  = CaptureHas(ECaptureFeature::Volumetrics);
+        const bool bTranslucency = CaptureHas(ECaptureFeature::Translucency);
+        const bool bPostProcess  = CaptureHas(ECaptureFeature::PostProcess);
+
+        // The passes below fill these for this view, and one a capture skips must not hand the composite the last view's textures.
+        AtmosphereTerms = {};
+
+        // Clouds read the transmittance and sky view tables too, so a capture with clouds over a plain background still builds them.
+        if (bSky || bVolumetrics)
+        {
+            AtmosphereLUTPass(CL);
+        }
+        if (CaptureHas(ECaptureFeature::Terrain))
+        {
+            TerrainCullPass(CL);
+        }
         VisBufferPass(CL, CurrentCameraEarlyView, /*bClear*/ true);
-        ClusterBuildPass(CL);
         LightCullPass(CL);
         LightFunctionPass(CL);
         EnvironmentPass(CL);
-        DecalPass(CL);
-        CloudShadowMapPass(CL);
+        if (CaptureHas(ECaptureFeature::Decals))
+        {
+            DecalPass(CL);
+        }
+        if (bVolumetrics)
+        {
+            CloudShadowMapPass(CL);
+        }
         VisBufferClassifyPass(CL);
         MaterialGBufferPass(CL);
         DeferredLightingPass(CL);
-        ScreenSpaceReflectionsPass(CL);
-        AerialPerspectivePass(CL);
-        VolumetricCloudPass(CL);
-        FroxelInjectPass(CL);
-        FroxelIntegratePass(CL);
-        FogShaftPass(CL);
-        GroundFogMarchPass(CL);
-        AtmosphereCompositePass(CL);
-        WaterPass(CL);
-        TransparentPass(CL);
-        OITResolvePass(CL);
-        UnorderedTranslucentPass(CL);
-        DepthOfFieldPass(CL);
-        BloomPass(CL);
-        AutoExposurePass(CL);
+        if (CaptureHas(ECaptureFeature::Reflections))
+        {
+            ScreenSpaceReflectionsPass(CL);
+        }
+        if (bSky)
+        {
+            AerialPerspectivePass(CL);
+        }
+        if (bVolumetrics)
+        {
+            VolumetricCloudPass(CL);
+            FroxelInjectPass(CL);
+            FroxelIntegratePass(CL);
+            FogShaftPass(CL);
+            GroundFogMarchPass(CL);
+        }
+        if (bSky)
+        {
+            AtmosphereCompositePass(CL);
+        }
+        if (bTranslucency)
+        {
+            WaterPass(CL);
+            TransparentPass(CL);
+            OITResolvePass(CL);
+            UnorderedTranslucentPass(CL);
+        }
+        if (bPostProcess)
+        {
+            DepthOfFieldPass(CL);
+            BloomPass(CL);
+            AutoExposurePass(CL);
+        }
         ToneMappingPass(CL);
-        PostProcessMaterialPass(CL);
+        if (bPostProcess)
+        {
+            PostProcessMaterialPass(CL);
+        }
 
         // No T2x on a capture; it has no jitter sequence of its own and would resolve against another view.
-        if (IsSMAAEnabledFor(*CurrentView))
+        if (CaptureHas(ECaptureFeature::AntiAliasing) && IsSMAAEnabledFor(*CurrentView))
         {
             SMAAEdgeDetectionPass(CL);
             SMAABlendWeightPass(CL);
@@ -1360,18 +1439,18 @@ namespace Lumina
             // Three dispatch words, then the blocks each meshlet cull group takes.
             MeshletCullDispatchArgsRing[Slot].Allocate(sizeof(RHI::FDispatchIndirectArguments) + sizeof(uint32));
 
-            TotalsRing[Slot].Allocate(sizeof(uint32) * kTotalsSlots);
+            TotalsRing[Slot].Allocate(sizeof(uint32) * (kTotalsSlots + kRenderStatsWords));
             TotalsZeroed[Slot] = false;
 
             if (MeshletBoundReadback[Slot].Gpu == 0)
             {
-                MeshletBoundReadback[Slot] = RHI::Malloc(sizeof(uint32) * kReadbackSlots,
+                MeshletBoundReadback[Slot] = RHI::Malloc(sizeof(uint32) * (kReadbackSlots + kRenderStatsWords),
                                                          RHI::kDefaultAlign, RHI::EMemoryType::CPURead);
                 RHI::SetDebugName(MeshletBoundReadback[Slot].Gpu, "Readback.MeshletBounds");
 
                 if (void* Host = MeshletBoundReadback[Slot].Cpu)
                 {
-                    Memory::Memzero(Host, sizeof(uint32) * kReadbackSlots);
+                    Memory::Memzero(Host, sizeof(uint32) * (kReadbackSlots + kRenderStatsWords));
                 }
             }
         }
@@ -1407,6 +1486,8 @@ namespace Lumina
         // Shared aliases, so just drop the copies and let the owners release them.
         View.Images.Fill(FSceneImage{});
         View.ImageLastUsedTick.Fill(0);
+        View.SkyViewLUTKey = 0;
+        View.AtmosphereLUTAerosol = -1.0f;
     }
 
     static const char* ENamedImageToString(FDefaultSceneRenderer::ENamedImage Image)
@@ -1431,6 +1512,10 @@ namespace Lumina
         case ENamedImage::ScreenSpaceGIBlur:  return "Scene.ScreenSpaceGIBlur";
         case ENamedImage::ScreenSpaceGI:      return "Scene.ScreenSpaceGI";
         case ENamedImage::ScreenSpaceGIHistory: return "Scene.ScreenSpaceGIHistory";
+        case ENamedImage::ScreenSpaceGIAccumA: return "Scene.ScreenSpaceGIAccumA";
+        case ENamedImage::ScreenSpaceGIAccumB: return "Scene.ScreenSpaceGIAccumB";
+        case ENamedImage::ScreenSpaceGIDepthA: return "Scene.ScreenSpaceGIDepthA";
+        case ENamedImage::ScreenSpaceGIDepthB: return "Scene.ScreenSpaceGIDepthB";
         case ENamedImage::SunFarShadowMask:   return "Scene.SunFarShadowMask";
         case ENamedImage::DistanceFieldAOTrace: return "Scene.DistanceFieldAOTrace";
         case ENamedImage::DistanceFieldAO:    return "Scene.DistanceFieldAO";
@@ -1451,6 +1536,8 @@ namespace Lumina
         case ENamedImage::GBufferB:           return "Scene.GBufferB";
         case ENamedImage::GBufferC:           return "Scene.GBufferC";
         case ENamedImage::GBufferD:           return "Scene.GBufferD";
+        case ENamedImage::GBufferE:           return "Scene.GBufferE";
+        case ENamedImage::GBufferF:           return "Scene.GBufferF";
         case ENamedImage::MaterialSlot:       return "Scene.MaterialSlot";
         case ENamedImage::Accum:              return "Scene.Accum";
         case ENamedImage::Revealage:          return "Scene.Revealage";
@@ -1465,6 +1552,9 @@ namespace Lumina
         case ENamedImage::FroxelIntegrated:   return "Scene.FroxelIntegrated";
         case ENamedImage::AerialInScatter:    return "Scene.AerialInScatter";
         case ENamedImage::AerialTransmittance: return "Scene.AerialTransmittance";
+        case ENamedImage::AtmosphereTransmittance: return "Scene.AtmosphereTransmittance";
+        case ENamedImage::AtmosphereMultiScatter:  return "Scene.AtmosphereMultiScatter";
+        case ENamedImage::SkyView:            return "Scene.SkyView";
         case ENamedImage::CloudNoise:         return "Scene.CloudNoise";
         case ENamedImage::CloudWeather:       return "Scene.CloudWeather";
         case ENamedImage::CloudScatter:       return "Scene.CloudScatter";
@@ -1544,6 +1634,10 @@ namespace Lumina
         case ENamedImage::ScreenSpaceGIBlur:
         case ENamedImage::ScreenSpaceGI:
         case ENamedImage::ScreenSpaceGIHistory:
+        case ENamedImage::ScreenSpaceGIAccumA:
+        case ENamedImage::ScreenSpaceGIAccumB:
+        case ENamedImage::ScreenSpaceGIDepthA:
+        case ENamedImage::ScreenSpaceGIDepthB:
         case ENamedImage::SunFarShadowMask:
         case ENamedImage::DistanceFieldAOTrace:
         case ENamedImage::DistanceFieldAO:
@@ -1662,8 +1756,21 @@ namespace Lumina
                                     ? RHI::EImageUsageFlags::TransferDst : RHI::EImageUsageFlags::Storage);
             return true;
 
+        case ENamedImage::ScreenSpaceGIAccumA:
+        case ENamedImage::ScreenSpaceGIAccumB:
+        case ENamedImage::ScreenSpaceGIDepthA:
+        case ENamedImage::ScreenSpaceGIDepthB:
+        {
+            const bool bDepth = Image == ENamedImage::ScreenSpaceGIDepthA || Image == ENamedImage::ScreenSpaceGIDepthB;
+            OutDesc.Dimension = FUIntVector3((Extent.x + 1u) / 2u, (Extent.y + 1u) / 2u, 1);
+            OutDesc.Format    = bDepth ? EFormat::RG16_FLOAT : EFormat::RGBA16_FLOAT;
+            OutDesc.Usage     = RHI::EImageUsageFlags::Sampled | RHI::EImageUsageFlags::Storage;
+            return true;
+        }
+
+        // Red is the mask the lighting reads, green the contact trace the resolve boxes.
         case ENamedImage::SunFarShadowMask:
-            OutDesc.Format = EFormat::R8_UNORM;
+            OutDesc.Format = EFormat::RG8_UNORM;
             OutDesc.Usage  = RHI::EImageUsageFlags::Sampled | RHI::EImageUsageFlags::Storage;
             return true;
 
@@ -1751,12 +1858,24 @@ namespace Lumina
 
         const FFrameData& Frame = *RenderFrame;
 
+        FSceneImage& Normals = View.Images[(int)ENamedImage::GBufferB];
+        const EFormat NormalFormat = GBufferNormalFormat();
+        if (Normals.IsValid() && Normals.Desc.Format != NormalFormat)
+        {
+            RHI::FTextureDesc Desc = Normals.Desc;
+            Desc.Format = NormalFormat;
+            RetireSceneImage(Normals);
+            Normals = CreateSceneImage(Desc, /*bSampled*/ true, /*bMipUAVs*/ true);
+            RHI::SetDebugName(Normals.Texture, ENamedImageToString(ENamedImage::GBufferB));
+        }
+
         // Exactly the conditions the consuming passes early-out on, so a target exists when needed.
         const bool bTranslucency = !Frame.Geometry.TranslucentDrawList.IsEmpty();
         const bool bDecals       = !Frame.Primitives.DecalExtracts.IsEmpty();
         const bool bWater        = !Frame.Water.Surfaces.IsEmpty();
         const SPostProcessSettings* PostSettings = Frame.PostProcess.bHasActivePostProcess ? &Frame.PostProcess.ActivePostProcessStorage : nullptr;
         const bool bDepthOfField = PostSettings != nullptr && PostSettings->bEnabled && PostSettings->DepthOfFieldFStop > 0.0f;
+        const bool bRainLens     = Frame.Weather.bActive && Frame.Weather.bDrops && Frame.Weather.State.Params.Rain.Refraction > 0.0f;
 
         auto Want = [this, &View](ENamedImage Image, bool bNeeded, bool bMipUAVs = false)
         {
@@ -1797,8 +1916,8 @@ namespace Lumina
         Want(ENamedImage::Revealage,       bTranslucency);
         const CRendererSettings* RendererSettings = GetDefault<CRendererSettings>();
         const bool bSSR = RendererSettings != nullptr && RendererSettings->bScreenSpaceReflections;
-        // Depth of field borrows the refraction copy as its gather source, so it needs the image without water too.
-        Want(ENamedImage::WaterRefraction, bWater || bDepthOfField);
+        // Depth of field and refracting rain borrow the copy as well, so they need the image without water too.
+        Want(ENamedImage::WaterRefraction, bWater || bDepthOfField || bRainLens);
         Want(ENamedImage::SceneDepthCopy,  bWater);
         Want(ENamedImage::DBufferA,        bDecals);
         Want(ENamedImage::DBufferB,        bDecals);
@@ -1808,7 +1927,8 @@ namespace Lumina
         const bool bTemporal = IsSMAAT2xEnabledFor(View);
         const bool bHadTemporalTargets = View.Images[(int)ENamedImage::TemporalHistoryA].IsValid()
                                       && View.Images[(int)ENamedImage::TemporalHistoryB].IsValid();
-        Want(ENamedImage::Velocity,         bTemporal || IsTemporalUpscalerFor(View) || (View.bIsPrimary && IsVelocityDebugActive()));
+        // Storage slots too, since the material pass writes each moving surface's own motion over the camera-only base.
+        Want(ENamedImage::Velocity,         bTemporal || IsTemporalUpscalerFor(View) || (View.bIsPrimary && IsVelocityDebugActive()), /*bMipUAVs*/ true);
         Want(ENamedImage::TemporalHistoryA, bTemporal);
         Want(ENamedImage::TemporalHistoryB, bTemporal);
 
@@ -1841,6 +1961,17 @@ namespace Lumina
         if (!bScreenSpaceGI || View.Images[(int)ENamedImage::ScreenSpaceGIHistory].Texture != OldGIHistory)
         {
             View.bScreenSpaceGIHistoryValid = false;
+        }
+
+        const RHI::FTextureH OldGIAccum = View.Images[(int)ENamedImage::ScreenSpaceGIAccumA].Texture;
+        for (ENamedImage Image : { ENamedImage::ScreenSpaceGIAccumA, ENamedImage::ScreenSpaceGIAccumB,
+                                   ENamedImage::ScreenSpaceGIDepthA, ENamedImage::ScreenSpaceGIDepthB })
+        {
+            Want(Image, bScreenSpaceGI, /*bMipUAVs*/ true);
+        }
+        if (!bScreenSpaceGI || View.Images[(int)ENamedImage::ScreenSpaceGIAccumA].Texture != OldGIAccum)
+        {
+            View.bScreenSpaceGIAccumValid = false;
         }
 
         Want(ENamedImage::SunFarShadowMask, View.bIsPrimary && WantsSunFarShadowMask(), /*bMipUAVs*/ true);
@@ -2007,10 +2138,13 @@ namespace Lumina
         Desc.Format = EFormat::RGBA8_UNORM;
         View.Images[(int)ENamedImage::GBufferA] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
         View.Images[(int)ENamedImage::GBufferC] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
-        Desc.Format = EFormat::R10G10B10A2_UNORM;
+        Desc.Format = GBufferNormalFormat();
         View.Images[(int)ENamedImage::GBufferB] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
         Desc.Format = EFormat::R11G11B10_FLOAT;
         View.Images[(int)ENamedImage::GBufferD] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
+        Desc.Format = EFormat::RGBA8_UNORM;
+        View.Images[(int)ENamedImage::GBufferE] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
+        View.Images[(int)ENamedImage::GBufferF] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
         // Each pixel's deferred slot plus one, which 16 bits hold up to MATERIAL_MAX_SLOTS.
         Desc.Format = EFormat::R16_UINT;
         View.Images[(int)ENamedImage::MaterialSlot] = CreateSceneImage(Desc, true, /*bMipUAVs*/ true);
@@ -2045,6 +2179,21 @@ namespace Lumina
             AerialDesc.Usage     = RHI::EImageUsageFlags::Sampled | RHI::EImageUsageFlags::Storage;
             View.Images[(int)ENamedImage::AerialInScatter]     = CreateSceneImage(AerialDesc, true, true);
             View.Images[(int)ENamedImage::AerialTransmittance] = CreateSceneImage(AerialDesc, true, true);
+        }
+
+        {
+            RHI::FTextureDesc LUTDesc;
+            LUTDesc.Type   = RHI::ETextureType::Tex2D;
+            LUTDesc.Format = EFormat::RGBA16_FLOAT;
+            LUTDesc.Usage  = RHI::EImageUsageFlags::Sampled | RHI::EImageUsageFlags::Storage;
+
+            LUTDesc.Dimension = FUIntVector3(SKY_TRANSMITTANCE_LUT_WIDTH, SKY_TRANSMITTANCE_LUT_HEIGHT, 1);
+            View.Images[(int)ENamedImage::AtmosphereTransmittance] = CreateSceneImage(LUTDesc, true, true);
+            LUTDesc.Dimension = FUIntVector3(SKY_MULTISCATTER_LUT_SIZE * 2u, SKY_MULTISCATTER_LUT_SIZE, 1);
+            View.Images[(int)ENamedImage::AtmosphereMultiScatter]  = CreateSceneImage(LUTDesc, true, true);
+            LUTDesc.Dimension = FUIntVector3(SKY_VIEW_LUT_WIDTH * 2u, SKY_VIEW_LUT_HEIGHT, 1);
+            View.Images[(int)ENamedImage::SkyView]                 = CreateSceneImage(LUTDesc, true, true);
+            View.AtmosphereLUTAerosol = -1.0f;
         }
 
         {
@@ -2217,19 +2366,32 @@ namespace Lumina
         NameOwnedImages(NamedImages);
     }
 
-    void FDefaultSceneRenderer::InitReflectionProbeTargets()
+    void FDefaultSceneRenderer::SyncReflectionProbeArray(uint32 FaceSize, uint32 NumProbes)
     {
-        if (NamedImages[(int)ENamedImage::ProbePrefiltered].IsValid())
+        const bool bMatches = NamedImages[(int)ENamedImage::ProbePrefiltered].IsValid()
+                           && FaceSize == ProbeArrayFaceSize && NumProbes == ProbeArrayProbes;
+        if (FaceSize == 0 || NumProbes == 0 || bMatches)
         {
             return;
+        }
+
+        RetireSceneImage(NamedImages[(int)ENamedImage::ProbePrefiltered]);
+        ProbeArrayFaceSize = FaceSize;
+        ProbeArrayProbes   = NumProbes;
+
+        // Down to an eight texel face whatever the top size, so the roughest mip stays as blurry as it always was.
+        uint32 MipCount = 1;
+        for (uint32 Size = FaceSize; Size > 8u; Size >>= 1)
+        {
+            ++MipCount;
         }
 
         {
             RHI::FTextureDesc Desc;
             Desc.Type       = RHI::ETextureType::TexCubeArray;
-            Desc.Dimension  = FUIntVector3(ProbePrefilterBaseSize, ProbePrefilterBaseSize, 1);
-            Desc.LayerCount = MaxReflectionProbes * 6;
-            Desc.MipCount   = ProbePrefilterMips;
+            Desc.Dimension  = FUIntVector3(FaceSize, FaceSize, 1);
+            Desc.LayerCount = NumProbes * 6;
+            Desc.MipCount   = MipCount;
             Desc.Format     = EFormat::R11G11B10_FLOAT;
             Desc.Usage      = RHI::EImageUsageFlags::Sampled | RHI::EImageUsageFlags::Storage | RHI::EImageUsageFlags::TransferDst;
 
@@ -2397,21 +2559,30 @@ namespace Lumina
         Streaming->SubmitMaterialFeedback(Masks, StreamingFeedbackSlots);
     }
 
-    // Each cluster holds one bit per live light, so the pool follows the light count instead of reserving for the worst case.
-    void FDefaultSceneRenderer::EnsureClusterLightMaskCapacity(FSceneView& View)
+    // Sized for every retained light being visible at once, so the cull never needs the CPU to know how many are.
+    void FDefaultSceneRenderer::EnsureLightGridCapacity(FSceneView& View)
     {
-        const uint64 WordsPerCluster = std::bit_ceil(Math::Max<uint64>(((uint64)NumLiveLights + 31u) / 32u, 1u));
-        const uint64 NeededBytes     = sizeof(uint32) * WordsPerCluster * (uint64)MaxClusters;
-        if (View.ClusterLightMaskBuffer && View.ClusterLightMaskBuffer.Size >= NeededBytes)
-        {
-            return;
-        }
+        const uint64 Capacity  = RenderFrame != nullptr ? RenderFrame->Lighting.RetainedCapacity : 0u;
+        const uint64 Entries   = Capacity + 1u;
+        const uint64 MaskWords = (Entries + 31u) / 32u;
 
-        if (View.ClusterLightMaskBuffer)
+        auto Ensure = [](FSceneBuffer& Buffer, uint64 Bytes) -> bool
         {
-            RHI::Retire(View.ClusterLightMaskBuffer);
-        }
-        View.ClusterLightMaskBuffer = CreateSceneBuffer(NeededBytes, "View.ClusterLightMasks");
+            if (Buffer.Gpu != 0 && Buffer.Size >= Bytes)
+            {
+                return false;
+            }
+            Buffer.Release();
+            Buffer.Allocate(Buffer.SlackedBytes(Bytes));
+            return true;
+        };
+
+        bRetainedLightsFresh |= Ensure(RetainedLightBuffer, sizeof(FLight) * Math::Max<uint64>(Capacity, 1u));
+        bRetainedLightsFresh |= Ensure(RetainedLightBoundsBuffer, sizeof(FVector4) * Math::Max<uint64>(Capacity, 1u));
+        bRetainedLightsFresh |= Ensure(RetainedLightLayerBuffer, sizeof(uint32) * Math::Max<uint64>(Capacity, 1u));
+        Ensure(View.ViewLightBuffer, sizeof(FLight) * Entries);
+        Ensure(View.LightTileMaskBuffer, sizeof(uint32) * MaskWords * LIGHT_MAX_TILES);
+        View.bLightGridFresh |= Ensure(View.LightGridBuffer, sizeof(uint32) * (LIGHT_GRID_VISIBLE + 2u * Capacity));
     }
 
     uint64 FDefaultSceneRenderer::BuildViewSceneRoot(FSceneView& View)
@@ -2419,13 +2590,21 @@ namespace Lumina
         RHI::FTransientAlloc Alloc = RHI::AllocTransient(sizeof(FSceneRoot));
         FSceneRoot* Root = static_cast<FSceneRoot*>(Alloc.Cpu);
 
-        EnsureClusterLightMaskCapacity(View);
+        EnsureLightGridCapacity(View);
 
         *Root = SceneRootShared;
-        Root->Clusters           = { View.ClusterBuffer };
-        Root->ClusterLightMasks  = { View.ClusterLightMaskBuffer };
-        Root->ClusterWordRanges  = { View.ClusterRangeBuffer };
+        // Exact counts, since the slack past the capacity was never written and a cull thread there would read it as a light.
+        const uint32 RetainedCapacity = RenderFrame != nullptr ? RenderFrame->Lighting.RetainedCapacity : 0u;
+        Root->RetainedLights      = RHI::TGPUSpan<FLight>(RetainedLightBuffer, RetainedCapacity);
+        Root->RetainedLightBounds = RHI::TGPUSpan<FVector4>(RetainedLightBoundsBuffer, RetainedCapacity);
+        Root->RetainedLightLayers = RHI::TGPUSpan<uint32>(RetainedLightLayerBuffer, RetainedCapacity);
+        Root->ViewLights          = RHI::TGPUSpan<FLight>(View.ViewLightBuffer, RetainedCapacity + 1u);
+        Root->LightTileMasks      = { View.LightTileMaskBuffer };
+        Root->LightGrid           = { View.LightGridBuffer };
         Root->BRDFLutIndex       = (uint32)View.Images[(int)ENamedImage::BRDFLut].GetResourceID();
+        const FSharedRenderResources& SharedTables = Render().GetSharedRenderResources();
+        Root->LTCMatrixIndex     = SharedTables.LTCMatrix.SampledSlot;
+        Root->LTCAmplitudeIndex  = SharedTables.LTCAmplitude.SampledSlot;
         Root->SkyIrradianceIndex = (uint32)View.Images[(int)ENamedImage::SkyIrradiance].GetResourceID();
         {
             const FSceneImage& Prefilter = View.Images[(int)ENamedImage::SkyPrefilter];
@@ -2434,6 +2613,8 @@ namespace Lumina
         }
         Root->SkyCubeIndex       = (uint32)View.Images[(int)ENamedImage::SkyCube].GetResourceID();
         Root->ShadowAtlasIndex   = (uint32)ShadowAtlas.GetImage().GetResourceID();
+        // The view whose visibility buffer passes under this root write and decode, so its IDs resolve against its own draw list region.
+        Root->VisCullView        = CurrentCameraEarlyView;
 
         Root->Splines       = SplineBufferSpan;
         Root->SplinePoints  = SplinePointBufferSpan;
@@ -2762,11 +2943,12 @@ namespace Lumina
         SpecConsts.Add(MakeUInt(7, (uint32)Key.TriCullMode));   // SPEC_TRI_CULL, per-triangle rejects
         SpecConsts.Add(MakeUInt(8, (uint32)Key.SkyMode));       // SPEC_SKY_MODE, GSkyMode_Runtime = branch at runtime
 
-        const FShaderEntry* NamedEntry = PSEntry != nullptr ? PSEntry : (MSEntry != nullptr ? MSEntry : VSEntry);
+        const FShaderEntry* GeometryEntry = MSEntry != nullptr ? MSEntry : VSEntry;
+        const FShaderEntry* NamedEntry    = PSEntry != nullptr ? PSEntry : GeometryEntry;
 
         // A meshlet stage resolves to its vertex-path twin on a device without mesh shading, so it is drawn as a vertex stage.
-        const bool bMeshStage = MSEntry != nullptr && MSEntry->Type == ERHIShaderType::Mesh;
-        const FShaderEntry* VertexEntry = bMeshStage ? nullptr : (MSEntry != nullptr ? MSEntry : VSEntry);
+        const bool          bMeshStage  = MSEntry != nullptr && MSEntry->Type == ERHIShaderType::Mesh;
+        const FShaderEntry* VertexEntry = bMeshStage ? nullptr : GeometryEntry;
 
         return [VS = CopyStage(VertexEntry), MS = CopyStage(bMeshStage ? MSEntry : nullptr), PS = CopyStage(PSEntry),
                 Key, SpecConsts, StatsShader = Key.PS, Name = NamedEntry->Path]() -> RHI::FPipelineH
@@ -2778,6 +2960,14 @@ namespace Lumina
             Desc.SampleCount      = Key.SampleCount;
             Desc.DepthFormat      = Key.DepthFormat;
             Desc.ColorTargets     = TSpan<const RHI::FColorTarget>(Key.ColorTargets.GetData(), Key.ColorTargets.Num());
+            if (Key.bVisBufferMasked)
+            {
+                Desc.DebugName = "VisBuffer Masked";
+            }
+            else if (VFS::FileName(FStringView(*Name)) == "VisBufferPixel.slang")
+            {
+                Desc.DebugName = "VisBuffer Opaque";
+            }
 
             const TSpan<const RHI::FSpecializationConstant> Consts(SpecConsts.GetData(), SpecConsts.Num());
 
@@ -2809,7 +2999,13 @@ namespace Lumina
                 TSpan<const RHI::FSpecializationConstant>(OwnedConstants.GetData(), OwnedConstants.Num()));
 
             #if USING(WITH_EDITOR)
-            PublishEditorPipelineInfo(Pipeline, CS, Stage.Path);
+            // Each specialization compiles to its own binary, so its dump is named by its constants rather than overwriting the others.
+            FString DumpName = Stage.Path.ToString();
+            for (const RHI::FSpecializationConstant& Constant : OwnedConstants)
+            {
+                DumpName += Lumina::Format("_{}-{}", Constant.ConstantID, Constant.AsInt);
+            }
+            PublishEditorPipelineInfo(Pipeline, CS, FName(DumpName));
             #endif
             return Pipeline;
         };
@@ -2982,7 +3178,7 @@ namespace Lumina
         else if (Total >= ParallelUploadBytes && static_cast<unsigned int>(NumRuns) > 1u)
         {
             const uint32 MinRunsPerTask = Math::Max(1u, (uint32)(NumRuns * (ParallelUploadBytes / 8u) / Total));
-            Jobs::ParallelFor(NumRuns, [&CopyRuns](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(NumRuns, [&CopyRuns](const Jobs::FRange& Range)
             {
                 CopyRuns(Range.Start, Range.End);
             }, MinRunsPerTask);
@@ -3045,7 +3241,7 @@ namespace Lumina
         }
         else
         {
-            Jobs::ParallelFor(Count, [StagingBytes, Src, Words, SlotData](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(Count, [StagingBytes, Src, Words, SlotData](const Jobs::FRange& Range)
             {
                 GatherWords((FUIntVector4*)StagingBytes + (uint64)Range.Start * Words, (const FUIntVector4*)Src, SlotData + Range.Start,
                             Range.End - Range.Start, Words);
@@ -3174,7 +3370,7 @@ namespace Lumina
             if (!bFillBeforeSubmit)
             {
                 const uint32 NumChunks = (uint32)DeferredStageFills.Num() - FirstChunk;
-                Jobs::ParallelFor(NumChunks, [this, FirstChunk](const Jobs::FParallelRange& Range)
+                Jobs::ParallelFor(NumChunks, [this, FirstChunk](const Jobs::FRange& Range)
                 {
                     for (uint32 i = Range.Start; i < Range.End; ++i)
                     {

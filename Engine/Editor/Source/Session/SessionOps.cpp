@@ -207,10 +207,10 @@ namespace Lumina::SessionOps
         ENetMode Mode;
         if (NetMode == "standalone")     { Mode = ENetMode::Standalone; }
         else if (NetMode == "listen")    { Mode = ENetMode::ListenServer; }
-        else if (NetMode == "dedicated") { Mode = ENetMode::DedicatedServer; }
+        else if (NetMode == "client")    { Mode = ENetMode::Client; }
         else
         {
-            OutError = "NetMode must be standalone, listen or dedicated.";
+            OutError = "NetMode must be standalone, listen or client.";
             return false;
         }
 
@@ -226,6 +226,34 @@ namespace Lumina::SessionOps
             return false;
         }
         Tool->StopAllSimulations();
+        return true;
+    }
+
+    bool GetEditorModes(TVector<FString>& OutModes, FString& OutActive, FString& OutError)
+    {
+        FWorldEditorTool* Tool = RequireSceneEditor(OutError);
+        if (Tool == nullptr)
+        {
+            return false;
+        }
+        int32 Active = 0;
+        OutModes  = Tool->GetModeNames(Active);
+        OutActive = (Active >= 0 && Active < OutModes.Num()) ? OutModes[Active] : FString();
+        return true;
+    }
+
+    bool SetEditorMode(FStringView Name, FString& OutError)
+    {
+        FWorldEditorTool* Tool = RequireSceneEditor(OutError);
+        if (Tool == nullptr)
+        {
+            return false;
+        }
+        if (!Tool->SetActiveModeByName(Name))
+        {
+            OutError = Lumina::Format("No viewport mode is named '{}'.", Name);
+            return false;
+        }
         return true;
     }
 
@@ -425,7 +453,7 @@ namespace Lumina::SessionOps
         FString Ignored;
         FEditorTool* Tool = FindUndoTarget(Tab, Ignored);
         int32 Applied = 0;
-        for (int32 Index = 0; Tool != nullptr && Index < Steps && Tool->RunUndo(); ++Index)
+        for (int32 Index = 0; Tool != nullptr && Index < Steps && Tool->Undo(); ++Index)
         {
             ++Applied;
         }
@@ -437,7 +465,7 @@ namespace Lumina::SessionOps
         FString Ignored;
         FEditorTool* Tool = FindUndoTarget(Tab, Ignored);
         int32 Applied = 0;
-        for (int32 Index = 0; Tool != nullptr && Index < Steps && Tool->RunRedo(); ++Index)
+        for (int32 Index = 0; Tool != nullptr && Index < Steps && Tool->Redo(); ++Index)
         {
             ++Applied;
         }
@@ -500,10 +528,14 @@ namespace Lumina::SessionOps
 
     namespace
     {
-        CEdNodeGraph* FindTabGraph(FStringView Tab, FString& OutError)
+        CEdNodeGraph* FindTabGraph(FStringView Tab, FString& OutError, FEditorTool** OutTool = nullptr)
         {
             FEditorUI* UI = RequireUI(OutError);
             FEditorTool* Tool = UI != nullptr ? UI->FindTab(Tab, OutError) : nullptr;
+            if (OutTool != nullptr)
+            {
+                *OutTool = Tool;
+            }
             if (Tool == nullptr)
             {
                 return nullptr;
@@ -513,6 +545,30 @@ namespace Lumina::SessionOps
             if (Graph == nullptr)
             {
                 OutError = Lumina::Format("Tab '{}' shows no node graph.", Tab);
+            }
+            return Graph;
+        }
+
+        // Walks node ids from the canvas the tab shows into nested canvases, as the animgraph tools' GraphPath does.
+        CEdNodeGraph* FindTabCanvas(FStringView Tab, const TVector<int64>& GraphPath, FString& OutError)
+        {
+            FEditorTool* Tool = nullptr;
+            CEdNodeGraph* Graph = FindTabGraph(Tab, OutError, &Tool);
+            for (int64 NodeID : GraphPath)
+            {
+                CEdGraphNode* Node = Graph != nullptr ? Graph->FindNode(NodeID) : nullptr;
+                CEdNodeGraph* Inner = Node != nullptr ? Node->GetEnterableSubGraph() : nullptr;
+                if (Graph != nullptr && Inner == nullptr)
+                {
+                    OutError = Lumina::Format("Node {} is not a node with a canvas inside it.", NodeID);
+                }
+                Graph = Inner;
+            }
+
+            // A canvas never opened has no history of its own until the tab adopts it, so its edits would not undo.
+            if (Graph != nullptr && !GraphPath.IsEmpty())
+            {
+                Tool->AdoptNodeGraph(Graph);
             }
             return Graph;
         }
@@ -582,6 +638,53 @@ namespace Lumina::SessionOps
         }
 
         Graph->TidyGraph();
+        return true;
+    }
+
+    bool CopyGraphNodes(FStringView Tab, const TVector<int64>& GraphPath, const TVector<int64>& Nodes, FString& OutText, FString& OutError)
+    {
+        CEdNodeGraph* Graph = FindTabCanvas(Tab, GraphPath, OutError);
+        if (Graph == nullptr)
+        {
+            return false;
+        }
+
+        for (int64 NodeID : Nodes)
+        {
+            if (Graph->FindNode(NodeID) == nullptr)
+            {
+                OutError = Lumina::Format("Node {} is not on the canvas tab '{}' shows.", NodeID, Tab);
+                return false;
+            }
+        }
+
+        OutText = Graph->CopyToClipboard(Nodes);
+        if (OutText.IsEmpty())
+        {
+            OutError = "Nothing to copy, since the entry and output nodes cannot be copied.";
+            return false;
+        }
+        return true;
+    }
+
+    bool PasteGraphNodes(FStringView Tab, const TVector<int64>& GraphPath, FStringView Text, float X, float Y, TVector<int64>& OutNodes, FString& OutError)
+    {
+        CEdNodeGraph* Graph = FindTabCanvas(Tab, GraphPath, OutError);
+        if (Graph == nullptr)
+        {
+            return false;
+        }
+
+        FNodeGraphEditScope Scope(Graph, "Paste Nodes");
+        for (const auto& [ExportedID, Node] : Graph->PasteText(Text, ImVec2(X, Y)))
+        {
+            OutNodes.Add(Node->GetNodeID());
+        }
+        if (OutNodes.IsEmpty())
+        {
+            OutError = "The text held no nodes this graph accepts.";
+            return false;
+        }
         return true;
     }
 
@@ -737,12 +840,27 @@ namespace Lumina::SessionOps
         return true;
     }
 
-    bool OpenAsset(const FGuid& AssetGUID, FString& OutTabId, FString& OutError)
+    bool OpenAsset(const FGuid& AssetGUID, FString& OutTabId, FString& OutError, bool bDiscardUnsaved)
     {
         FEditorUI* UI = RequireUI(OutError);
         if (UI == nullptr)
         {
             return false;
+        }
+
+        // Another world would otherwise wait on a save prompt that no agent can answer.
+        const FAssetDataPtr Data = FAssetRegistry::Get().GetAssetByGUID(AssetGUID);
+        FWorldEditorTool* WorldEditor = UI->FindTool<FWorldEditorTool>();
+        const CWorld* Shown = WorldEditor != nullptr ? WorldEditor->GetWorld() : nullptr;
+        if (Data != nullptr && Data->AssetClass == CWorld::StaticClass()->GetName() && Shown != nullptr
+            && Shown->GetGUID() != AssetGUID && WorldEditor->IsUnsavedDocument())
+        {
+            if (!bDiscardUnsaved)
+            {
+                OutError = Lumina::Format("'{}' has unsaved changes. Save it first, or pass bDiscardUnsaved to drop them.", Shown->GetName().ToString());
+                return false;
+            }
+            WorldEditor->DiscardUnsavedEdits();
         }
 
         UI->OpenAssetEditor(AssetGUID);

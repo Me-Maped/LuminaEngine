@@ -32,6 +32,7 @@ public abstract class LuminaTargetRules : TargetRules
         bDebugSymbols = Target.Configuration != BuildConfiguration.Shipping;
         bLinkTimeCodeGeneration = Target.Configuration == BuildConfiguration.Shipping;
         bIncrementalLinking = Target.Configuration != BuildConfiguration.Shipping;
+        bHotPatchable = LuminaFeatures.IsActive(Target, LuminaFeatures.HotPatch);
 
         // Nobody measures performance in Debug, and forcing these there costs build time and step-through.
         ForceInlineHint = Target.Options.GetMode(LuminaFeatures.ForceInlineHint) switch
@@ -48,7 +49,6 @@ public abstract class LuminaTargetRules : TargetRules
             "_SILENCE_CXX23_ALIGNED_UNION_DEPRECATION_WARNING",
             "_SILENCE_CXX23_ALIGNED_STORAGE_DEPRECATION_WARNING",
             "IMGUI_DEFINE_MATH_OPERATORS",
-            "IMGUI_IMPL_VULKAN_USE_VOLK",
             "RMLUI_STATIC_LIB",
             "__AVX__",
 

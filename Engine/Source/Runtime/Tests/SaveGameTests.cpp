@@ -26,13 +26,6 @@ namespace LuminaSaveGameTests
 {
     using namespace Lumina;
 
-    void BindTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     struct FLevel
     {
         CWorld*        World = nullptr;
@@ -66,7 +59,6 @@ namespace LuminaSaveGameTests
         // One name for every load, since a save game keys a world's state by its level name.
         Level.World = NewObject<CWorld>(nullptr, FName("SaveGameTestLevel"), FGuid::New(), OF_Transient);
         ECS::FRegistry& R = Level.Registry();
-        R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindTransform>();
 
         // What InitializeWorld gives a real world, so scripts find it and the save events reach them.
         R.Ctx().Emplace<CWorld*>(Level.World);
@@ -145,7 +137,7 @@ namespace LuminaSaveGameTests
         Chest.Inventory = Sword;
 
         R.Destroy(Level.Crate);
-        R.Get<STransformComponent>(Level.Statue).SetLocalLocation(FVector3(4.0f, 5.0f, 6.0f));
+        R.Get<STransformComponent>(Level.Statue).SetLocation(FVector3(4.0f, 5.0f, 6.0f));
 
         WizardScript(Level)->Level = 12;
         WizardScript(Level)->NotSaved = 3;
@@ -156,7 +148,7 @@ namespace LuminaSaveGameTests
         const ECS::FEntity Pickup = Spawn(R, "Pickup");
         R.Emplace<SSaveGameComponent>(Pickup);
         R.Emplace<SSaveGameTestComponent>(Pickup).Target = Level.Chest;
-        R.Get<STransformComponent>(Pickup).SetLocalLocation(FVector3(9.0f, 0.0f, 0.0f));
+        R.Get<STransformComponent>(Pickup).SetLocation(FVector3(9.0f, 0.0f, 0.0f));
         const ECS::FEntity Gem = Spawn(R, "Gem", Pickup);
         R.Emplace<SSaveGameTestComponent>(Gem).Target = Pickup;
         return Pickup;
@@ -201,7 +193,7 @@ TEST(SaveGame, WorldRoundTripIntoAFreshLevel)
     EXPECT_EQ(Chest.Inventory->Next->Next.Get(), Chest.Inventory.Get());
 
     EXPECT_FALSE(R.IsValid(Loaded.Crate));
-    EXPECT_EQ(R.Get<STransformComponent>(Loaded.Statue).GetLocalLocation(), FVector3(4.0f, 5.0f, 6.0f));
+    EXPECT_EQ(R.Get<ECS::Read<STransformComponent>>(Loaded.Statue).GetLocation(), FVector3(4.0f, 5.0f, 6.0f));
 
     CSaveGameTestScript* Wizard = WizardScript(Loaded);
     ASSERT_NE(Wizard, nullptr);
@@ -216,7 +208,7 @@ TEST(SaveGame, WorldRoundTripIntoAFreshLevel)
     const ECS::FEntity Pickup = Pickups[0];
     EXPECT_EQ(R.Get<SNameComponent>(Pickup).Name, FName("Pickup"));
     EXPECT_EQ(R.Get<SSaveGameTestComponent>(Pickup).Target, Loaded.Chest);
-    EXPECT_EQ(R.Get<STransformComponent>(Pickup).GetLocalLocation(), FVector3(9.0f, 0.0f, 0.0f));
+    EXPECT_EQ(R.Get<ECS::Read<STransformComponent>>(Pickup).GetLocation(), FVector3(9.0f, 0.0f, 0.0f));
 
     const ECS::FEntity Gem = R.GetHierarchy().GetFirstChild(Pickup);
     ASSERT_FALSE(Gem.IsNull());
@@ -337,7 +329,6 @@ TEST(SaveGame, ARespawnedComponentThatNoLongerExistsWarnsAndTheRestOfTheRecordSt
     RegisterPendingTypes();
     CWorld* World = NewObject<CWorld>(nullptr, FName("SaveGameRespawnMissingComponentTest"), FGuid::New(), OF_Transient);
     ECS::FRegistry& R = World->GetEntityRegistry();
-    R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindTransform>();
 
     const ECS::FEntity Orphan = Spawn(R, "Orphan");
     R.Emplace<SSaveGameComponent>(Orphan);
@@ -363,7 +354,6 @@ TEST(SaveGame, ARespawnedComponentThatNoLongerExistsWarnsAndTheRestOfTheRecordSt
 
     CWorld* Fresh = NewObject<CWorld>(nullptr, FName("SaveGameRespawnMissingComponentTestFresh"), FGuid::New(), OF_Transient);
     ECS::FRegistry& FR = Fresh->GetEntityRegistry();
-    FR.GetSignals<STransformComponent>().OnConstruct.Connect<&BindTransform>();
 
     Logging::ClearLogQueue();
     ASSERT_TRUE(Restore(FR, Bytes));
@@ -373,7 +363,7 @@ TEST(SaveGame, ARespawnedComponentThatNoLongerExistsWarnsAndTheRestOfTheRecordSt
     ASSERT_EQ(Pickups.Num(), 1);
     const ECS::FEntity Restored = Pickups[0];
     EXPECT_EQ(FR.Get<SNameComponent>(Restored).Name, FName("Orphan"));
-    EXPECT_NE(FR.TryGet<STransformComponent>(Restored), nullptr);
+    EXPECT_NE(FR.TryGet<ECS::Read<STransformComponent>>(Restored), nullptr);
     const SSaveGameTestComponent* Recreated = FR.TryGet<SSaveGameTestComponent>(Restored);
     ASSERT_NE(Recreated, nullptr);
     EXPECT_EQ(Recreated->Coins, 0) << "the coin count was in the corrupted dump, not the SaveGameOnly block that recreated the component";

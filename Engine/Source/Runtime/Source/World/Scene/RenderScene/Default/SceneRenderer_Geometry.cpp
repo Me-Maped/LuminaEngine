@@ -131,7 +131,7 @@ namespace Lumina
     {
         static const FString  VertexPathDefine("MESHLET_VERTEX_PATH");
         static const FShaderH VisPixel = FShaderLibrary::Get("VisBufferPixel.slang",
-            RHI::SupportsMeshShaders() ? TSpan<const FString>() : TSpan<const FString>(&VertexPathDefine, 1));
+            RHI::GetDeviceCaps().bMeshShaders ? TSpan<const FString>() : TSpan<const FString>(&VertexPathDefine, 1));
         return VisPixel;
     }
 
@@ -146,8 +146,10 @@ namespace Lumina
         Ctx.ViewportH     = (float)Extent.y;
         Ctx.Slice         = Slice;
 
-        ForEachMeshletBatch(CL, RenderFrame->Geometry.OpaqueDrawList, Ctx,
-            [&](FGraphicsPipelineKey& Key, const FMeshDrawCommand& Batch)
+        
+        bool bDrawScopeOpen = false;
+        bool bMaskedDrawScope = false;
+        ForEachMeshletBatch(CL, RenderFrame->Geometry.OpaqueDrawList, Ctx, [&](FGraphicsPipelineKey& Key, const FMeshDrawCommand& Batch)
             {
                 const bool bMaskedClip = Batch.bMasked
                                       && Batch.MaskedVisBufferPixelShader != nullptr
@@ -164,8 +166,19 @@ namespace Lumina
                 Key.ColorTargets.Add({ VisFormat, {} });
                 return true;
             },
-            [&](const FMeshDrawCommand& Batch)
+            [&](const FGraphicsPipelineKey& Key, const FMeshDrawCommand& Batch)
             {
+                if (!bDrawScopeOpen || bMaskedDrawScope != Key.bVisBufferMasked)
+                {
+                    if (bDrawScopeOpen)
+                    {
+                        RHI::CmdEndDebugLabel(CL);
+                    }
+                    bDrawScopeOpen = true;
+                    bMaskedDrawScope = Key.bVisBufferMasked;
+                    RHI::CmdBeginDebugLabel(CL, bMaskedDrawScope ? "Masked" : "Opaque");
+                }
+
                 if (FrameSettings.bWireframe)
                 {
                     RHI::CmdSetLineWidth(CL, 1.5f);
@@ -176,15 +189,22 @@ namespace Lumina
             },
             [&](FGraphicsPipelineKey& Key, const FMeshDrawCommand&)
             {
+                if (bCapturingProbe)
+                {
+                    bProbeBakeFellBack.store(true, std::memory_order_release);
+                }
                 Key.MS               = DefaultMaterialStage(EMaterialShaderStage::VisBufferMesh);
                 Key.PS               = VisPixel;
                 Key.bVisBufferMasked = false;
                 return Key.MS != nullptr;
             });
+        if (bDrawScopeOpen)
+        {
+            RHI::CmdEndDebugLabel(CL);
+        }
     }
 
-    void FDefaultSceneRenderer::VisBufferPass(RHI::FCmdListH CL, uint32 ViewIndex, bool bClear,
-                                            ECullPhase::Type Phase)
+    void FDefaultSceneRenderer::VisBufferPass(RHI::FCmdListH CL, uint32 ViewIndex, bool bClear, ECullPhase::Type Phase)
     {
         const FFrameData& Frame             = *RenderFrame;
         const auto& DrawCommands            = Frame.Geometry.DrawCommands;
@@ -195,7 +215,7 @@ namespace Lumina
         }
 
         // Terrain culls by frustum alone, so it draws in full with the early phase and is the first occluder the pyramid sees.
-        const bool bDrawTerrain = Phase == ECullPhase::Early && !Frame.Extracts.TerrainExtracts.IsEmpty();
+        const bool bDrawTerrain = Phase == ECullPhase::Early && !Frame.Extracts.TerrainExtracts.IsEmpty() && CaptureHas(FFrameData::ECaptureFeature::Terrain);
 
         // With nothing to draw the pass still opens when it clears, since the targets are read regardless.
         bool bHasDraws = !DrawCommands.IsEmpty();
@@ -273,7 +293,9 @@ namespace Lumina
 
         if (bDrawTerrain)
         {
+            RHI::CmdBeginDebugLabel(CL, "Terrain");
             DrawTerrainVisBuffer(CL, VisRT.Desc.Format);
+            RHI::CmdEndDebugLabel(CL);
         }
 
         if (bHasDraws)
@@ -503,6 +525,11 @@ namespace Lumina
 
         SCENE_GPU_SCOPE(CL, "Custom Depth");
 
+        // Its visibility IDs count from its own region of the draw list, so the raster and the resolve run under a root naming it.
+        const uint32 CameraView = CurrentCameraEarlyView;
+        CurrentCameraEarlyView  = ViewIndex;
+        SetSceneRoot(CL, *CurrentView, SceneBindings.SceneData);
+
         const bool bHasDraws = !Frame.Geometry.DrawCommands.IsEmpty() && FindMissingMeshletDrawBuffer() == nullptr
                             && GetVisBufferPixelShader() != nullptr;
 
@@ -576,6 +603,9 @@ namespace Lumina
         RHI::CmdDraw(CL, MakeArgs(PC), 3, 1, 0, 0);
         RHI::CmdEndRenderPass(CL);
         Barriers::RasterToRead(CL);
+
+        CurrentCameraEarlyView = CameraView;
+        SetSceneRoot(CL, *CurrentView, SceneBindings.SceneData);
     }
 
     bool FDefaultSceneRenderer::BindShadowBatchPipeline(RHI::FCmdListH CL, const FMeshDrawCommand& Batch,
@@ -635,9 +665,10 @@ namespace Lumina
     bool FDefaultSceneRenderer::DrawShadowViewsTogether(RHI::FCmdListH CL, const FShadowViewRun& Run, FShaderH PixelShader, EFormat DepthFormat)
     {
         // Consecutive views sit one view of indirect slots apart only while each slice holds a single sub-draw.
-        const uint32 ViewsPerDraw = Math::Min(RHI::GetMaxViewports(), kMaxShadowViewportsPerDraw);
+        const RHI::FDeviceCaps& Caps = RHI::GetDeviceCaps();
+        const uint32 ViewsPerDraw = Math::Min(Caps.MaxViewports, kMaxShadowViewportsPerDraw);
         // The vertex path writes no viewport index, so it draws its views one at a time.
-        if (!CVarMultiViewShadowDraws.GetValue() || !RHI::SupportsMeshShaders() || Run.Views.IsEmpty() || !Run.bContiguous
+        if (!CVarMultiViewShadowDraws.GetValue() || !Caps.bMeshShaders || Run.Views.IsEmpty() || !Run.bContiguous
             || MeshSubDrawsPerSlice != 1u || ViewsPerDraw < 2u)
         {
             return false;

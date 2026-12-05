@@ -36,10 +36,10 @@ namespace Lumina
         {
             const ECS::FEntity Entity = Entities[i];
             const STransformComponent* Transform =
-                Registry.IsValid(Entity) ? Registry.TryGet<STransformComponent>(Entity) : nullptr;
+                Registry.IsValid(Entity) ? Registry.TryGet<ECS::Read<STransformComponent>>(Entity) : nullptr;
             if (Transform != nullptr)
             {
-                Out[i] = Transform->LocalTransform;
+                Out[i] = Transform->Transform;
             }
         }
     }
@@ -62,10 +62,7 @@ namespace Lumina
             }
 
             STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-            Transform.SetLocalTransform(In[i]);
-
-            // The cached dirty signal can fail to raise bAnyDirty, leaving the render primitive pre-undo.
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
+            Transform.SetTransform(In[i]);
         }
     }
 

@@ -15,6 +15,7 @@
 #include "World/Entity/Components/PhysicsComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/World.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina::Physics
 {
@@ -84,20 +85,60 @@ namespace Lumina::Physics
         return Handle;
     }
 
-    // Caller holds ConstraintsMutex, reached from SynchronizeConstraints.
-    bool FBox3DPhysicsScene::CommitConstraint(uint32 Handle, const SConstraintDesc& Desc)
+    b3BodyId FBox3DPhysicsScene::EnsureWorldAnchorBody()
     {
-        LUMINA_PROFILE_SCOPE();
-
-        // Box3D has no world body, so a joint anchored to the world hangs off one shared static body at the origin.
-        if (Desc.BodyA == ECS::NullEntity && !b3Body_IsValid(WorldAnchorBody))
+        if (!b3Body_IsValid(WorldAnchorBody))
         {
             b3BodyDef AnchorDef = b3DefaultBodyDef();
             AnchorDef.type = b3_staticBody;
             WorldAnchorBody = b3CreateBody(WorldId, &AnchorDef);
         }
+        return WorldAnchorBody;
+    }
 
-        const b3BodyId BodyA = Desc.BodyA == ECS::NullEntity ? WorldAnchorBody : ResolveBody(FindEntityBody(Desc.BodyA));
+    void FBox3DPhysicsScene::LockBodyMotion(b3BodyId BodyId, const FRigidBodyBuildResult& Build)
+    {
+        // The joint only lets the body turn about frame A's z axis, so that axis is turned onto the one world axis left free.
+        constexpr float kHalfSqrt2 = 0.70710678f;
+        b3Quat AxisFrame = b3Quat_identity;
+        if (Build.FreeRotationAxis == 0)
+        {
+            AxisFrame = b3Quat{ { 0.0f, kHalfSqrt2, 0.0f }, kHalfSqrt2 };
+        }
+        else if (Build.FreeRotationAxis == 1)
+        {
+            AxisFrame = b3Quat{ { -kHalfSqrt2, 0.0f, 0.0f }, kHalfSqrt2 };
+        }
+
+        // Linear locks are along frame A's axes too, so each takes the lock of the world axis it now points along.
+        bool FrameLocks[3] = { false, false, false };
+        for (int32 FrameAxis = 0; FrameAxis < 3; ++FrameAxis)
+        {
+            const b3Vec3 Unit = { FrameAxis == 0 ? 1.0f : 0.0f, FrameAxis == 1 ? 1.0f : 0.0f, FrameAxis == 2 ? 1.0f : 0.0f };
+            const b3Vec3 Direction = b3RotateVector(AxisFrame, Unit);
+            const float Along[3] = { b3AbsFloat(Direction.x), b3AbsFloat(Direction.y), b3AbsFloat(Direction.z) };
+            const int32 WorldAxis = Along[0] > 0.5f ? 0 : (Along[1] > 0.5f ? 1 : 2);
+            FrameLocks[FrameAxis] = Build.bLockLinear[WorldAxis];
+        }
+
+        b3MotionLockJointDef Def = b3DefaultMotionLockJointDef();
+        Def.base.bodyIdA     = EnsureWorldAnchorBody();
+        Def.base.bodyIdB     = BodyId;
+        Def.base.localFrameA = b3Transform{ Build.BodyDef.position, AxisFrame };
+        Def.base.localFrameB = b3Transform{ b3Vec3_zero, b3InvMulQuat(Build.BodyDef.rotation, AxisFrame) };
+        Def.lockLinearX      = FrameLocks[0];
+        Def.lockLinearY      = FrameLocks[1];
+        Def.lockLinearZ      = FrameLocks[2];
+        Def.lockAngularXY    = Build.FreeRotationAxis != Constants::kIndexNone;
+        b3CreateMotionLockJoint(WorldId, &Def);
+    }
+
+    // Caller holds ConstraintsMutex, reached from SynchronizeConstraints.
+    bool FBox3DPhysicsScene::CommitConstraint(uint32 Handle, const SConstraintDesc& Desc)
+    {
+        LUMINA_PROFILE_SCOPE();
+
+        const b3BodyId BodyA = Desc.BodyA == ECS::NullEntity ? EnsureWorldAnchorBody() : ResolveBody(FindEntityBody(Desc.BodyA));
         const b3BodyId BodyB = Desc.BodyB == ECS::NullEntity ? b3_nullBodyId : ResolveBody(FindEntityBody(Desc.BodyB));
         if (!b3Body_IsValid(BodyA) || !b3Body_IsValid(BodyB))
         {
@@ -465,7 +506,7 @@ namespace Lumina::Physics
             return false;
         }
 
-        const STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity);
+        const SGlobalTransformComponent* Transform = Registry.TryGet<ECS::Read<SGlobalTransformComponent>>(Entity);
         if (Transform == nullptr)
         {
             return false;
@@ -481,9 +522,9 @@ namespace Lumina::Physics
         Desc.Type = Component->Type;
         Desc.BodyA = TargetEntity;
         Desc.BodyB = Entity;
-        const FTransform JointPose = Transform->ComputeWorldTransform();
+        const FTransform JointPose = ECS::Utils::ComputeWorldTransform(Registry, Entity);
         Desc.Anchor = JointPose.GetLocation() + Component->PivotOffset;
-        Desc.Axis = Math::Rotate(JointPose.GetRotation(), Component->Axis);
+        Desc.Axis = JointPose.TransformDirection(Component->Axis);
         Desc.AnchorB = Desc.Anchor;
         const bool bAngularLimits = Desc.Type == EPhysicsConstraintType::Hinge;
         Desc.MinLimit = bAngularLimits ? Math::Radians(Component->LowerLimit) : Component->LowerLimit;
@@ -572,7 +613,21 @@ namespace Lumina::Physics
         for (const FStaticInstanceDesc& Instance : Instances)
         {
             FRigidBodyBuildResult Build = MakeEntityFreeBuild(EBodyType::Static, Instance.Position, Instance.Rotation, Instance.Profile, Instance.Material, Instance.SourceIndex);
-            if (Instance.Collision)
+            const FBox3DCollisionShape* Cooked = static_cast<const FBox3DCollisionShape*>(Instance.Shape.Get());
+            if (Cooked != nullptr && Cooked->HeightField)
+            {
+                // b3CreateHeightFieldShape takes no transform, so the turned grid's corner and turn go on the body.
+                const b3Vec3 Corner = b3RotateVector(Build.BodyDef.rotation, b3Vec3{ 0.0f, 0.0f, Cooked->LocalMax.z });
+                Build.BodyDef.position = b3Add(Build.BodyDef.position, Corner);
+                Build.BodyDef.rotation = b3MulQuat(Build.BodyDef.rotation, Box3DUtils::kHeightFieldGridTurn);
+                FPendingShape Shape;
+                Shape.Type = b3_heightShape;
+                Shape.HeightField = Cooked->HeightField.Get();
+                Build.Shapes.Add(Shape);
+                Build.Geometry.Shape = Instance.Shape;
+                Request.HeightFieldAreas.Add(FVector4(Instance.Position.x, Instance.Position.z, Instance.Position.x + Cooked->LocalMax.x, Instance.Position.z + Cooked->LocalMax.z));
+            }
+            else if (Instance.Collision)
             {
                 BuildMeshCollision(*Instance.Collision, Instance.Scale, Build);
             }
@@ -708,6 +763,7 @@ namespace Lumina::Physics
                     case b3_capsuleShape: b3CreateCapsuleShape(Body, &Build.ShapeDef, &Shape.Capsule); break;
                     case b3_hullShape: b3CreateTransformedHullShape(Body, &Build.ShapeDef, Shape.Hull, Shape.Transform, Shape.Scale); break;
                     case b3_meshShape: b3CreateMeshShape(Body, &Build.ShapeDef, Shape.Mesh, Shape.Scale); break;
+                    case b3_heightShape: b3CreateHeightFieldShape(Body, &Build.ShapeDef, Shape.HeightField); break;
                     default: break;
                 }
             }

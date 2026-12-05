@@ -90,6 +90,9 @@ namespace Lumina
             Rotation = SIMD::LoadQuat(FQuat(Math::Radians(EulerAngles)));
         }
 
+        // Degrees, the same convention SetRotationFromEuler takes.
+        RUNTIME_API FORCEINLINE FVector3 GetRotationAsEuler() const { return Math::Degrees(Math::EulerAngles(GetRotation())); }
+
         RUNTIME_API FORCEINLINE void Translate(const FVector3& T)
         {
             Location += SIMD::VFloat4(T.x, T.y, T.z, 0.0f);
@@ -105,6 +108,16 @@ namespace Lumina
         RUNTIME_API FORCEINLINE void AddPitchRadians(float Radians) { ApplyAxisAngle(SIMD::QuatRotate(Rotation, SIMD::VFloat4(1.0f, 0.0f, 0.0f, 0.0f)), Radians); }
         RUNTIME_API FORCEINLINE void AddRollRadians(float Radians)  { ApplyAxisAngle(SIMD::QuatRotate(Rotation, SIMD::VFloat4(0.0f, 0.0f, 1.0f, 0.0f)), Radians); }
 
+        // Clamps the pitch it ends at, measured nose down from the horizon the way a positive Degrees turns it.
+        RUNTIME_API void AddClampedPitch(float Degrees, float MinDegrees, float MaxDegrees)
+        {
+            const float Current = -Math::Degrees(Math::Asin(Math::Clamp(GetForward().y, -1.0f, 1.0f)));
+            AddPitchRadians(Math::Radians(Math::Clamp(Current + Degrees, MinDegrees, MaxDegrees) - Current));
+        }
+
+        // The largest scale axis, which is what a sphere, capsule or cylinder is sized by.
+        RUNTIME_API FORCEINLINE float GetMaxScale() const { const FVector3 S = GetScale(); return Math::Max(S.x, Math::Max(S.y, S.z)); }
+
         bool operator==(const VTransform& Other) const
         {
             // All lanes equal (pad lanes match by construction: Location.w=0, Scale.w=1 on both).
@@ -115,6 +128,79 @@ namespace Lumina
         }
 
         bool operator!=(const VTransform& Other) const { return !(*this == Other); }
+
+        // Scale, then rotate, then translate, the same order operator* composes in.
+        [[nodiscard]] FORCEINLINE FVector3 TransformPosition(const FVector3& P) const
+        {
+            using namespace SIMD;
+            return ToVec3(QuatRotate(Rotation, Scale * ToSIMD(P)) + Location);
+        }
+
+        // A position without the translation, such as an offset or extent.
+        [[nodiscard]] FORCEINLINE FVector3 TransformVector(const FVector3& V) const
+        {
+            using namespace SIMD;
+            return ToVec3(QuatRotate(Rotation, Scale * ToSIMD(V)));
+        }
+
+        // Rotation alone, so a unit direction stays unit under non-uniform scale.
+        [[nodiscard]] FORCEINLINE FVector3 TransformDirection(const FVector3& D) const
+        {
+            return ToVec3(SIMD::QuatRotate(Rotation, ToSIMD(D)));
+        }
+
+        [[nodiscard]] FORCEINLINE FVector3 InverseTransformPosition(const FVector3& P) const
+        {
+            using namespace SIMD;
+            return ToVec3(QuatRotate(QuatConjugate(Rotation), ToSIMD(P) - Location) / Scale);
+        }
+
+        [[nodiscard]] FORCEINLINE FVector3 InverseTransformVector(const FVector3& V) const
+        {
+            using namespace SIMD;
+            return ToVec3(QuatRotate(QuatConjugate(Rotation), ToSIMD(V)) / Scale);
+        }
+
+        [[nodiscard]] FORCEINLINE FVector3 InverseTransformDirection(const FVector3& D) const
+        {
+            return ToVec3(SIMD::QuatRotate(SIMD::QuatConjugate(Rotation), ToSIMD(D)));
+        }
+
+        [[nodiscard]] FORCEINLINE FQuat TransformRotation(const FQuat& Q) const
+        {
+            FQuat Out;
+            SIMD::StoreQuat(Out, SIMD::QuatMul(Rotation, SIMD::LoadQuat(Q)));
+            return Out;
+        }
+
+        [[nodiscard]] FORCEINLINE FQuat InverseTransformRotation(const FQuat& Q) const
+        {
+            FQuat Out;
+            SIMD::StoreQuat(Out, SIMD::QuatNormalize(SIMD::QuatMul(SIMD::QuatConjugate(Rotation), SIMD::LoadQuat(Q))));
+            return Out;
+        }
+
+        // Each part blended on its own, the rotation along the shorter arc.
+        [[nodiscard]] static FORCEINLINE VTransform Blend(const VTransform& From, const VTransform& To, float Alpha)
+        {
+            VTransform Out;
+            Out.SetLocation(Math::Mix(From.GetLocation(), To.GetLocation(), Alpha));
+            Out.SetRotation(Math::Slerp(From.GetRotation(), To.GetRotation(), Alpha));
+            Out.SetScale(Math::Mix(From.GetScale(), To.GetScale(), Alpha));
+            return Out;
+        }
+
+        // This transform in Parent's space, exact under non-uniform parent scale where Parent.Inverse() * this is not.
+        [[nodiscard]] FORCEINLINE VTransform GetRelativeTo(const VTransform& Parent) const
+        {
+            using namespace SIMD;
+            const VFloat4 ToParent = QuatConjugate(Parent.Rotation);
+            VTransform Relative;
+            Relative.Scale    = Scale / Parent.Scale;
+            Relative.Rotation = QuatNormalize(QuatMul(ToParent, Rotation));
+            Relative.Location = QuatRotate(ToParent, Location - Parent.Location) / Parent.Scale;
+            return Relative;
+        }
         
         RUNTIME_API bool Serialize(FArchive& Ar);
 
@@ -152,6 +238,8 @@ namespace Lumina
             using namespace SIMD;
             Rotation = QuatNormalize(QuatMul(QuatAngleAxis(Axis, Radians), Rotation));
         }
+
+        static FORCEINLINE SIMD::VFloat4 ToSIMD(const FVector3& V) { return SIMD::VFloat4(V.x, V.y, V.z, 0.0f); }
 
         static FVector3 ToVec3(SIMD::VFloat4 V)
         {

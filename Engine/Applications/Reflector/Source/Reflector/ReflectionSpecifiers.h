@@ -39,6 +39,7 @@ namespace Lumina::Reflection
     X(ScriptFastCalls,      Flag,   Script,    "Applies SuppressGCTransition to every binding on the type. FUNCTION(NoSuppressGCTransition) opts one back out.") \
     X(CSharpValueMirror,    Flag,   Script,    "The type has a hand-written blittable C# value struct. The emitter marshals it by value and generates no wrapper.") \
     X(NoCSharp,             Flag,   Script,    "Suppresses C# binding generation for the type.") \
+    X(TopLevel,             Flag,   Editor,    "A CAgentToolset whose tools are named without the toolset prefix, as an MCP server's own discovery tools are.") \
     X(OnScriptWrite,        Value,  Script,    "After C# writes any property of the type or a type derived from it, the generated setter calls this reflected function, the way an editor edit calls PostEditChange.")
 
 #define LUMINA_PROPERTY_SPECIFIERS(X) \
@@ -46,9 +47,9 @@ namespace Lumina::Reflection
     X(Setter,               Either, Reflector, "Routes writes through the named accessor. Defaults to Set<PropertyName> when no value is given.") \
     X(ReflectAs,            Value,  Reflector, "Reflects the field as the named type instead of its declared type.") \
     X(NoSerialize,          Flag,   Runtime,   "Excludes the property from serialization.") \
+    X(Aliases,              Value,  Runtime,   "Former names of a renamed property, joined with ';', so saves and stored property paths written under them still resolve.") \
     X(EditorOnly,           Flag,   Runtime,   "The property exists for editor tooling only and is stripped from cooked packages.") \
     X(Sync,                 Either, Runtime,   "Replicates the field from the host, the C++ spelling of C# [Property(Sync)]. Sync = FromOwner lets the owning client write it too.") \
-    X(Replicated,           Flag,   Runtime,   "Alias of Sync.") \
     X(Change,               Value,  Runtime,   "A FUNCTION() run whenever the Sync field changes, or a Bind field is changed by its UI, taking nothing or (Old, New).") \
     X(Bind,                 Either, Runtime,   "Exposes the value to a UI document as {{ Name }} and the data-* views, under this name or its own. A struct binds its members and a TVector binds for data-for.") \
     X(Element,              Either, Runtime,   "Fills an SUIElement with the element of this id, or of the property's name, each time the script's UI document loads.")     X(Component,            Either, Runtime,   "Binds a TComponentRef to the owner entity's component before OnAttach, adding it first. Component = Get only finds it, leaving the reference unbound when the entity has none.") \
@@ -71,6 +72,7 @@ namespace Lumina::Reflection
     X(Units,                Value,  Editor,    "Unit suffix appended to a numeric property's displayed value.") \
     X(Color,                Flag,   Editor,    "Draws the numeric vector as a color swatch and picker.") \
     X(NoDrag,               Flag,   Editor,    "Disables click-drag editing on a numeric property.") \
+    X(Segmented,            Flag,   Editor,    "Draws an enum property as a segmented control, one segment per value, instead of a dropdown. Enums of more than six values and bitmask enums keep the dropdown.") \
     X(Multiline,            Flag,   Editor,    "Draws a string property as a multi-line text box.") \
     X(FilePath,             Flag,   Editor,    "Draws a string property with a file browse button.") \
     X(RawJson,              Flag,   Editor,    "Marks a string property in an agent tool's parameters as carrying any JSON value, which the tool server encodes as text before the struct is read.") \
@@ -94,6 +96,8 @@ namespace Lumina::Reflection
 #define LUMINA_FUNCTION_SPECIFIERS(X) \
     X(ToolTip,                  Value, Editor, "Hover text for the function. Filled from the declaration's doc comment when not written by hand.") \
     X(Button,                   Either, Editor, "Draws a parameterless function as a button in the object's inspector, labeled with the value when one is given.") \
+    X(ReadOnly,                 Flag,  Editor, "An agent tool on a CAgentToolset that changes nothing, so an MCP client may run it alongside others and retry it.") \
+    X(AnyThread,                Flag,  Editor, "An agent tool on a CAgentToolset that reaches nothing the game thread owns, or waits on frames itself, so it runs where the request arrived.") \
     X(Rpc,                      Value, Runtime, "Broadcast, Host or Owner, the C++ spelling of C# [Rpc.*]. The function must be virtual, and calling it routes the call.") \
     X(NetFlags,                 Value, Runtime, "Unreliable and AnyCaller, joined with |, the C++ spelling of C# NetFlags.") \
     X(Bind,                     Flag,  Runtime, "A command a UI document runs from data-event-*, or a computed {{ value }} when it takes nothing and returns one.") \

@@ -15,13 +15,6 @@ using namespace Lumina;
 
 namespace
 {
-    void BindWeatherTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     // A still pond at height zero and one bare interactor with a single contact sphere to move through it.
     struct FPondWorld
     {
@@ -40,7 +33,6 @@ namespace
             WorldOwner = World;
             ECS::FRegistry& R = Registry();
             R.Ctx().Emplace<CWorld*>(World);
-            R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindWeatherTransform>();
 
             Pond = R.Create();
             R.Emplace<STransformComponent>(Pond);
@@ -69,7 +61,7 @@ namespace
 
         const FWeatherInteractionState& Step(const FVector3& Location, double DeltaTime = 0.1)
         {
-            Registry().Get<STransformComponent>(Wader).SetLocalLocation(Location);
+            Registry().Get<STransformComponent>(Wader).SetLocation(Location);
             SSystemContext Context = FWorldTestAccess::SystemContext(*World);
             Context.DeltaTime = DeltaTime;
             System->OnUpdate(Context);
@@ -79,7 +71,7 @@ namespace
         ECS::FEntity SpawnWater(float X)
         {
             const ECS::FEntity Entity = Registry().Create();
-            Registry().Emplace<STransformComponent>(Entity).SetLocalLocation(FVector3(X, 0.0f, 0.0f));
+            Registry().Emplace<STransformComponent>(Entity).SetLocation(FVector3(X, 0.0f, 0.0f));
             Registry().Emplace<SWaterComponent>(Entity).Extent = FVector2(20.0f, 20.0f);
             return Entity;
         }

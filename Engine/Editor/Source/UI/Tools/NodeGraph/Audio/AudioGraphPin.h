@@ -23,6 +23,7 @@ namespace Lumina
         bool HasInlineEditor() const override;
 
         uint32 GetPinColor() const override { return GetAudioGraphTypeColor(PinType); }
+        bool IsExecutionPin() const override { return PinType == EAudioGraphType::Trigger; }
 
         // Audio pin names are single words borrowed from other domains and read differently there
         // (the panner's "Pan" is 声像, the envelope's "Level" is 电平), so they resolve against the

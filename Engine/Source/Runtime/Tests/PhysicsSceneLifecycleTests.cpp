@@ -4,6 +4,7 @@
 #include "Core/Object/ObjectCore.h"
 #include "Log/Log.h"
 #include "LogCountTestHelpers.h"
+#include "Physics/Physics.h"
 #include "Physics/API/Box3D/Box3DPhysicsScene.h"
 #include "Physics/API/Box3D/Box3DRagdollHandle.h"
 #include "Physics/API/Box3D/Box3DCharacterHandle.h"
@@ -43,7 +44,7 @@ namespace
         ECS::FEntity Spawn(float X = 0.0f, bool bCollider = true)
         {
             const ECS::FEntity Entity = Registry->Create();
-            Registry->Emplace<STransformComponent>(Entity).SetLocalLocation(FVector3(X, 0.0f, 0.0f));
+            Registry->Emplace<STransformComponent>(Entity).SetLocation(FVector3(X, 0.0f, 0.0f));
             auto& Body = Registry->Emplace<SRigidBodyComponent>(Entity);
             Body.bUseGravity = false;
             Body.bOverrideMass = true;
@@ -69,12 +70,12 @@ namespace
             return Entity;
         }
 
-        void SpawnFloor()
+        ECS::FEntity SpawnFloor()
         {
             const ECS::FEntity Floor = Registry->Create();
-            Registry->Emplace<STransformComponent>(Floor).SetLocalLocation(FVector3(0.0f, -0.5f, 0.0f));
-            Registry->Emplace<SRigidBodyComponent>(Floor).BodyType = EBodyType::Static;
+            Registry->Emplace<STransformComponent>(Floor).SetLocation(FVector3(0.0f, -0.5f, 0.0f));
             Registry->Emplace<SBoxColliderComponent>(Floor).HalfExtent = FVector3(20.0f, 0.5f, 20.0f);
+            return Floor;
         }
 
         SRayCastSettings Ray(float X = 0.0f)
@@ -305,7 +306,7 @@ TEST_F(PhysicsSceneLifecycle, DynamicMeshColliderRebuildsAtNewScaleFromTheSameSh
     ASSERT_TRUE(UpdateUntil(*Scene, [&] { return Scene->GetBodyStatus(Entity) == Physics::EPhysicsBodyStatus::Ready; }));
 
     const Physics::FCollisionShape* Cooked = Registry->Get<SDynamicMeshColliderComponent>(Entity).Shape.Get();
-    Registry->Get<STransformComponent>(Entity).SetLocalScale(FVector3(4.0f));
+    Registry->Get<STransformComponent>(Entity).SetScale(FVector3(4.0f));
     SRigidBodyComponent Body = Registry->Get<SRigidBodyComponent>(Entity);
     Registry->EmplaceOrReplace<SRigidBodyComponent>(Entity, Body);
     Scene->Update(Dt);
@@ -386,15 +387,19 @@ TEST_F(PhysicsSceneLifecycle, RebuiltAndDestroyedBodiesFreeTheGeometryBuiltForTh
     Registry->Emplace<SRigidBodyComponent>(MeshBody).BodyType = EBodyType::Static;
     Registry->Emplace<SMeshColliderComponent>(MeshBody).Mesh = Mesh;
 
+    Physics::FHeightFieldDesc Field;
+    Field.Heights   = { 0.0f, 0.0f, 0.0f, 0.0f };
+    Field.CountX    = 2;
+    Field.CountZ    = 2;
+    Field.Spacing   = 8.0f;
+    Field.MaxHeight = 1.0f;
+    Physics::FStaticInstanceDesc Patch[1];
+    Patch[0].Position = FVector3(20.0f, 0.0f, 0.0f);
+    Patch[0].Shape    = Physics::GetPhysicsContext()->CookHeightField(Field);
+    ASSERT_NE(Patch[0].Shape, nullptr);
     const ECS::FEntity Terrain = Registry->Create();
-    Registry->Emplace<STransformComponent>(Terrain).SetLocalLocation(FVector3(20.0f, 0.0f, 0.0f));
-    Registry->Emplace<SRigidBodyComponent>(Terrain).BodyType = EBodyType::Static;
-    STerrainComponent& Tile = Registry->Emplace<STerrainComponent>(Terrain);
-    Tile.Resolution = 2;
-    Tile.TileWorldSize = 8.0f;
-    Tile.MaxHeight = 1.0f;
-    Tile.Heightmap = { 0.0f, 0.0f, 0.0f, 0.0f };
-    Registry->Emplace<STerrainColliderComponent>(Terrain);
+    const uint32 TerrainGroup = Scene->CreateStaticBodyGroup(Terrain, Patch);
+    Patch[0].Shape = nullptr;
 
     Scene->Update(Dt);
     ASSERT_EQ(Scene->GetBodyGeometryCount(), 2);
@@ -407,7 +412,6 @@ TEST_F(PhysicsSceneLifecycle, RebuiltAndDestroyedBodiesFreeTheGeometryBuiltForTh
     for (int32 Round = 0; Round < 8; ++Round)
     {
         Registry->Patch<SMeshColliderComponent>(MeshBody, [](auto&) {});
-        Registry->Patch<STerrainColliderComponent>(Terrain, [](auto&) {});
         const uint32 Group = Scene->CreateStaticBodyGroup(Owner, Instances);
         ASSERT_NE(Group, 0u);
         Scene->Update(Dt);
@@ -420,7 +424,7 @@ TEST_F(PhysicsSceneLifecycle, RebuiltAndDestroyedBodiesFreeTheGeometryBuiltForTh
     }
 
     Registry->Destroy(MeshBody);
-    Registry->Destroy(Terrain);
+    Scene->DestroyStaticBodyGroup(TerrainGroup);
     Scene->Update(Dt);
     EXPECT_EQ(Scene->GetBodyGeometryCount(), 0);
 }
@@ -656,7 +660,7 @@ TEST_F(PhysicsSceneLifecycle, RaysAndSweepsPassThroughTriggers)
 {
     const ECS::FEntity Solid = Spawn();
     const ECS::FEntity Trigger = Registry->Create();
-    Registry->Emplace<STransformComponent>(Trigger).SetLocalLocation(FVector3(0.0f, 0.0f, -2.0f));
+    Registry->Emplace<STransformComponent>(Trigger).SetLocation(FVector3(0.0f, 0.0f, -2.0f));
     Registry->Emplace<SRigidBodyComponent>(Trigger).BodyType = EBodyType::Static;
     SSphereColliderComponent& Sphere = Registry->Emplace<SSphereColliderComponent>(Trigger);
     Sphere.Radius = 0.5f;
@@ -761,9 +765,6 @@ TEST_F(PhysicsSceneLifecycle, OverlapReturnsACompoundBodyOnlyOnce)
 
 TEST_F(PhysicsSceneLifecycle, CompoundCylinderSubShapeBuildsACylinderHullNotABoxHull)
 {
-    const ECS::FEntity Entity = Registry->Create();
-    STransformComponent& Transform = Registry->Emplace<STransformComponent>(Entity);
-
     SCompoundColliderComponent Compound;
     SCompoundSubShape& Child = Compound.Shapes.AddDefaultedGetRef();
     Child.Type = ECompoundShapeType::Cylinder;
@@ -771,7 +772,7 @@ TEST_F(PhysicsSceneLifecycle, CompoundCylinderSubShapeBuildsACylinderHullNotABox
     Child.HalfHeight = 0.6f;
 
     TVector<Physics::FPendingShape> Shapes;
-    ASSERT_TRUE(Scene->BuildCompoundShapes(Compound, Transform, Shapes));
+    ASSERT_TRUE(Scene->BuildCompoundShapes(Compound, FVector3(1.0f), Shapes));
     ASSERT_EQ(Shapes.Num(), 1);
 
     EXPECT_EQ(Shapes[0].Hull, Scene->GetOrCreateCylinderHull(Child.Radius, Child.HalfHeight))
@@ -865,7 +866,7 @@ TEST_F(PhysicsSceneLifecycle, CharacterLandingAndJumpReachTheDelegateAndTheQueue
     SpawnFloor();
 
     const ECS::FEntity Character = Registry->Create();
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 3.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 3.0f, 0.0f));
     Registry->Emplace<SCharacterPhysicsComponent>(Character);
     SCharacterMovementComponent& Movement = Registry->Emplace<SCharacterMovementComponent>(Character);
 
@@ -920,7 +921,7 @@ TEST_F(PhysicsSceneLifecycle, CharacterSpawnedOnTheFloorDoesNotReportALanding)
     SpawnFloor();
 
     const ECS::FEntity Character = Registry->Create();
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 0.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 0.0f, 0.0f));
     Registry->Emplace<SCharacterPhysicsComponent>(Character);
     Registry->Emplace<SCharacterMovementComponent>(Character);
 
@@ -945,7 +946,7 @@ TEST_F(PhysicsSceneLifecycle, ACharacterStandingInATriggerStaysOverlapped)
     for (const EBodyType TriggerType : { EBodyType::Static, EBodyType::Dynamic })
     {
         const ECS::FEntity Character = Registry->Create();
-        Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 0.0f, 0.0f));
+        Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 0.0f, 0.0f));
         Registry->Emplace<SCharacterPhysicsComponent>(Character);
         Registry->Emplace<SCharacterMovementComponent>(Character);
 
@@ -974,7 +975,7 @@ TEST_F(PhysicsSceneLifecycle, ACharacterStandingInATriggerStaysOverlapped)
 
         const FVector3 Standing = Registry->Get<SCharacterPhysicsComponent>(Character).Character->Position;
         const ECS::FEntity Trigger = Registry->Create();
-        Registry->Emplace<STransformComponent>(Trigger).SetLocalLocation(Standing);
+        Registry->Emplace<STransformComponent>(Trigger).SetLocation(Standing);
         SRigidBodyComponent& Body = Registry->Emplace<SRigidBodyComponent>(Trigger);
         Body.BodyType = TriggerType;
         Body.bUseGravity = false;
@@ -1002,7 +1003,7 @@ TEST_F(PhysicsSceneLifecycle, TriggerOverlapReportsAPointOnTheVisitorAndAUnitNor
     SpawnFloor();
 
     const ECS::FEntity Character = Registry->Create();
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 0.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 0.0f, 0.0f));
     Registry->Emplace<SCharacterPhysicsComponent>(Character);
     Registry->Emplace<SCharacterMovementComponent>(Character);
 
@@ -1031,7 +1032,7 @@ TEST_F(PhysicsSceneLifecycle, TriggerOverlapReportsAPointOnTheVisitorAndAUnitNor
     const FVector3 Standing = Handle.Position;
     const FVector3 TriggerCenter = Standing + FVector3(1.0f, 0.0f, 0.0f);
     const ECS::FEntity Trigger = Registry->Create();
-    Registry->Emplace<STransformComponent>(Trigger).SetLocalLocation(TriggerCenter);
+    Registry->Emplace<STransformComponent>(Trigger).SetLocation(TriggerCenter);
     Registry->Emplace<SRigidBodyComponent>(Trigger).BodyType = EBodyType::Static;
     constexpr float TriggerRadius = 1.0f;
     SSphereColliderComponent& Sphere = Registry->Emplace<SSphereColliderComponent>(Trigger);
@@ -1057,7 +1058,7 @@ TEST_F(PhysicsSceneLifecycle, ADynamicRigidBodyMovingIntoATriggerDeliversOverlap
     Scene->SetLinearVelocity(Body, FVector3(1.0f, 0.0f, 0.0f));
 
     const ECS::FEntity Trigger = Registry->Create();
-    Registry->Emplace<STransformComponent>(Trigger).SetLocalLocation(FVector3(0.0f, 0.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Trigger).SetLocation(FVector3(0.0f, 0.0f, 0.0f));
     Registry->Emplace<SRigidBodyComponent>(Trigger).BodyType = EBodyType::Static;
     SSphereColliderComponent& Sphere = Registry->Emplace<SSphereColliderComponent>(Trigger);
     Sphere.Radius = 1.0f;
@@ -1092,7 +1093,7 @@ TEST_F(PhysicsSceneLifecycle, SwitchingAStaticBodyToDynamicLetsItTriggerAfterwar
     Registry->Get<SRigidBodyComponent>(Body).BodyType = EBodyType::Static;
 
     const ECS::FEntity Trigger = Registry->Create();
-    Registry->Emplace<STransformComponent>(Trigger).SetLocalLocation(FVector3(0.0f, 0.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Trigger).SetLocation(FVector3(0.0f, 0.0f, 0.0f));
     Registry->Emplace<SRigidBodyComponent>(Trigger).BodyType = EBodyType::Static;
     SSphereColliderComponent& Sphere = Registry->Emplace<SSphereColliderComponent>(Trigger);
     Sphere.Radius = 1.0f;
@@ -1138,7 +1139,7 @@ TEST_F(PhysicsSceneLifecycle, CrouchKeepsTheFeetAndWaitsForRoomToStand)
     SpawnFloor();
 
     const ECS::FEntity Character = Registry->Create();
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 1.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 1.0f, 0.0f));
     Registry->Emplace<SCharacterPhysicsComponent>(Character);
     Registry->Emplace<SCharacterMovementComponent>(Character);
 
@@ -1177,7 +1178,7 @@ TEST_F(PhysicsSceneLifecycle, CrouchKeepsTheFeetAndWaitsForRoomToStand)
     // A ceiling between the crouched head and where a standing head would be.
     const float CrouchedTop = Feet + 2.0f * (Movement.CrouchHalfHeight + Physics.Radius);
     const ECS::FEntity Ceiling = Registry->Create();
-    Registry->Emplace<STransformComponent>(Ceiling).SetLocalLocation(FVector3(0.0f, (CrouchedTop + StandingTop) * 0.5f + 0.25f, 0.0f));
+    Registry->Emplace<STransformComponent>(Ceiling).SetLocation(FVector3(0.0f, (CrouchedTop + StandingTop) * 0.5f + 0.25f, 0.0f));
     Registry->Emplace<SRigidBodyComponent>(Ceiling).BodyType = EBodyType::Static;
     Registry->Emplace<SBoxColliderComponent>(Ceiling).HalfExtent = FVector3(5.0f, 0.25f, 5.0f);
     Step(2);
@@ -1195,11 +1196,125 @@ TEST_F(PhysicsSceneLifecycle, CrouchKeepsTheFeetAndWaitsForRoomToStand)
     EXPECT_EQ(Stands, 1);
 }
 
+// A character another peer controls takes the velocity and crouch it is sent, and stands when told even under a ceiling, since the host found the room.
+TEST_F(PhysicsSceneLifecycle, AMirroredCharacterFollowsTheMovementStateItIsSent)
+{
+    SpawnFloor();
+
+    const ECS::FEntity Character = Registry->Create();
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 1.0f, 0.0f));
+    Registry->Emplace<SCharacterPhysicsComponent>(Character);
+    Registry->Emplace<SCharacterMovementComponent>(Character);
+
+    auto Step = [&](int32 Steps)
+    {
+        for (int32 Index = 0; Index < Steps; ++Index)
+        {
+            Scene->Update(Dt);
+            World->FlushCommands();
+            World->GetEvents().Advance();
+        }
+    };
+
+    Step(30);
+    const SCharacterPhysicsComponent& Physics = Registry->Get<SCharacterPhysicsComponent>(Character);
+    ASSERT_TRUE(Physics.Character);
+    const float Feet = CapsuleBottom(Physics);
+    Scene->SetCharacterNetDrive(Character, Physics::ECharacterNetDrive::FollowTransform);
+
+    SCharacterMovementComponent& Movement = Registry->Get<SCharacterMovementComponent>(Character);
+    Movement.Velocity       = FVector3(3.0f, 0.0f, 0.0f);
+    Movement.bWantsToCrouch = true;
+    Step(2);
+    EXPECT_EQ(Movement.Velocity, FVector3(3.0f, 0.0f, 0.0f)) << "following the pose leaves the velocity it was sent";
+    EXPECT_EQ(Physics.Character->Velocity, Movement.Velocity);
+    EXPECT_TRUE(Movement.bIsCrouched);
+    EXPECT_FLOAT_EQ(Physics.Character->HalfHeight, Movement.CrouchHalfHeight);
+
+    const float CrouchedTop = Feet + 2.0f * (Movement.CrouchHalfHeight + Physics.Radius);
+    const ECS::FEntity Ceiling = Registry->Create();
+    Registry->Emplace<STransformComponent>(Ceiling).SetLocation(FVector3(0.0f, CrouchedTop + 0.3f, 0.0f));
+    Registry->Emplace<SRigidBodyComponent>(Ceiling).BodyType = EBodyType::Static;
+    Registry->Emplace<SBoxColliderComponent>(Ceiling).HalfExtent = FVector3(5.0f, 0.25f, 5.0f);
+    Step(2);
+
+    Movement.bWantsToCrouch = false;
+    Step(2);
+    EXPECT_FALSE(Movement.bIsCrouched) << "a mirrored character stands when the host did";
+    EXPECT_FLOAT_EQ(Physics.Character->HalfHeight, Physics.HalfHeight);
+}
+
+// Whether a mirrored character stands, and on what, is found locally rather than sent, and its landings carry that ground.
+TEST_F(PhysicsSceneLifecycle, AMirroredCharacterFindsItsOwnGroundAndLandsOnIt)
+{
+    const ECS::FEntity Floor = SpawnFloor();
+
+    const ECS::FEntity Character = Registry->Create();
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 1.0f, 0.0f));
+    Registry->Emplace<SCharacterPhysicsComponent>(Character);
+    Registry->Emplace<SCharacterMovementComponent>(Character);
+
+    ECS::TEventReader<SCharacterLandedEvent> Reader;
+    TVector<SCharacterLandedEvent> Landings;
+    auto Step = [&](int32 Steps)
+    {
+        for (int32 Index = 0; Index < Steps; ++Index)
+        {
+            Scene->Update(Dt);
+            World->FlushCommands();
+            for (const SCharacterLandedEvent& Event : ECS::ReadEvents(World->GetEvents(), Reader))
+            {
+                Landings.Add(Event);
+            }
+            World->GetEvents().Advance();
+        }
+    };
+
+    Step(30);
+    Landings.Reset();
+    Scene->SetCharacterNetDrive(Character, Physics::ECharacterNetDrive::FollowTransform);
+
+    SCharacterMovementComponent& Movement = Registry->Get<SCharacterMovementComponent>(Character);
+    STransformComponent& Transform = Registry->Get<STransformComponent>(Character);
+    const FVector3 Standing = Registry->Get<SCharacterPhysicsComponent>(Character).Character->Position;
+    Step(1);
+    EXPECT_TRUE(Movement.bGrounded);
+    EXPECT_EQ(Movement.GroundEntity, Floor);
+    EXPECT_GT(Movement.GroundNormal.y, 0.99f);
+    EXPECT_TRUE(Landings.IsEmpty()) << "following a character already on the floor is no landing";
+
+    Movement.JumpCount = 1;
+    Movement.Velocity  = FVector3(0.0f, 4.0f, 0.0f);
+    Step(1);
+    EXPECT_FALSE(Movement.bGrounded) << "a jump the host has not landed is off the ground even with the floor in reach";
+    EXPECT_EQ(Movement.GroundEntity, ECS::NullEntity);
+
+    Movement.JumpCount = 0;
+    Movement.Velocity  = FVector3(0.0f, -4.0f, 0.0f);
+    Transform.SetLocation(Standing + FVector3(0.0f, 1.0f, 0.0f));
+    Step(1);
+    EXPECT_FALSE(Movement.bGrounded) << "a meter up nothing is underfoot";
+
+    Movement.Velocity = FVector3(0.0f);
+    Transform.SetLocation(Standing);
+    Step(1);
+    EXPECT_TRUE(Movement.bGrounded);
+    EXPECT_EQ(Movement.GroundEntity, Floor);
+    ASSERT_EQ(Landings.Num(), 1u);
+    EXPECT_EQ(Landings[0].Entity, Character);
+    EXPECT_EQ(Landings[0].GroundEntity, Floor) << "the landing names the ground the client found";
+    EXPECT_GT(Landings[0].GroundNormal.y, 0.99f);
+    EXPECT_NEAR(Landings[0].ImpactSpeed, 4.0f, 1e-3f) << "the speed it was falling at before touching down";
+
+    Step(2);
+    EXPECT_EQ(Landings.Num(), 1u) << "standing on raises nothing further";
+}
+
 // A runtime resize reaches the running character and its proxy shape without rebuilding it.
 TEST_F(PhysicsSceneLifecycle, ResizingACharacterAppliesInPlace)
 {
     const ECS::FEntity Character = Registry->Create();
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(FVector3(0.0f, 2.0f, 0.0f));
+    Registry->Emplace<STransformComponent>(Character).SetLocation(FVector3(0.0f, 2.0f, 0.0f));
     Registry->Emplace<SCharacterPhysicsComponent>(Character);
     Registry->Emplace<SCharacterMovementComponent>(Character);
     Scene->Update(Dt);
@@ -1248,7 +1363,7 @@ TEST_F(PhysicsSceneLifecycle, CharacterSurroundedByManySmallCollidersWarnsOnceAb
     SCharacterPhysicsComponent& Physics = Registry->Emplace<SCharacterPhysicsComponent>(Character);
     Registry->Emplace<SCharacterMovementComponent>(Character);
     const FVector3 Center(0.0f, Physics.Radius + Physics.HalfHeight, 0.0f);
-    Registry->Emplace<STransformComponent>(Character).SetLocalLocation(Center);
+    Registry->Emplace<STransformComponent>(Character).SetLocation(Center);
 
     // The character is not resting yet, so the very first step actually queries the world instead of taking the sleep shortcut.
     constexpr int32 Rings = 10;
@@ -1260,7 +1375,7 @@ TEST_F(PhysicsSceneLifecycle, CharacterSurroundedByManySmallCollidersWarnsOnceAb
         {
             const float Angle = Math::TwoPi<float>() * (float)Index / (float)PerRing;
             const ECS::FEntity Pebble = Registry->Create();
-            Registry->Emplace<STransformComponent>(Pebble).SetLocalLocation(FVector3(Center.x + Math::Cos(Angle) * 0.3f, Y, Center.z + Math::Sin(Angle) * 0.3f));
+            Registry->Emplace<STransformComponent>(Pebble).SetLocation(FVector3(Center.x + Math::Cos(Angle) * 0.3f, Y, Center.z + Math::Sin(Angle) * 0.3f));
             Registry->Emplace<SRigidBodyComponent>(Pebble).BodyType = EBodyType::Static;
             Registry->Emplace<SSphereColliderComponent>(Pebble).Radius = 0.1f;
         }
@@ -1368,4 +1483,17 @@ TEST_F(PhysicsSceneLifecycle, DestroyBodyLeavesEntityBodiesAlone)
     Scene->Update(Dt);
     EXPECT_EQ(Scene->GetBodyCount(), 1u);
     EXPECT_TRUE(Scene->CastRay(Ray()).IsSet());
+}
+
+TEST_F(PhysicsSceneLifecycle, ALoneColliderBuildsAStaticBodyThatHoldsStill)
+{
+    const ECS::FEntity Ledge = Registry->Create();
+    Registry->Emplace<STransformComponent>(Ledge).SetLocation(FVector3(0.0f, 5.0f, 0.0f));
+    Registry->Emplace<SBoxColliderComponent>(Ledge).HalfExtent = FVector3(2.0f, 0.25f, 2.0f);
+    for (int32 Step = 0; Step < 30; ++Step)
+    {
+        Scene->Update(Dt);
+    }
+    EXPECT_EQ(Scene->GetBodyCount(), 1u);
+    EXPECT_NEAR(Scene->GetBodyPosition(Ledge).y, 5.0f, 1e-4f) << "level geometry does not fall";
 }

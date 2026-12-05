@@ -7,7 +7,6 @@
 #include "FileSystem/FileSystem.h"
 #include "Paths/Paths.h"
 #include "World/Entity/EntityUtils.h"
-#include "World/Entity/Components/DirtyComponent.h"
 #include "World/Entity/Components/EditorComponent.h"
 #include "World/Entity/Components/EntityGuidComponent.h"
 #include "World/Subsystems/WorldSettings.h"
@@ -51,35 +50,35 @@ namespace Lumina
 
             FEntityFileArchive(FArchive& InInner, ECS::FRegistry& InRegistry, FExternalEntityFile& InFile)
                 : FProxyArchive(InInner)
-                , Registry(InRegistry)
-                , File(InFile)
+                , Registry(&InRegistry)
+                , File(&InFile)
             {
                 // A save serializes once to find its exports and again to write, so each pass starts its own table.
                 if (IsWriting())
                 {
-                    File.Guids.Reset();
-                    SlotOf(File.Self);
+                    File->Guids.Reset();
+                    SlotOf(File->Self);
                 }
             }
 
             using FProxyArchive::operator<<;
 
             // FProxyArchive leaves these to the base, which would keep the entity's assets out of its package's tables.
-            FArchive& operator<<(CObject*& Value) override { InnerArchive << Value; return *this; }
-            void RegisterSoftAssetReference(const FGuid& AssetGUID) override { InnerArchive.RegisterSoftAssetReference(AssetGUID); }
-            FStringView SetSoftReferenceBundles(FStringView Bundles) override { return InnerArchive.SetSoftReferenceBundles(Bundles); }
-            bool SupportsBulkData() const override { return InnerArchive.SupportsBulkData(); }
-            bool WriteBulkData(FBulkDataRef& OutRef, const void* Data, int64 Size) override { return InnerArchive.WriteBulkData(OutRef, Data, Size); }
-            void FlagUnresolvedBulkData() override { InnerArchive.FlagUnresolvedBulkData(); }
-            bool DescribeCutBytes(FPortableBytes& Cut) const override { return InnerArchive.DescribeCutBytes(Cut); }
+            FArchive& operator<<(CObject*& Value) override { *InnerArchive << Value; return *this; }
+            void RegisterSoftAssetReference(const FGuid& AssetGUID) override { InnerArchive->RegisterSoftAssetReference(AssetGUID); }
+            FStringView SetSoftReferenceBundles(FStringView Bundles) override { return InnerArchive->SetSoftReferenceBundles(Bundles); }
+            bool SupportsBulkData() const override { return InnerArchive->SupportsBulkData(); }
+            bool WriteBulkData(FBulkDataRef& OutRef, const void* Data, int64 Size) override { return InnerArchive->WriteBulkData(OutRef, Data, Size); }
+            void FlagUnresolvedBulkData() override { InnerArchive->FlagUnresolvedBulkData(); }
+            bool DescribeCutBytes(FPortableBytes& Cut) const override { return InnerArchive->DescribeCutBytes(Cut); }
 
             void SerializeEntityId(uint32& PackedEntity) override
             {
                 uint32 Slot = IsWriting() ? SlotOf(ECS::FEntity::FromPacked(PackedEntity)) : 0;
-                InnerArchive << Slot;
+                *InnerArchive << Slot;
                 if (IsReading())
                 {
-                    PackedEntity = (Slot == 0 ? ECS::NullEntity : Slot == kSelfSlot ? File.Self : UnresolvedHandle(Slot)).GetPacked();
+                    PackedEntity = (Slot == 0 ? ECS::NullEntity : Slot == kSelfSlot ? File->Self : UnresolvedHandle(Slot)).GetPacked();
                 }
             }
 
@@ -87,7 +86,7 @@ namespace Lumina
 
             uint32 SlotOf(ECS::FEntity Entity)
             {
-                if (!Registry.IsValid(Entity))
+                if (!Registry->IsValid(Entity))
                 {
                     return 0;
                 }
@@ -95,12 +94,12 @@ namespace Lumina
                 {
                     return *Known;
                 }
-                File.Guids.Add(ExternalEntities::GuidOf(Registry, Entity));
-                return Slots[Entity] = (uint32)File.Guids.Num();
+                File->Guids.Add(ExternalEntities::GuidOf(*Registry, Entity));
+                return Slots[Entity] = (uint32)File->Guids.Num();
             }
 
-            ECS::FRegistry&                     Registry;
-            FExternalEntityFile&                File;
+            ECS::FRegistry*                     Registry;
+            FExternalEntityFile*                File;
             THashMap<ECS::FEntity, uint32>      Slots;
         };
 
@@ -246,14 +245,87 @@ namespace Lumina
             }
         }
 
+        TVector<ECS::FEntity> CollectWorldLevel(ECS::FRegistry& Registry)
+        {
+            TVector<ECS::FEntity> Entities;
+            Registry.View<SDefaultWorldSettings>().ForEach([&](ECS::FEntity Entity, const SDefaultWorldSettings&)
+            {
+                Entities.Add(Entity);
+            });
+            return Entities;
+        }
+
+        // An entity in its own file loads under a new handle, so world-level references to one are swapped for slots into the returned ids.
+        TVector<FName> EncodeWorldLevelReferences(ECS::FRegistry& Registry, TSpan<const ECS::FEntity> WorldLevel, THashMap<ECS::FEntity, ECS::FEntity>& OutDecode)
+        {
+            TVector<ECS::FEntity> Referenced;
+            for (ECS::FEntity Entity : WorldLevel)
+            {
+                ECS::Utils::CollectEntityReferences(Registry, Entity, Referenced);
+            }
+
+            // A dead or unsaved entity is written as null, since its stale handle could name whatever a reload puts there.
+            THashMap<ECS::FEntity, ECS::FEntity> Encode;
+            TVector<ECS::FEntity> External;
+            for (ECS::FEntity Reference : Referenced)
+            {
+                if (Encode.Contains(Reference))
+                {
+                    continue;
+                }
+                const bool bLive = Registry.IsValid(Reference);
+                Encode[Reference] = bLive && IsWorldLevel(Registry, Reference) ? Reference : ECS::NullEntity;
+                if (bLive && !IsWorldLevel(Registry, Reference) && !ExternalEntities::GuidOf(Registry, Reference).IsNone())
+                {
+                    External.Add(Reference);
+                }
+            }
+
+            // Ordered by id, so the slots and the bytes do not depend on where entities sat in memory.
+            Algo::Sort(External, [&](ECS::FEntity A, ECS::FEntity B)
+            {
+                return FStringView(*ExternalEntities::GuidOf(Registry, A)) < FStringView(*ExternalEntities::GuidOf(Registry, B));
+            });
+
+            TVector<FName> Guids;
+            Guids.Reserve(External.Num());
+            for (ECS::FEntity Entity : External)
+            {
+                Guids.Add(ExternalEntities::GuidOf(Registry, Entity));
+                const ECS::FEntity Slot = UnresolvedHandle((uint32)Guids.Num());
+                Encode[Entity] = Slot;
+                OutDecode[Slot] = Entity;
+            }
+
+            for (ECS::FEntity Entity : WorldLevel)
+            {
+                ECS::Utils::RemapEntityReferences(Registry, Entity, Encode, /*bClearUnmapped*/ false);
+            }
+            return Guids;
+        }
+
         // Every file is in by now, so each slot resolves through the id it stands for, and one whose entity never loaded is cleared.
-        void ResolveEntityReferences(ECS::FRegistry& Registry, TSpan<FExternalEntityFile> Files)
+        void ResolveEntityReferences(ECS::FRegistry& Registry, TSpan<FExternalEntityFile> Files, TSpan<const FName> WorldLevelGuids)
         {
             THashMap<FName, ECS::FEntity> ByGuid;
             Registry.View<SEntityGuidComponent>().ForEach([&](ECS::FEntity Entity, const SEntityGuidComponent& Guid)
             {
                 ByGuid[Guid.Guid] = Entity;
             });
+
+            if (!WorldLevelGuids.IsEmpty())
+            {
+                THashMap<ECS::FEntity, ECS::FEntity> Map;
+                for (int32 Index = 0; Index < WorldLevelGuids.Num(); ++Index)
+                {
+                    const ECS::FEntity* Target = ByGuid.Find(WorldLevelGuids[Index]);
+                    Map[UnresolvedHandle((uint32)Index + 1)] = Target != nullptr ? *Target : ECS::NullEntity;
+                }
+                for (ECS::FEntity Entity : CollectWorldLevel(Registry))
+                {
+                    ECS::Utils::RemapEntityReferences(Registry, Entity, Map, /*bClearUnmapped*/ false);
+                }
+            }
 
             ECS::Utils::FParentLinks Links;
             for (FExternalEntityFile& File : Files)
@@ -321,7 +393,19 @@ namespace Lumina
         {
             // Only a package save has somewhere beside the world to put files, so a duplicate or a cook keeps every entity inline.
             bool bSplit = Ar.SupportsBulkData() && !Ar.IsCooking();
+            TVector<ECS::FEntity> WorldLevel;
+            TVector<FName> WorldLevelGuids;
+            THashMap<ECS::FEntity, ECS::FEntity> Decode;
+            if (bSplit)
+            {
+                WorldLevel = CollectWorldLevel(Registry);
+                WorldLevelGuids = EncodeWorldLevelReferences(Registry, WorldLevel, Decode);
+            }
             ECS::Utils::SerializeRegistry(Ar, Registry, bSplit ? &IsWorldLevel : nullptr);
+            for (ECS::FEntity Entity : WorldLevel)
+            {
+                ECS::Utils::RemapEntityReferences(Registry, Entity, Decode, /*bClearUnmapped*/ false);
+            }
             Ar << bSplit;
             if (!bSplit)
             {
@@ -344,6 +428,7 @@ namespace Lumina
             });
             Algo::Sort(Manifest, [](const FName& A, const FName& B) { return FStringView(*A) < FStringView(*B); });
             Ar << Manifest;
+            Ar << WorldLevelGuids;
 
             DeleteStalePackages(WorldPath, Manifest);
             Changes.Deleted.Reset();
@@ -360,6 +445,11 @@ namespace Lumina
 
             TVector<FName> Manifest;
             Ar << Manifest;
+            TVector<FName> WorldLevelGuids;
+            if (Ar.GetFileVersion() >= (int32)ELuminaEngineVersion::WORLD_LEVEL_ENTITY_GUIDS)
+            {
+                Ar << WorldLevelGuids;
+            }
             const FFixedString WorldPath = WorldPackage->GetPackagePath();
             TVector<FName> Unread;
 
@@ -377,12 +467,10 @@ namespace Lumina
                     Registry.Destroy(File.Self);
                     Files.Pop();
                     Unread.Add(Guid);
-                    continue;
                 }
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(File.Self);
             }
 
-            ResolveEntityReferences(Registry, Files);
+            ResolveEntityReferences(Registry, Files, WorldLevelGuids);
             Registry.Emplace<FUnreadExternalEntities>(*Registry.View<SDefaultWorldSettings>().begin()).Guids = Move(Unread);
         }
 

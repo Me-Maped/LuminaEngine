@@ -21,13 +21,6 @@
 
 namespace Lumina::NavTest
 {
-    inline void BindTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     inline ECS::FEntity SpawnBox(ECS::FRegistry& Registry, const FVector3& Location, const FVector3& Half)
     {
         const ECS::FEntity Entity = Registry.Create();
@@ -59,16 +52,17 @@ namespace Lumina::NavTest
         Terrain.Resolution = (int32)Size + 1;
         Terrain.TileWorldSize = Size;
         Terrain.MaxHeight = kTerrainRange;
-        Terrain.Heightmap.SetNum(Lumina::IntCastChecked<Lumina::int32>(static_cast<int64>(Terrain.Resolution) * Terrain.Resolution));
+        Lumina::TVector<float> Heights(Lumina::IntCastChecked<Lumina::int32>(static_cast<int64>(Terrain.Resolution) * Terrain.Resolution));
         const float Stride = Size / (float)(Terrain.Resolution - 1);
         for (int32 Row = 0; Row < Terrain.Resolution; ++Row)
         {
             for (int32 Col = 0; Col < Terrain.Resolution; ++Col)
             {
                 const float Height = GroundHeight(-Size * 0.5f + Col * Stride, -Size * 0.5f + Row * Stride);
-                Terrain.Heightmap[Row * Terrain.Resolution + Col] = (Height - kTerrainBase) / kTerrainRange;
+                Heights[Row * Terrain.Resolution + Col] = (Height - kTerrainBase) / kTerrainRange;
             }
         }
+        Terrain.SetStore(Lumina::FTerrainStore::CreateFromArrays(Terrain.Resolution, Heights, {}, 0));
         Registry.Emplace<STerrainComponent>(Entity, std::move(Terrain));
         Registry.Emplace<STerrainColliderComponent>(Entity);
         return Entity;
@@ -91,8 +85,6 @@ namespace Lumina::NavTest
             RegisterPendingTypes();
             World = NewObject<CWorld>(nullptr, FName("NavTestWorld"), FGuid::New(), OF_Transient);
             ECS::FRegistry& R = Registry();
-            R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindTransform>();
-
             const float Slab = Math::Min(GroundSlab, Size);
             const int32 Slabs = bTerrain ? 0 : Math::Max(1, (int32)(Size / Slab));
             for (int32 Z = 0; Z < Slabs; ++Z)

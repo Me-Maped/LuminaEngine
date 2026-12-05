@@ -3,9 +3,9 @@
 #include "Platform/Time/PlatformTime.h"
 #include "TaskSystem/TaskSystem.h"
 #include "World/Entity/EntityUtils.h"
-#include "World/Entity/Components/DirtyComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include <cstdio>
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
 
@@ -23,16 +23,16 @@ namespace
         for (uint32 i = 0; i < Count; ++i)
         {
             const ECS::FEntity E = Registry.Create();
-            Registry.Emplace<STransformComponent>(E).Bind(Registry, E);
+            Registry.Emplace<STransformComponent>(E);
             Out.Add(E);
         }
     }
 
-    // Children of one root, so every setter takes the hierarchical QueueDirtyTransform path.
+    // Children of one root, so every move recomposes a subtree.
     void MakeHierarchical(ECS::FRegistry& Registry, TVector<ECS::FEntity>& Out, uint32 Count)
     {
         const ECS::FEntity Root = Registry.Create();
-        Registry.Emplace<STransformComponent>(Root).Bind(Registry, Root);
+        Registry.Emplace<STransformComponent>(Root);
 
         Out.Reserve(Count);
         for (uint32 i = 0; i < Count; ++i)
@@ -40,11 +40,8 @@ namespace
             const ECS::FEntity E = Registry.Create();
             Registry.Emplace<STransformComponent>(E);
             Registry.AttachChild(E, Root);
-            Registry.Get<STransformComponent>(E).Bind(Registry, E);
             Out.Add(E);
         }
-
-        Registry.Get<STransformComponent>(Root).Bind(Registry, Root);
     }
 
     struct FPhaseTiming
@@ -65,11 +62,11 @@ namespace
             const auto SetStart = Lumina::PlatformTime::Cycles();
             for (ECS::FEntity E : Entities)
             {
-                Storage.Get(E).SetLocalLocation(FVector3((float)Frame, 0.0f, 0.0f));
+                Storage.Get(E).SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
             }
             const auto SetEnd = Lumina::PlatformTime::Cycles();
 
-            ECS::Utils::ResolveAllDirtyTransforms(Registry);
+            ECS::Utils::PropagateTransforms(Registry);
             const auto ResolveEnd = Lumina::PlatformTime::Cycles();
 
             SetTotal     += (Lumina::PlatformTime::ToSeconds(SetEnd - SetStart) * 1e9);
@@ -135,7 +132,7 @@ TEST(TransformBench, DISABLED_RandomAccessComponentGet)
     {
         for (const ECS::FEntity E : Order)
         {
-            Sink += Registry.Get<STransformComponent>(E).LastPublishEpoch;
+            Sink += Registry.Get<ECS::Read<STransformComponent>>(E).GetLocation().x;
         }
     }
     const uint64 End = PlatformTime::Cycles();
@@ -174,8 +171,8 @@ TEST(TransformBench, DISABLED_HierarchicalSetterFrameCost)
     SUCCEED();
 }
 
-// The render scene turns publishing on, so every resolved entity pays the moved channel too.
-TEST(TransformBench, DISABLED_HierarchicalWithPublishMoved)
+// The render scene reads every changed transform after the propagation, so a frame pays that collect too.
+TEST(TransformBench, DISABLED_HierarchicalWithChangedCollect)
 {
     constexpr uint32 Count  = 100000;
     constexpr int32  Frames = 20;
@@ -184,39 +181,38 @@ TEST(TransformBench, DISABLED_HierarchicalWithPublishMoved)
     TVector<ECS::FEntity> Entities;
     MakeHierarchical(Registry, Entities, Count);
 
-    const uint32 Consumer = ECS::Utils::AddMovedTransformConsumer(Registry);
+    ECS::FChangeCursor Cursor;
 
     double SetTotal = 0.0;
     double ResolveTotal = 0.0;
-    double DrainTotal = 0.0;
+    double CollectTotal = 0.0;
 
     auto Storage = Registry.GetStorage<STransformComponent>();
-    TVector<ECS::FEntity> Drained;
+    TVector<ECS::FEntity> Changed;
 
     for (int32 Frame = 0; Frame < Frames; ++Frame)
     {
         const auto SetStart = Lumina::PlatformTime::Cycles();
         for (ECS::FEntity E : Entities)
         {
-            Storage.Get(E).SetLocalLocation(FVector3((float)Frame, 0.0f, 0.0f));
+            Storage.Get(E).SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
         }
         const auto SetEnd = Lumina::PlatformTime::Cycles();
 
-        ECS::Utils::ResolveAllDirtyTransforms(Registry);
+        ECS::Utils::PropagateTransforms(Registry);
         const auto ResolveEnd = Lumina::PlatformTime::Cycles();
 
-        Drained.Reset();
-        ECS::Utils::DrainMovedTransforms(Registry, Consumer, Drained);
-        const auto DrainEnd = Lumina::PlatformTime::Cycles();
+        Storage.GetSet()->CollectChangedSince(Cursor.Advance(), Changed);
+        const auto CollectEnd = Lumina::PlatformTime::Cycles();
 
         SetTotal     += (Lumina::PlatformTime::ToSeconds(SetEnd - SetStart) * 1e9);
         ResolveTotal += (Lumina::PlatformTime::ToSeconds(ResolveEnd - SetEnd) * 1e9);
-        DrainTotal   += (Lumina::PlatformTime::ToSeconds(DrainEnd - ResolveEnd) * 1e9);
+        CollectTotal += (Lumina::PlatformTime::ToSeconds(CollectEnd - ResolveEnd) * 1e9);
     }
 
     const double Ops = (double)(Frames * (int32)Count);
-    std::printf("\n  hier+publish %u x %d:  set %6.2f   resolve %6.2f   drain %6.2f ns/op\n",
-                Count, Frames, SetTotal / Ops, ResolveTotal / Ops, DrainTotal / Ops);
+    std::printf("\n  hier+collect %u x %d:  set %6.2f   resolve %6.2f   collect %6.2f ns/op\n",
+                Count, Frames, SetTotal / Ops, ResolveTotal / Ops, CollectTotal / Ops);
     SUCCEED();
 }
 
@@ -237,11 +233,11 @@ TEST(TransformBench, DISABLED_ParallelFlatSetters)
         const auto Start = Lumina::PlatformTime::Cycles();
         Jobs::ParallelFor(Count, [&](uint32 Index)
         {
-            Storage.Get(Entities[Index]).SetLocalLocation(FVector3((float)Frame, 0.0f, 0.0f));
+            Storage.Get(Entities[Index]).SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
         }, 2048);
         const auto End = Lumina::PlatformTime::Cycles();
 
-        ECS::Utils::ResolveAllDirtyTransforms(Registry);
+        ECS::Utils::PropagateTransforms(Registry);
         Total += (Lumina::PlatformTime::ToSeconds(End - Start) * 1e9);
     }
 
@@ -250,55 +246,10 @@ TEST(TransformBench, DISABLED_ParallelFlatSetters)
     SUCCEED();
 }
 
-// Isolates what MarkDirty adds on the flat path, which is dominated by the World = Local copy.
-TEST(TransformBench, DISABLED_FlatWorldCopyCost)
-{
-    constexpr uint32 Count  = 100000;
-    constexpr int32  Frames = 40;
-
-    ECS::FRegistry Registry{};
-    TVector<ECS::FEntity> Entities;
-    MakeFlat(Registry, Entities, Count);
-
-    auto Storage = Registry.GetStorage<STransformComponent>();
-
-    double LocalOnly = 0.0;
-    for (int32 Frame = 0; Frame < Frames; ++Frame)
-    {
-        const auto Start = Lumina::PlatformTime::Cycles();
-        for (ECS::FEntity E : Entities)
-        {
-            Storage.Get(E).LocalTransform.SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
-        }
-        LocalOnly += (Lumina::PlatformTime::ToSeconds(Lumina::PlatformTime::Cycles() - Start) * 1e9);
-    }
-
-    double FullSetter = 0.0;
-    for (int32 Frame = 0; Frame < Frames; ++Frame)
-    {
-        const auto Start = Lumina::PlatformTime::Cycles();
-        for (ECS::FEntity E : Entities)
-        {
-            Storage.Get(E).SetLocalLocation(FVector3((float)Frame, 0.0f, 0.0f));
-        }
-        FullSetter += (Lumina::PlatformTime::ToSeconds(Lumina::PlatformTime::Cycles() - Start) * 1e9);
-        ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    }
-
-    const double Ops = (double)(Frames * (int32)Count);
-    std::printf("\n  flat setter breakdown (%u x %d):  local only %5.2f   full %5.2f   MarkDirty %5.2f ns/op\n",
-                Count, Frames, LocalOnly / Ops, FullSetter / Ops, (FullSetter - LocalOnly) / Ops);
-    std::printf("  sizeof=%zu  offsetof Local=%zu World=%zu (line 2 starts at 64)\n\n",
-                sizeof(STransformComponent),
-                offsetof(STransformComponent, LocalTransform),
-                offsetof(STransformComponent, WorldTransform));
-    SUCCEED();
-}
-
 namespace
 {
     // Capsule-like roots, each carrying a mesh, two pieces of gear and a light, with an item socketed under the mesh.
-    void MakeCharacters(ECS::FRegistry& Registry, TVector<ECS::FEntity>& Roots, uint32 Count)
+    void MakeCharacters(ECS::FRegistry& Registry, TVector<ECS::FEntity>& Roots, uint32 Count, uint32 Children = 4, bool bItem = true)
     {
         Roots.Reserve(Count);
         for (uint32 i = 0; i < Count; ++i)
@@ -307,23 +258,23 @@ namespace
             Registry.Emplace<STransformComponent>(Root);
 
             ECS::FEntity Mesh = ECS::NullEntity;
-            for (int32 c = 0; c < 4; ++c)
+            for (uint32 c = 0; c < Children; ++c)
             {
                 const ECS::FEntity Child = Registry.Create();
-                Registry.Emplace<STransformComponent>(Child).LocalTransform.SetLocation(FVector3(0.0f, (float)c, 0.0f));
+                Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(0.0f, (float)c, 0.0f));
                 Registry.AttachChild(Child, Root);
-                Registry.Get<STransformComponent>(Child).Bind(Registry, Child);
                 if (c == 0)
                 {
                     Mesh = Child;
                 }
             }
-            const ECS::FEntity Item = Registry.Create();
-            Registry.Emplace<STransformComponent>(Item).LocalTransform.SetLocation(FVector3(0.5f, 1.0f, 0.0f));
-            Registry.AttachChild(Item, Mesh);
-            Registry.Get<STransformComponent>(Item).Bind(Registry, Item);
+            if (bItem)
+            {
+                const ECS::FEntity Item = Registry.Create();
+                Registry.Emplace<STransformComponent>(Item).Transform.SetLocation(FVector3(0.5f, 1.0f, 0.0f));
+                Registry.AttachChild(Item, Mesh);
+            }
 
-            Registry.Get<STransformComponent>(Root).Bind(Registry, Root);
             Roots.Add(Root);
         }
     }
@@ -340,12 +291,10 @@ namespace
             for (uint32 d = 1; d < Depth; ++d)
             {
                 const ECS::FEntity Child = Registry.Create();
-                Registry.Emplace<STransformComponent>(Child).LocalTransform.SetLocation(FVector3(1.0f, 0.0f, 0.0f));
+                Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(1.0f, 0.0f, 0.0f));
                 Registry.AttachChild(Child, Parent);
-                Registry.Get<STransformComponent>(Child).Bind(Registry, Child);
                 Parent = Child;
             }
-            Registry.Get<STransformComponent>(Root).Bind(Registry, Root);
             Roots.Add(Root);
         }
     }
@@ -354,17 +303,17 @@ namespace
     double PropagateRootMoves(ECS::FRegistry& Registry, const TVector<ECS::FEntity>& Roots, int32 Frames)
     {
         auto Storage = Registry.GetStorage<STransformComponent>();
-        ECS::Utils::ResolveAllDirtyTransforms(Registry);
+        ECS::Utils::PropagateTransforms(Registry);
 
         double ResolveTotal = 0.0;
         for (int32 Frame = 0; Frame < Frames; ++Frame)
         {
             for (ECS::FEntity Root : Roots)
             {
-                Storage.Get(Root).SetLocalLocation(FVector3((float)Frame, 0.0f, 0.0f));
+                Storage.Get(Root).SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
             }
             const auto Start = Lumina::PlatformTime::Cycles();
-            ECS::Utils::ResolveAllDirtyTransforms(Registry);
+            ECS::Utils::PropagateTransforms(Registry);
             ResolveTotal += Lumina::PlatformTime::ToSeconds(Lumina::PlatformTime::Cycles() - Start) * 1e9;
         }
         return ResolveTotal / (double)Frames;
@@ -386,6 +335,22 @@ TEST(TransformBench, DISABLED_CharacterHierarchyPropagation)
     SUCCEED();
 }
 
+// The CrowdStress shape, a capsule root carrying one mesh, at a count whose components no longer fit in cache.
+TEST(TransformBench, DISABLED_CrowdPropagation)
+{
+    constexpr uint32 Count  = 100000;
+    constexpr int32  Frames = 40;
+
+    ECS::FRegistry Registry{};
+    TVector<ECS::FEntity> Roots;
+    MakeCharacters(Registry, Roots, Count, 1, false);
+
+    const double FrameNs = PropagateRootMoves(Registry, Roots, Frames);
+    std::printf("\n  crowd %u x 2 entities, %d frames:  propagate %8.1f us/frame  %6.2f ns/entity\n",
+                Count, Frames, FrameNs / 1000.0, FrameNs / (double)(Count * 2));
+    SUCCEED();
+}
+
 TEST(TransformBench, DISABLED_DeepChainPropagation)
 {
     constexpr uint32 Count  = 1000;
@@ -399,5 +364,106 @@ TEST(TransformBench, DISABLED_DeepChainPropagation)
     const double FrameNs = PropagateRootMoves(Registry, Roots, Frames);
     std::printf("\n  chains %u x depth %u, %d frames:  propagate %8.1f us/frame  %6.2f ns/entity\n",
                 Count, Depth, Frames, FrameNs / 1000.0, FrameNs / (double)(Count * Depth));
+    SUCCEED();
+}
+
+namespace
+{
+    struct FMoveTiming
+    {
+        double MoveMs = 1e30;
+        double ResolveMs = 1e30;
+    };
+
+    // Fastest of Frames, since one pass carries scheduler noise; the move and the propagation are timed apart.
+    template<typename TMove>
+    FMoveTiming TimeMoves(ECS::FRegistry& Registry, int32 Frames, TMove&& Move)
+    {
+        FMoveTiming Best;
+        for (int32 Frame = 0; Frame < Frames; ++Frame)
+        {
+            PlatformTime::FStopwatch Watch;
+            Move((float)Frame);
+            Best.MoveMs = Math::Min(Best.MoveMs, Watch.ElapsedMilliseconds());
+            Watch.Restart();
+            ECS::Utils::PropagateTransforms(Registry);
+            Best.ResolveMs = Math::Min(Best.ResolveMs, Watch.ElapsedMilliseconds());
+        }
+        return Best;
+    }
+}
+
+// Every one of 500k transform-only entities moves each frame, through the pool the way a system iterates it.
+TEST(TransformBench, DISABLED_MoveHalfMillion)
+{
+    constexpr uint32 Count  = 500'000;
+    constexpr int32  Frames = 15;
+
+    {
+        TVector<FTransform> Raw((size_t)Count);
+        double Best = 1e30;
+        for (int32 Frame = 0; Frame < Frames; ++Frame)
+        {
+            PlatformTime::FStopwatch Watch;
+            for (FTransform& T : Raw)
+            {
+                T.SetLocation(FVector3((float)Frame, 0.0f, 0.0f));
+            }
+            Best = Math::Min(Best, Watch.ElapsedMilliseconds());
+        }
+        std::printf("\n  plain array of %u FTransforms          write %.3f ms\n", Count, Best);
+    }
+
+    {
+        ECS::FRegistry Registry{};
+        TVector<ECS::FEntity> Entities;
+        MakeFlat(Registry, Entities, Count);
+        auto View = Registry.View<STransformComponent>();
+        auto Storage = Registry.GetStorage<STransformComponent>();
+
+        const FMoveTiming Serial = TimeMoves(Registry, Frames, [&](float X)
+        {
+            View.ForEach([X](STransformComponent& T) { T.SetLocation(FVector3(X, 0.0f, 0.0f)); });
+        });
+        const FMoveTiming Parallel = TimeMoves(Registry, Frames, [&](float X)
+        {
+            Jobs::ParallelFor((uint32)Storage.GetDenseSize(), [&](uint32 Dense) { Storage.GetAtDense(Dense).SetLocation(FVector3(X, 0.0f, 0.0f)); }, 4096);
+        });
+        std::printf("  %u flat entities, serial view        move %.3f ms  propagate %.3f ms\n", Count, Serial.MoveMs, Serial.ResolveMs);
+        std::printf("  %u flat entities, parallel pool      move %.3f ms  propagate %.3f ms\n", Count, Parallel.MoveMs, Parallel.ResolveMs);
+    }
+
+    {
+        ECS::FRegistry Registry{};
+        TVector<ECS::FEntity> Roots;
+        for (uint32 i = 0; i < Count / 2; ++i)
+        {
+            const ECS::FEntity Root = Registry.Create();
+            Registry.Emplace<STransformComponent>(Root);
+            const ECS::FEntity Child = Registry.Create();
+            Registry.Emplace<STransformComponent>(Child);
+            Registry.AttachChild(Child, Root);
+            Roots.Add(Root);
+        }
+        auto Storage = Registry.GetStorage<STransformComponent>();
+        ECS::Utils::PropagateTransforms(Registry);
+
+        const FMoveTiming Parallel = TimeMoves(Registry, Frames, [&](float X)
+        {
+            Jobs::ParallelFor((uint32)Roots.Num(), [&](uint32 i) { Storage.Get(Roots[i]).SetLocation(FVector3(X, 0.0f, 0.0f)); }, 4096);
+        });
+        const FMoveTiming Serial = TimeMoves(Registry, Frames, [&](float X)
+        {
+            for (ECS::FEntity Root : Roots)
+            {
+                Storage.Get(Root).SetLocation(FVector3(X, 0.0f, 0.0f));
+            }
+        });
+        std::printf("  %u roots with a child each (%u total), parallel  move %.3f ms  propagate %.3f ms\n",
+            Count / 2, Count, Parallel.MoveMs, Parallel.ResolveMs);
+        std::printf("  %u roots with a child each (%u total), serial    move %.3f ms  propagate %.3f ms\n",
+            Count / 2, Count, Serial.MoveMs, Serial.ResolveMs);
+    }
+    std::fflush(stdout);
     SUCCEED();
 }

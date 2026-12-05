@@ -681,9 +681,8 @@ namespace Lumina
 
     void FPropertyMatrixTool::AbortEdit()
     {
-        Edit->Command->Undo();
         Edit.Reset();
-        TransactionManager.AbortTransaction();
+        TransactionManager.CancelTransaction();
         Details.MarkDirty();
     }
 

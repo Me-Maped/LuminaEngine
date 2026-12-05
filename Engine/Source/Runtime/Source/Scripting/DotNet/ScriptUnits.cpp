@@ -2,7 +2,6 @@
 #include "ScriptUnits.h"
 #include "DotNetHost.h"
 #include "Platform/Filesystem/PlatformFilesystem.h"
-#include <cstdio>
 #include "Containers/Span.h"
 #include "Containers/Vector.h"
 #include "Containers/String.h"
@@ -59,6 +58,21 @@ namespace Lumina::DotNet
             }
             Visit(P);
         });
+    }
+
+    bool HasAuthoredScripts(const FScriptUnit& Unit)
+    {
+        // Reflector bindings only mirror C++ types for scripts to use, so alone they are not scripts.
+        bool bAuthoredSource = false;
+        ForEachScriptSource(Unit.DiskDir, [&bAuthoredSource](FStringView Path)
+        {
+            bAuthoredSource |= !Path.EndsWith(".generated.cs");
+        });
+        if (bAuthoredSource)
+        {
+            return true;
+        }
+        return !Unit.AssemblyPath.IsEmpty() && Filesystem::Exists(Unit.AssemblyPath) && !Filesystem::Exists(CompiledMarkerPath(Unit.AssemblyPath));
     }
 
     void GatherSourcesUnder(const FString& DiskDir, TVector<FGatheredSource>& Out)
@@ -171,7 +185,7 @@ namespace Lumina::DotNet
 
         {
             FScriptUnit Engine;
-            Engine.Name = "Engine";
+            Engine.Name = kEngineScriptUnitName;
             Engine.DiskDir = Paths::GetEngineResourceDirectory() + "/Scripts";
             // Engine example scripts live next to the engine binaries (a sibling of DotNet/Managed, not in it).
             const FString ExeDir = Paths::Parent(Platform::GetCurrentProcessPath());
@@ -184,14 +198,24 @@ namespace Lumina::DotNet
         return Units;
     }
 
+    // A package keeps its script assemblies with LuminaSharp in the data folder's Managed directory.
+    FString CookedScriptManifestPath()
+    {
+        return FString(Paths::Combine(Paths::GetGameDataDirectory(), "Managed/scripts.manifest.json"));
+    }
+
+    bool HasCookedScripts()
+    {
+        return Filesystem::Exists(CookedScriptManifestPath());
+    }
+
     // Returns empty when no manifest is present, as in a dev run or a project with no C#.
     TVector<FScriptUnit> BuildCookedScriptUnits()
     {
         TVector<FScriptUnit> Units;
 
-        // A package keeps its script assemblies with LuminaSharp in the data folder's Managed directory.
-        const FString ScriptsDir(Paths::Combine(Paths::GetGameDataDirectory(), "Managed"));
-        const FString ManifestPath(Paths::Combine(ScriptsDir, "scripts.manifest.json"));
+        const FString ManifestPath = CookedScriptManifestPath();
+        const FString ScriptsDir = Paths::Parent(ManifestPath);
 
         FString Text;
         if (!Filesystem::ReadFile(Text, ManifestPath))
@@ -270,36 +294,6 @@ namespace Lumina::DotNet
     FString CompiledMarkerPath(const FString& DllPath)
     {
         return DllPath + ".compiled";
-    }
-
-    // Stable across regenerations, so the IDE does not treat each regen as a brand-new project.
-    FString MakeStableGuid(const FString& Seed)
-    {
-        auto Fnv = [](const char* S, uint64 Basis) -> uint64
-        {
-            uint64 H = Basis;
-            for (; *S != '\0'; ++S)
-            {
-                H = (H ^ static_cast<uint64>(static_cast<uint8>(*S))) * 1099511628211ULL;
-            }
-            return H;
-        };
-
-        const uint64 A = Fnv(*Seed, 14695981039346656037ULL);
-        const uint64 B = Fnv(*Seed, 14695981039346656037ULL ^ 0x9E3779B97F4A7C15ULL);
-        uint8 Bytes[16];
-        for (int Index = 0; Index < 8; ++Index)
-        {
-            Bytes[Index]     = static_cast<uint8>(A >> (Index * 8));
-            Bytes[8 + Index] = static_cast<uint8>(B >> (Index * 8));
-        }
-
-        char Buf[40];
-        std::snprintf(Buf, sizeof(Buf),
-            "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-            Bytes[0], Bytes[1], Bytes[2], Bytes[3], Bytes[4], Bytes[5], Bytes[6], Bytes[7],
-            Bytes[8], Bytes[9], Bytes[10], Bytes[11], Bytes[12], Bytes[13], Bytes[14], Bytes[15]);
-        return FString(Buf);
     }
 
     // The absolute path of the generated IDE project for a unit ("<DiskDir>/<Name>.Scripts.csproj").
@@ -392,66 +386,6 @@ namespace Lumina::DotNet
 
         Xml += "</Project>\n";
         return Xml;
-    }
-
-    // Placed at the project root, and skipped when no project is loaded.
-    void WriteScriptSolution(const TVector<FScriptUnit>& Units)
-    {
-        if (Global::GEngine == nullptr || Global::GEngine->GetProjectPath().IsEmpty())
-        {
-            return;
-        }
-
-        struct FSlnEntry { FString Name; FString Path; FString Guid; };
-        TVector<FSlnEntry> Entries;
-        for (const FScriptUnit& Unit : Units)
-        {
-            if (Unit.DiskDir.IsEmpty())
-            {
-                continue;
-            }
-            if (!Filesystem::Exists(Unit.DiskDir))
-            {
-                continue;
-            }
-            Entries.Emplace(Unit.Name + ".Scripts", UnitProjectPath(Unit), MakeStableGuid(Unit.Name));
-        }
-        if (Entries.IsEmpty())
-        {
-            return;
-        }
-
-        const char* CsProjTypeGuid = "{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}";
-        FString Sln;
-        Sln += "\xEF\xBB\xBF";
-        Sln += "Microsoft Visual Studio Solution File, Format Version 12.00\n";
-        Sln += "# Visual Studio Version 17\n";
-        for (const FSlnEntry& Entry : Entries)
-        {
-            Sln += "Project(\"" + FString(CsProjTypeGuid) + "\") = \"" + Entry.Name + "\", \"" + Entry.Path + "\", \"" + Entry.Guid + "\"\n";
-            Sln += "EndProject\n";
-        }
-        Sln += "Global\n";
-        Sln += "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution\n";
-        Sln += "\t\tDebug|Any CPU = Debug|Any CPU\n";
-        Sln += "\t\tRelease|Any CPU = Release|Any CPU\n";
-        Sln += "\tEndGlobalSection\n";
-        Sln += "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution\n";
-        for (const FSlnEntry& Entry : Entries)
-        {
-            Sln += "\t\t" + Entry.Guid + ".Debug|Any CPU.ActiveCfg = Debug|Any CPU\n";
-            Sln += "\t\t" + Entry.Guid + ".Release|Any CPU.ActiveCfg = Release|Any CPU\n";
-        }
-        Sln += "\tEndGlobalSection\n";
-        Sln += "EndGlobal\n";
-
-        FString ProjectName(Global::GEngine->GetProjectName().GetData(), Global::GEngine->GetProjectName().Len());
-        if (ProjectName.IsEmpty())
-        {
-            ProjectName = "Game";
-        }
-        const FString SlnPath = NativePath(Paths::Combine(Global::GEngine->GetProjectPath(), ProjectName + ".GameScripts.sln"));
-        WriteTextIfChanged(SlnPath, Sln);
     }
 
     FString FindScriptSourceFile(FStringView TypeName)
@@ -619,7 +553,5 @@ namespace Lumina::DotNet
             }
             WriteTextIfChanged(UnitProjectPath(Unit), BuildCsprojXml(Unit, Units, Dll));
         }
-
-        WriteScriptSolution(Units);
     }
 }

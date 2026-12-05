@@ -274,7 +274,7 @@ TEST(TaskSystem, ParallelFor_RangeOverloadCoversContiguously)
 
     std::atomic<uint32> RangeCount{0};
 
-    Jobs::ParallelFor(N, [&](const Jobs::FParallelRange& Range)
+    Jobs::ParallelFor(N, [&](const Jobs::FRange& Range)
     {
         RangeCount.fetch_add(1, std::memory_order_relaxed);
         ASSERT_LE(Range.Start, Range.End);
@@ -358,7 +358,7 @@ TEST(TaskSystem, ParallelForOrSerial_BelowThresholdRunsOneInlineRange)
     const std::thread::id Caller = std::this_thread::get_id();
     uint32 Calls = 0;
     bool bOffThread = false;
-    Jobs::ParallelForOrSerial(100, 1000, [&](const Jobs::FParallelRange& Range)
+    Jobs::ParallelForOrSerial(100, 1000, [&](const Jobs::FRange& Range)
     {
         ++Calls;
         bOffThread |= std::this_thread::get_id() != Caller;
@@ -915,7 +915,7 @@ TEST(TaskSystem, DISABLED_Perf_ParallelForScalesWithWork)
     Partials.SetNum(Jobs::GetNumThreadSlots(), 0.0);
 
     auto P0 = PlatformTime::Cycles();
-    Jobs::ParallelFor(N, [&](const Jobs::FParallelRange& R)
+    Jobs::ParallelFor(N, [&](const Jobs::FRange& R)
     {
         float acc = 0.0f;
         for (uint32 i = R.Start; i < R.End; ++i)
@@ -1053,4 +1053,43 @@ TEST(JobsCallable, IsolatedWaitNeverRunsUnrelatedTasks)
     EXPECT_EQ(Ran.load(), 512);
     EXPECT_EQ(RanInside.load(), 0);
     EXPECT_EQ(Sum.load(), 32ull * (4095ull * 4096ull / 2ull));
+}
+
+// Past the split size, 4-byte items take the vector compaction while wider ones keep the plain pack, and both keep the input order.
+TEST(TaskSystem, ParallelFilter_KeepsAcceptedItemsInOrder)
+{
+    for (uint32 Count : { 100u, 4096u, 10007u })
+    {
+        TVector<uint32> Items;
+        TVector<uint64> WideItems;
+        for (uint32 i = 0; i < Count; ++i)
+        {
+            Items.Add(i * 2654435761u);
+            WideItems.Add((uint64)i << 33);
+        }
+        auto Keep = [](uint32 Value) { return (Value >> 7) % 3 != 0; };
+
+        TVector<uint32> Out;
+        TVector<uint8> Mask;
+        Lumina::Jobs::ParallelFilter(Items, Out, Mask, Keep);
+        TVector<uint64> WideOut;
+        TVector<uint8> WideMask;
+        Lumina::Jobs::ParallelFilter(WideItems, WideOut, WideMask, [&](uint64 Value) { return Keep(Items[(uint32)(Value >> 33)]); });
+
+        TVector<uint32> Want;
+        for (uint32 i = 0; i < Count; ++i)
+        {
+            if (Keep(Items[i]))
+            {
+                Want.Add(Items[i]);
+            }
+        }
+        ASSERT_EQ(Out.Num(), Want.Num()) << Count;
+        ASSERT_EQ(WideOut.Num(), Want.Num()) << Count;
+        for (int32 i = 0; i < Want.Num(); ++i)
+        {
+            ASSERT_EQ(Out[i], Want[i]) << "item " << i << " of " << Count;
+            ASSERT_EQ(Items[(uint32)(WideOut[i] >> 33)], Want[i]) << "wide item " << i << " of " << Count;
+        }
+    }
 }

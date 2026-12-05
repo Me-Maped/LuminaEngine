@@ -14,21 +14,16 @@
 #include "World/World.h"
 #include "World/Entity/EntityUtils.h"
 #include "World/Entity/Components/CharacterComponent.h"
+#include "World/Entity/Components/EntityTags.h"
 #include "World/Entity/Components/PhysicsComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Subsystems/WorldSettings.h"
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
 
 namespace
 {
-    void BindFrameTestTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     // A world driven through the same physics calls a frame makes, with the world's own pre-step hook installed.
     struct FPhysicsFrameWorld
     {
@@ -45,7 +40,6 @@ namespace
             WorldOwner = World;
             ECS::FRegistry& R = Registry();
             R.Ctx().Emplace<CWorld*>(World);
-            R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindFrameTestTransform>();
             if (Physics::GetPhysicsContext() == nullptr)
             {
                 Physics::Initialize();
@@ -62,7 +56,7 @@ namespace
         {
             ECS::FRegistry& R = Registry();
             const ECS::FEntity Entity = R.Create();
-            R.Emplace<STransformComponent>(Entity).SetLocalLocation(Location);
+            R.Emplace<STransformComponent>(Entity).SetLocation(Location);
             if (!Parent.IsNull())
             {
                 ECS::Utils::ReparentEntity(R, Entity, Parent, false);
@@ -85,7 +79,6 @@ namespace
         void SpawnFloor(float HalfExtent = 20.0f)
         {
             const ECS::FEntity Floor = Spawn(FVector3(0.0f, -0.5f, 0.0f));
-            Registry().Emplace<SRigidBodyComponent>(Floor).BodyType = EBodyType::Static;
             Registry().Emplace<SBoxColliderComponent>(Floor).HalfExtent = FVector3(HalfExtent, 0.5f, HalfExtent);
         }
 
@@ -97,10 +90,10 @@ namespace
         // One engine frame of physics, from the step through the display write, and the frame-end propagation after it.
         void Frame(double Dt)
         {
-            ECS::Utils::ResolveAllDirtyTransforms(Registry());
+            ECS::Utils::PropagateTransforms(Registry());
             Scene().Update(Dt);
             Scene().DispatchPendingEvents();
-            ECS::Utils::ResolveAllDirtyTransforms(Registry());
+            ECS::Utils::PropagateTransforms(Registry());
             World->FlushCommands();
             World->GetEvents().Advance();
         }
@@ -121,7 +114,7 @@ TEST(PhysicsFrame, FixedStepCodeReadsTheSimulatedPose)
     W.Scene().SetPreStepCallback([&](float)
     {
         ++Reads;
-        EXPECT_NEAR(W.Registry().Get<STransformComponent>(Ball).GetLocalLocation().x, W.Scene().GetBodyPosition(Ball).x, 1e-5f)
+        EXPECT_NEAR(W.Registry().Get<ECS::Read<STransformComponent>>(Ball).GetLocation().x, W.Scene().GetBodyPosition(Ball).x, 1e-5f)
             << "a fixed step reads where the body is, not the blended display pose";
     }, [] { return true; });
 
@@ -130,6 +123,48 @@ TEST(PhysicsFrame, FixedStepCodeReadsTheSimulatedPose)
         W.Frame(Frame % 7 == 0 ? 3.0 * kRenderDt : kRenderDt);
     }
     EXPECT_GT(Reads, 60);
+}
+
+// Box3D keeps only all-or-nothing rotation on a body, so translation locks and paired rotation locks ride a motion lock joint.
+TEST(PhysicsFrame, AxisLocksHoldWhatTheyLockAndFreeTheRest)
+{
+    FPhysicsFrameWorld W;
+
+    const ECS::FEntity Slider = W.SpawnSphere(FVector3(1.0f, 3.0f, 2.0f), EBodyType::Dynamic, true);
+    W.Registry().Get<SRigidBodyComponent>(Slider).bLockTranslationX = true;
+    W.Registry().Get<SRigidBodyComponent>(Slider).bLockTranslationZ = true;
+
+    const ECS::FEntity Spinner = W.SpawnSphere(FVector3(-4.0f, 3.0f, 0.0f), EBodyType::Dynamic, false);
+    W.Registry().Get<SRigidBodyComponent>(Spinner).bLockRotationX = true;
+    W.Registry().Get<SRigidBodyComponent>(Spinner).bLockRotationZ = true;
+
+    const ECS::FEntity Fixed = W.SpawnSphere(FVector3(4.0f, 3.0f, 0.0f), EBodyType::Dynamic, false);
+    W.Registry().Get<SRigidBodyComponent>(Fixed).bLockRotationX = true;
+    W.Registry().Get<SRigidBodyComponent>(Fixed).bLockRotationY = true;
+    W.Registry().Get<SRigidBodyComponent>(Fixed).bLockRotationZ = true;
+
+    W.Frame(0.0);
+    W.Scene().SetLinearVelocity(Slider, FVector3(3.0f, 0.0f, 4.0f));
+    W.Scene().SetAngularVelocity(Spinner, FVector3(2.0f, 3.0f, 2.0f));
+    W.Scene().SetAngularVelocity(Fixed, FVector3(2.0f, 3.0f, 2.0f));
+    for (int32 Frame = 0; Frame < 60; ++Frame)
+    {
+        W.Frame(kRenderDt);
+    }
+
+    const FVector3 SliderAt = W.Scene().GetBodyPosition(Slider);
+    EXPECT_NEAR(SliderAt.x, 1.0f, 1e-2f) << "a translation lock holds the spawn coordinate";
+    EXPECT_NEAR(SliderAt.z, 2.0f, 1e-2f);
+    EXPECT_LT(SliderAt.y, 2.5f) << "the unlocked axis still falls";
+
+    const FQuat SpinnerTurn = W.Scene().GetBodyRotation(Spinner);
+    const FVector3 SpinnerUp = SpinnerTurn * FVector3(0.0f, 1.0f, 0.0f);
+    EXPECT_NEAR(SpinnerUp.y, 1.0f, 1e-3f) << "locking X and Z leaves only a turn about Y";
+    const FVector3 SpinnerForward = SpinnerTurn * FVector3(0.0f, 0.0f, 1.0f);
+    EXPECT_LT(SpinnerForward.z, 0.99f) << "the free axis still turns";
+
+    const FQuat FixedTurn = W.Scene().GetBodyRotation(Fixed);
+    EXPECT_NEAR(Math::Abs(FixedTurn.w), 1.0f, 1e-4f) << "all three locked fixes the rotation";
 }
 
 TEST(PhysicsFrame, ABodyThatStopsRestsWhereItWasSimulated)
@@ -188,8 +223,8 @@ TEST(PhysicsFrame, AScriptTeleportIsNotOverwritten)
 
     const FVector3 MovingTarget(50.0f, 3.0f, 0.0f);
     const FVector3 SleepingTarget(-50.0f, 3.0f, 5.0f);
-    W.Registry().Get<STransformComponent>(Moving).SetLocalLocation(MovingTarget);
-    W.Registry().Get<STransformComponent>(Sleeping).SetLocalLocation(SleepingTarget);
+    W.Registry().Get<STransformComponent>(Moving).SetLocation(MovingTarget);
+    W.Registry().Get<STransformComponent>(Sleeping).SetLocation(SleepingTarget);
 
     // Both a frame that steps and one that does not, since only a stepping frame clears the pending teleport.
     for (const double Dt : { 2.0 * kRenderDt, 0.25 * kRenderDt, kRenderDt })
@@ -272,6 +307,59 @@ namespace
     }
 }
 
+namespace
+{
+    bool RayHitsEntity(FPhysicsFrameWorld& W, const FVector3& Start, const FVector3& End, ECS::FEntity Entity)
+    {
+        SRayCastSettings Settings;
+        Settings.Start = Start;
+        Settings.End = End;
+        const TOptional<SRayResult> Hit = W.Scene().CastRay(Settings);
+        return Hit.IsSet() && Hit->Entity == Entity.Value;
+    }
+
+    void RunFrames(FPhysicsFrameWorld& W, int32 Count)
+    {
+        for (int32 Frame = 0; Frame < Count; ++Frame)
+        {
+            W.Frame(kRenderDt);
+        }
+    }
+}
+
+// Bevy's Disabled takes an entity out of the physics world, so it neither moves nor blocks until it is enabled again.
+TEST(PhysicsFrame, ADisabledBodyLeavesTheWorldUntilItIsEnabled)
+{
+    FPhysicsFrameWorld W;
+    W.SpawnFloor();
+    const ECS::FEntity Ball = W.SpawnSphere(FVector3(0.0f, 3.0f, 0.0f), EBodyType::Dynamic, true);
+    W.Frame(0.0);
+    ASSERT_TRUE(RayHitsEntity(W, FVector3(0.0f, 10.0f, 0.0f), FVector3(0.0f, -1.0f, 0.0f), Ball));
+
+    W.Registry().Emplace<SDisabledTag>(Ball);
+    RunFrames(W, 60);
+    EXPECT_NEAR(W.WorldLocation(Ball).y, 3.0f, 1e-4f) << "a disabled body does not fall";
+    EXPECT_FALSE(RayHitsEntity(W, FVector3(0.0f, 10.0f, 0.0f), FVector3(0.0f, -1.0f, 0.0f), Ball)) << "a disabled body is not hit";
+
+    W.Registry().Remove<SDisabledTag>(Ball);
+    RunFrames(W, 60);
+    EXPECT_LT(W.WorldLocation(Ball).y, 2.0f) << "enabled again, it falls";
+}
+
+TEST(PhysicsFrame, ABodyBuiltForADisabledEntityStartsOutOfTheWorld)
+{
+    FPhysicsFrameWorld W;
+    W.SpawnFloor();
+    const ECS::FEntity Ball = W.SpawnSphere(FVector3(0.0f, 3.0f, 0.0f), EBodyType::Dynamic, true);
+    W.Registry().Emplace<SDisabledTag>(Ball);
+    RunFrames(W, 60);
+    EXPECT_NEAR(W.WorldLocation(Ball).y, 3.0f, 1e-4f);
+
+    W.Registry().Remove<SDisabledTag>(Ball);
+    RunFrames(W, 60);
+    EXPECT_LT(W.WorldLocation(Ball).y, 2.0f);
+}
+
 // Run with GTEST_ALSO_RUN_DISABLED_TESTS=1, and LUMINA_PHYSICS_BENCH_WAIT holds that many seconds before measuring so a Tracy capture can attach.
 TEST(PhysicsFrameBench, DISABLED_FrameCostAndSmoothness)
 {
@@ -342,13 +430,13 @@ TEST(PhysicsFrameBench, DISABLED_FrameCostAndSmoothness)
         bReaders = (Frame / kModeBlock) % 2 == 1;
         // A render rate that wanders around 90 Hz, so the blend alpha never repeats a short cycle.
         const double Dt = kRenderDt * (1.0 + 0.25 * std::sin(0.37 * Frame));
-        ECS::Utils::ResolveAllDirtyTransforms(R);
+        ECS::Utils::PropagateTransforms(R);
         const auto T0 = std::chrono::high_resolution_clock::now();
         W.Scene().Update(Dt);
         const auto T1 = std::chrono::high_resolution_clock::now();
         W.Scene().DispatchPendingEvents();
         const auto T2 = std::chrono::high_resolution_clock::now();
-        ECS::Utils::ResolveAllDirtyTransforms(R);
+        ECS::Utils::PropagateTransforms(R);
         W.World->FlushCommands();
         W.World->GetEvents().Advance();
         UpdateUs[bReaders].Add(std::chrono::duration<double, std::micro>(T1 - T0).count());

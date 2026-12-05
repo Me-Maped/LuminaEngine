@@ -48,14 +48,34 @@ namespace Lumina
         PROPERTY(Editable, Category = "Physics")
         uint8 MaxPhysicsSteps = 8;
 
+        // Characters farther than this from the camera and every LOD relevance source move less often and drop their proxy body, and 0 keeps every character exact.
+        PROPERTY(Editable, ClampMin = 0.0f, Category = "Physics", Units = "m")
+        float CharacterLODDistance = 0.0f;
+
+        // Fixed steps a character past the LOD distance waits between moves, where above 1 each move spans them and contacts grow looser.
+        PROPERTY(Editable, ClampMin = 1, ClampMax = 8, Category = "Physics")
+        uint32 CharacterLODStepInterval = 1;
+
         /** Interpolate rigid body positions between fixed steps for smoother visuals.
         Disable for debugging or when PhysicsHz matches render rate. */
         PROPERTY(Editable, Category = "Physics")
         bool bEnablePhysicsInterpolation = true;
 
+        // Plays distant graph-driven characters from their graph's crowd plan, posed on the GPU, for graphs that allow it.
+        PROPERTY(Editable, Category = "Animation", DisplayName = "GPU Crowd Animation")
+        bool bGpuCrowdAnimation = true;
+
+        // How far a character must be, in multiples of its bounding radius, before the GPU crowd tier takes it, so nearby characters keep their full graph.
+        PROPERTY(Editable, Category = "Animation", ClampMin = 0.0f, DisplayName = "GPU Crowd Min Distance")
+        float GpuCrowdMinDistanceOverRadius = 30.0f;
+
         /** Max rigid bodies the scene pre-allocates for. Drives up-front physics memory; exceeding it at runtime drops new bodies, so raise it for dense worlds. */
         PROPERTY(Editable, Category = "Physics")
         uint32 MaxPhysicsBodies = 65536;
+
+        // Fragments alive at once across every fracture, removing the oldest past it, and 0 for no limit.
+        PROPERTY(Editable, Category = "Physics")
+        uint32 MaxLiveFragments = 0;
 
         /** Contact constraints the solver pre-allocates. Raise it if dense contact piles start interpenetrating. */
         PROPERTY(Editable, Category = "Physics")
@@ -176,5 +196,11 @@ namespace Lumina
 
         PROPERTY(Hidden)
         bool bAnimatesWhilePaused = true;
+
+        PROPERTY(Hidden)
+        bool bGpuCrowdAnimation = true;
+
+        PROPERTY(Hidden)
+        float GpuCrowdMinDistanceOverRadius = 30.0f;
     };
 }

@@ -203,6 +203,8 @@ namespace Lumina
 
         // Queues an impostor bake for every mesh the open world's forests and painted foliage scatter.
         void BakeFoliageImpostors();
+        void BakeSceneImpostors();
+        void ResaveAllAssets();
 
         FImpostorBaker& GetImpostorBaker() { return ImpostorBaker; }
 
@@ -359,6 +361,12 @@ namespace Lumina
         // Confirms opening another world during PIE, taking a GUID since nothing roots the asset across frames.
         void PromptOpenWorldDuringPlay(const FGuid& AssetGUID, const FString& WorldName);
 
+        // Asks to save the shown world's edits before another world replaces it.
+        void PromptSaveBeforeOpeningWorld(const FGuid& AssetGUID, const FString& WorldName);
+
+        // Swaps the world editor to the world on the next frame, since tearing tools down inside the modal that asked frees live windows.
+        void OpenWorldDeferred(const FGuid& AssetGUID);
+
         // Live only until the startup map opens, retrying on each registry update instead of blocking on discovery.
         FDelegateHandle PendingStartupMapHandle;
 
@@ -446,6 +454,8 @@ namespace Lumina
         FEditorTool*                                    LastActiveTool = nullptr;
         // The last focused tool that has a world, which keeps full rate while a worldless tool such as the Profiler has focus.
         FEditorTool*                                    LastActiveWorldTool = nullptr;
+        // ImGui spends an Escape on a popup or drag-and-drop in NewFrame without locking it, so this frame locks it on ImGui's behalf.
+        bool                                            bImGuiTakesNextEscape = false;
         FString                                         FocusTargetWindowName; // If this is set we need to switch focus to this window
 
         struct FFloatRequest

@@ -11,6 +11,7 @@
 #include "World/Entity/Components/SkeletalMeshComponent.h"
 #include "World/Entity/Components/StaticMeshComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
+#include "World/Entity/Components/VisibilityComponent.h"
 #include <immintrin.h>
 
 namespace Lumina
@@ -18,28 +19,35 @@ namespace Lumina
     // Every pool a sync reads, resolved once per Sync rather than once per entity.
     struct FScenePrimitiveSet::FSyncPools
     {
-        ECS::TComponentStorage<STransformComponent>     Transform    = {};
+        ECS::TComponentStorage<SGlobalTransformComponent>     Transform    = {};
         ECS::TComponentStorage<SStaticMeshComponent>    StaticMesh   = {};
         ECS::TComponentStorage<SSkeletalMeshComponent>  SkeletalMesh = {};
         ECS::TComponentStorage<SDynamicMeshComponent>   DynamicMesh  = {};
         ECS::TComponentStorage<SFoliageComponent>       Foliage      = {};
         const ECS::FSparseSet*                          Disabled     = nullptr;
+        const ECS::FSparseSet*                          Hidden       = nullptr;
         const ECS::FSparseSet*                          Sources[kLinkedSources] = {};
 
         FMeshResolveCache*                              ResolveCache = &FMeshResolveCache::Get();
+        FMeshResolveQueue*                              ResolveQueue = nullptr;
 
         explicit FSyncPools(ECS::FRegistry& Registry)
-            : Transform(Registry.GetStorage<STransformComponent>())
+            : Transform(Registry.GetStorage<SGlobalTransformComponent>())
             , StaticMesh(Registry.GetStorage<SStaticMeshComponent>())
             , SkeletalMesh(Registry.GetStorage<SSkeletalMeshComponent>())
             , DynamicMesh(Registry.GetStorage<SDynamicMeshComponent>())
             , Foliage(Registry.GetStorage<SFoliageComponent>())
             , Disabled(Registry.GetStorage<SDisabledTag>().GetSet())
+            , Hidden(Registry.GetStorage<SInheritedHiddenTag>().GetSet())
+            , ResolveQueue(FMeshResolveQueue::Find(Registry))
         {
             Sources[(uint32)EPrimitiveSource::StaticMesh]   = StaticMesh.GetSet();
             Sources[(uint32)EPrimitiveSource::DynamicMesh]  = DynamicMesh.GetSet();
             Sources[(uint32)EPrimitiveSource::SkeletalMesh] = SkeletalMesh.GetSet();
         }
+
+        // Disabled entities and the ones inherited visibility hides draw nothing.
+        bool IsHidden(ECS::FEntity Entity) const { return Disabled->Contains(Entity) || Hidden->Contains(Entity); }
     };
 
     namespace ScenePrimitiveSetInternal
@@ -53,6 +61,10 @@ namespace Lumina
         // Below this a field binds faster serially than it takes to fan out.
         inline constexpr uint32 kFreshFoliageParallelThreshold = 8192;
         inline constexpr uint32 kActiveBit = (uint32)EInstanceFlags::Active << 16;
+        // Freed runs up to this long are filed by length for reuse, and longer ones join the free blocks.
+        inline constexpr uint32 kMaxListedSlotRun = TRANSFORM_STREAM_MAX_SPAN;
+        // The longest run whose surfaces can share one transform, set by the offset bits a compacted instance carries.
+        inline constexpr uint32 kMaxSharedTransformRun = (0xFFFFFFFFu >> GPU_INSTANCE_TRANSFORM_OFFSET_SHIFT) + 1u;
 
         template <typename TArray>
         void ReserveGeometric(TArray& Array, SIZE_T Target)

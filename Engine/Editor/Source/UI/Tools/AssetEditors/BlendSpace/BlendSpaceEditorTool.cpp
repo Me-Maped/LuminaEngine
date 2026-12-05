@@ -115,11 +115,10 @@ namespace Lumina
         PreviewMesh->Skeleton->ComputeBindPoseSkinningMatrices(MeshComponent.BoneTransforms);
         MeshComponent.bRenderBonesDirty = true;
 
-        STransformComponent& MeshTransform = World->GetComponent<STransformComponent>(MeshEntity);
         STransformComponent& EditorTransform = World->GetComponent<STransformComponent>(EditorEntity);
 
-        const FQuat LookAt = Math::FindLookAtRotation(MeshTransform.GetWorldLocation() + FVector3(0.0f, 0.9f, 0.0f), EditorTransform.GetLocalLocation());
-        EditorTransform.SetLocalRotation(LookAt);
+        const FQuat LookAt = Math::FindLookAtRotation(World->GetEntityTransform(MeshEntity).GetLocation() + FVector3(0.0f, 0.9f, 0.0f), EditorTransform.GetLocation());
+        EditorTransform.SetRotation(LookAt);
     }
 
     void FBlendSpaceEditorTool::OnAssetDataChangedExternally()

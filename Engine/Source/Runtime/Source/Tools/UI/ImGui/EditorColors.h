@@ -112,6 +112,7 @@ namespace Lumina::EditorColors
     inline ImVec4 RowBgHovered() { return PresetColor(ImGuiCol_HeaderHovered, Palette().RowBgHovered); }
     inline ImVec4 RowBgActive() { return PresetColor(ImGuiCol_HeaderActive, Palette().RowBgActive); }
     inline ImVec4 ComponentHeader() { return PresetColor(ImGuiCol_Header, Palette().ComponentHeader); }
+    inline ImVec4 PropertyCategoryBorder() { return ToImVec4(Palette().PropertyCategoryBorder); }
 
     // Derivations.
     inline float  Clamp01(float V)                    { return V < 0.0f ? 0.0f : (V > 1.0f ? 1.0f : V); }

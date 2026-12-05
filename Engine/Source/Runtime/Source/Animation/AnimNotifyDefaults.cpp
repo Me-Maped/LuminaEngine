@@ -11,6 +11,7 @@
 #include "World/World.h"
 #include "World/Entity/Components/LifetimeComponent.h"
 #include "World/Entity/Components/ParticleSystemComponent.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -26,13 +27,13 @@ namespace Lumina
                 return true;
             }
 
-            STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity);
+            const SGlobalTransformComponent* Transform = Registry.TryGet<ECS::Read<SGlobalTransformComponent>>(Entity);
             if (Transform == nullptr)
             {
                 return false;
             }
 
-            OutTransform = Transform->GetWorldTransform();
+            OutTransform = ECS::Utils::ComputeWorldTransform(Registry, Entity);
             return true;
         }
 
@@ -46,7 +47,7 @@ namespace Lumina
                 return false;
             }
 
-            OutPoint = Placement.GetLocation() + Placement.GetRotation() * Offset;
+            OutPoint = Placement.GetLocation() + Placement.TransformDirection(Offset);
             return true;
         }
     }

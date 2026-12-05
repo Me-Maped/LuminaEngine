@@ -1,5 +1,6 @@
 #include "Includes/AppendBuffer.slang"
 #include "Includes/Culling.slang"
+#include "Includes/Impostor.slang"
 
 // The reject set and the LOD pick must match BuildMeshletBlocks exactly.
 
@@ -44,6 +45,9 @@ struct FCullInstancesArgs
 };
 FCullInstancesArgs* Pass() { return GetPassArgs<FCullInstancesArgs>(); }
 
+// A smaller slice skins inline, since a few tiny far meshlets cost more as latency-bound pre-skin groups than in the few views that draw them.
+static const uint kMinPreSkinVertices = 256u;
+
 // Must reject the same blocks as Skinning.slang's per-workgroup skip, or the draw path reads unwritten pre-skin memory.
 uint ClaimPreSkinSlice(FMeshletHeader* Header, uint MeshletOffset, uint MeshletCount, uint MeshletTotal)
 {
@@ -62,7 +66,7 @@ uint ClaimPreSkinSlice(FMeshletHeader* Header, uint MeshletOffset, uint MeshletC
     const FMeshlet Last    = loadAligned<16>(Header.Meshlets + (MeshletOffset + MeshletCount - 1u));
     const uint EndVertex   = Last.VertexOffset + Last.VertexCount;
 
-    if (EndVertex <= FirstVertex)
+    if (EndVertex <= FirstVertex || EndVertex - FirstVertex < kMinPreSkinVertices)
     {
         return kNoPreSkinBase;
     }
@@ -187,7 +191,7 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     const float Keep = bNoCull ? 1.0 : ThinningKeep(DistSq, Cull.ThinningStartDistance);
     if (Keep < 1.0)
     {
-        // Hashed on the pivot, the one position the proxy pass rebuilds bit for bit from the same transform.
+        // Hashed on the pivot, the one position the proxy pass rebuilds bit for bit from the same transform. Only foliage thins, and it holds its own.
         Transform = Pass().RetainedTransforms.Get(SlotIdx);
         bHasTransform = true;
         const float3 Pivot = float3(Transform.Row0.w, Transform.Row1.w, Transform.Row2.w);
@@ -204,10 +208,11 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
         Radius *= Scale.x;
     }
 
-    const uint Layers = Cull.bCustomLayers ? Pass().RetainedStatic.At(SlotIdx).RenderLayers : RENDER_LAYER_DEFAULT_MASK;
+    const uint Layers      = Cull.bCustomLayers ? Pass().RetainedStatic.At(SlotIdx).RenderLayers : RENDER_LAYER_DEFAULT_MASK;
+    const uint CaptureMask = Cull.bCustomLayers ? Pass().RetainedStatic.At(SlotIdx).CaptureFilterMask : 0u;
 
     // Too small for its meshlets, the camera sees the instance as one splat the proxy pass draws off the retained slot alone.
-    const bool bProxyCandidate = !bSkinned && !bNoCull && !Cull.HasFlag(EInstanceFlags::ShadowOnly) && Cull.HasFlag(EInstanceFlags::HasGeometry)
+    const bool bProxyCandidate = !bSkinned && !bNoCull && !Cull.HasFlag(EInstanceFlags::ShadowOnly) && Cull.HasFlag(EInstanceFlags::HasGeometry) && !Cull.bNoProxy
                               && Pass().OutProxyList.Count > 0u && (Scene().CullData.VirtualGeometryFlags & VG_FLAG_PROXIES) != 0u;
     bool   bProxied     = false;
     bool   bDrawsProxy  = true;
@@ -218,15 +223,16 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
         // Every surface measures the mesh's whole sphere and hashes the pivot, so the instance swaps to its one impostor at once.
         if (!bHasTransform)
         {
-            Transform = Pass().RetainedTransforms.Get(SlotIdx);
+            Transform = Pass().RetainedTransforms.Get(SlotIdx - Pass().RetainedStatic.At(SlotIdx).TransformOffset);
             bHasTransform = true;
         }
         const FInstanceProxy Proxy = Pass().RetainedProxies.GetAligned(SlotIdx);
         ProxyCenter = mul(Transform.ToMatrix(), float4(Proxy.LocalCenter, 1.0)).xyz;
         ProxyRadius = abs(Proxy.SplatHalfSize) * TransformMaxScale(Transform);
         bDrawsProxy = Proxy.SplatHalfSize > 0.0;
-        bProxied    = Scene().CullData.ImpostorTransitionPixels > 0.0
-                   && IsProxySized(ProxyCenter, ProxyRadius, float3(Transform.Row0.w, Transform.Row1.w, Transform.Row2.w), Scene().CullData.ImpostorTransitionPixels);
+        const float TransitionPixels = ImpostorTransitionPixels(Pass().RetainedStatic.At(SlotIdx).MeshletHeader, Scene().CullData.ImpostorTransitionPixels);
+        bProxied    = TransitionPixels > 0.0
+                   && IsProxySized(ProxyCenter, ProxyRadius, float3(Transform.Row0.w, Transform.Row1.w, Transform.Row2.w), TransitionPixels);
     }
     else if (bProxyCandidate && Scene().CullData.ProxyTransitionPixels > 0.0)
     {
@@ -236,7 +242,7 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     {
         // Only what the camera could see, since the proxy pass draws the list without a cull of its own.
         const FCullView Camera = GetCullView(0u);
-        if (NumViews > 0u && (Camera.LayerMask & Layers) != 0u && !Camera.HasFlag(CULL_VIEW_FLAG_CAST_SHADOW_ONLY)
+        if (NumViews > 0u && (Camera.LayerMask & Layers) != 0u && PassesCaptureFilter(Camera, CaptureMask) && !Camera.HasFlag(CULL_VIEW_FLAG_CAST_SHADOW_ONLY)
             && FrustumContainsSphere(Camera.FrustumPlanes, ProxyCenter, ProxyRadius))
         {
             const uint ProxySlot = AppendReserve(Pass().OutProxyDrawArgs.At(1u), Pass().OutProxyList.Count, 0u);
@@ -300,7 +306,7 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     {
         const FCullView View = GetCullView(v);
         if (!IsCameraProxyView(View, v, bProxied)
-            && IsInstanceVisibleToView(View, Center, Radius, bNoCull, bCaster, bShadowOnly, bFoliage, bCustomDepth, Layers, bShadowCached, bMover))
+            && IsInstanceVisibleToView(View, Center, Radius, bNoCull, bCaster, bShadowOnly, bFoliage, bCustomDepth, Layers, bShadowCached, bMover, CaptureMask))
         {
             FirstVisibleView = v;
             break;
@@ -328,9 +334,10 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     // Bounded by the header's own count, since a run no mesh can back becomes BuildMeshletBlocks' trip count and hangs the GPU.
     const uint MeshletTotal = min(LODMeshletTotal, Static.MeshletHeader.MeshletCount);
 
+    const uint TransformOffset = Static.TransformOffset;
     if (!bHasTransform)
     {
-        Transform = Pass().RetainedTransforms.Get(SlotIdx);
+        Transform = Pass().RetainedTransforms.Get(SlotIdx - TransformOffset);
     }
     const float MaxScale = TransformMaxScale(Transform);
 
@@ -338,10 +345,9 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     const float4 SphereBounds = float4(Center, Radius);
 
     // The primary camera's pick, which the instance carries for anything that reads it outside a view.
-    uint SurfaceDrawBound = SurfaceMeshletCount;
     if (bSelectPerView && bHasGeometry)
     {
-        const uint2 CameraRange = SelectViewMeshletRange(Desc, GetCullView(0u), SphereBounds, MaxScale, SurfaceDrawBound);
+        const uint2 CameraRange = SelectViewMeshletRange(Desc, GetCullView(0u), SphereBounds, MaxScale);
         SurfaceMeshletOffset = CameraRange.x;
         SurfaceMeshletCount  = CameraRange.y;
     }
@@ -353,23 +359,21 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
 
         uint2 Range     = uint2(0u, 0u);
         uint  Emitted   = 0u;
-        uint  DrawBound = 0u;
 
         // Views before the first visible one already failed the test above, and that view already passed it.
         const bool bVisible = v == FirstVisibleView
                            || (v > FirstVisibleView && !IsCameraProxyView(View, v, bProxied)
-                               && IsInstanceVisibleToView(View, Center, Radius, bNoCull, bCaster, bShadowOnly, bFoliage, bCustomDepth, Layers, bShadowCached, bMover));
+                               && IsInstanceVisibleToView(View, Center, Radius, bNoCull, bCaster, bShadowOnly, bFoliage, bCustomDepth, Layers, bShadowCached, bMover, CaptureMask));
         if (bVisible)
         {
             // View 0 reuses the camera's pick above.
             if (bSelectPerView && v > 0u)
             {
-                Range = bHasGeometry ? SelectViewMeshletRange(Desc, View, SphereBounds, MaxScale, DrawBound) : uint2(0u, 0u);
+                Range = bHasGeometry ? SelectViewMeshletRange(Desc, View, SphereBounds, MaxScale) : uint2(0u, 0u);
             }
             else
             {
                 Range     = uint2(SurfaceMeshletOffset, SurfaceMeshletCount);
-                DrawBound = SurfaceDrawBound;
             }
 
             // Clamped here, so the builder inherits a range that is already in bounds.
@@ -384,8 +388,8 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
         {
             FRenderBucket* Bucket = Pass().OutBuckets.At(v * Pass().NumBatches + DrawID);
 
-            // One reservation per meshlet the cut can draw, since every pass that rasterizes the batch draws the same list.
-            InterlockedAdd(Bucket.DrawCapacity, min(DrawBound, Emitted));
+            // Cluster cuts can draw from any slot in the selected range.
+            InterlockedAdd(Bucket.DrawCapacity, Emitted);
 
             // Rounded up per instance because blocks never span instances, and split on runs as BuildMeshletBlocks splits them.
             const uint Blocks = RangeBlockCount(uint2(Range.x, Emitted), bSelectPerView);
@@ -456,7 +460,13 @@ void ComputeMain(uint3 GlobalID : SV_DispatchThreadID, uint3 GroupID : SV_GroupI
     {
         FrameBits |= GPU_INSTANCE_NO_WPO_BIT;
     }
-    Inst.CustomDepthStencil      = CustomDepthStencil | FrameBits;
+    // FSunShadowCache holds a swaying caster from the same distance, so its cached shadow is the still one drawn here.
+    const float ShadowSwayDistance = Scene().CullData.ShadowSwayDistance;
+    if (ShadowSwayDistance > 0.0 && DistSq > ShadowSwayDistance * ShadowSwayDistance)
+    {
+        FrameBits |= GPU_INSTANCE_NO_SHADOW_WPO_BIT;
+    }
+    Inst.CustomDepthStencil      = CustomDepthStencil | FrameBits | (TransformOffset << GPU_INSTANCE_TRANSFORM_OFFSET_SHIFT);
 
     Pass().OutInstances.Set(OutSlot, Inst);
 }

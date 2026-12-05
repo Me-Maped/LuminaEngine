@@ -17,7 +17,7 @@
 #include "Renderer/RenderLayers.h"
 #include "World/Scene/RenderScene/MeshDrawCommand.h"
 #include "World/Scene/RenderScene/MeshResolveCache.h"
-#include "World/Scene/RenderScene/RenderDirtyTracker.h"
+#include "World/Scene/RenderScene/ScenePrimitiveChange.h"
 #include "World/Scene/RenderScene/SceneRenderTypes.h"
 #include "Lumina.h"
 
@@ -156,10 +156,13 @@ namespace Lumina
 
         // PackCustomDepthStencil, zero when it draws no custom depth.
         uint32                              CustomDepthStencil = 0;
+        // The view capture filter slots this entity belongs to, zero for most.
+        uint32                              CaptureFilterMask = 0;
         EInstanceFlags                      BaseFlags = EInstanceFlags::None;
         EPrimitiveSource                    Source = EPrimitiveSource::StaticMesh;
         bool                                bCastShadow = true;
         bool                                bAffectDistanceField = true;
+        bool                                bAllowImpostor = true;
                 bool                                bShadowWPO = true;
         float                               WPODisableDistance = 0.0f;
         // Whether ForegroundKeys holds this primitive, so tracking it is one test rather than a search.
@@ -216,37 +219,23 @@ namespace Lumina
         ~FScenePrimitiveSet() = default;
         LE_NO_COPYMOVE(FScenePrimitiveSet);
 
-        // Applies this set's dirty entries and the frame's moved entities at O(changed), except on a requested full rescan.
+        // Reads every mesh, foliage and disabling change since its last sync from change ticks and removal logs, as Bevy's extraction does, at O(changed).
         void Sync(CWorld& World, TSpan<const ECS::FEntity> Moved = {});
 
-        // Drops every primitive and re-arms a full rescan, registering with the registry's dirty tracker on first use.
-        void Reset(ECS::FRegistry* Registry);
-
-        // Drops every primitive and leaves the registry's dirty tracker, for a renderer going away. Call before removing the moved-transform consumer.
-        void Shutdown(ECS::FRegistry& Registry);
-
-        // The filtered moved-transform consumer the renderer drains, which this set points at every entity it draws.
-        void SetMovedTransformConsumer(ECS::FRegistry& Registry, uint32 Consumer);
+        // Drops every primitive and re-arms a full rescan.
+        void Reset();
 
         // Remaps Foreground-layer instances for this camera, or draws them in place when it has no foreground. Call before Sync.
         void SetForegroundView(const FViewVolume& View, const FViewLayerSettings& Layers);
+
+        // The view capture filter slots of every entity a capture shows or hides, re-marking each one that changed so its instances re-upload. Call before Sync.
+        void SetCaptureFilterMasks(THashMap<ECS::FEntity, uint32>&& Masks);
 
         // Moved instances that fit the stream write their transform there instead of into the CPU copies. Call before Sync, or pass an empty target.
         void SetTransformStream(const FTransformStreamTarget& Target) { StreamTarget = Target; }
 
         // Records the last Sync wrote, one per moved entity, with kNoStreamSlot for any that took the CPU path.
         uint32 GetTransformStreamCount() const { return StreamCount; }
-
-        // Records the movers themselves wrote into the last Sync's stream, as they moved.
-        uint32 GetMoveTimeRecords() const { return MoveTimeRecords; }
-
-        // Flat movers write their own records into Target until the next Sync folds them in, so arm it only between frames, with a slice the GPU is done with.
-        void ArmMoveStream(ECS::FRegistry& Registry, const FTransformStreamTarget& Target, uint32 InMovedConsumer);
-
-        // Takes the writer back off the registry, for a renderer going away while armed.
-        void DisarmMoveStream(ECS::FRegistry& Registry);
-
-        bool IsMoveStreamArmed() const { return bMoveStreamArmed; }
 
         // Blocks of slots holding an instance streamed this frame, sorted, whose CPU spheres trail the GPU.
         const TVector<uint32>& GetStreamedBlocks() const { return StreamedBlocks; }
@@ -405,6 +394,8 @@ namespace Lumina
         struct FFoliageEntityState;
         struct FPrimitiveSyncWork;
 
+        THashMap<ECS::FEntity, uint32>      CaptureFilterMasks;
+
         static constexpr uint32 kKeySourceShift = 32;
         static constexpr uint32 kLinkedSources  = (uint32)EPrimitiveSource::Foliage;
 
@@ -425,8 +416,8 @@ namespace Lumina
         FVector4 RebuildWorldBounds(uint32 Index, const FMatrix4& Transform);
 
         // One batch of structural changes: classified and allocated serially, read and refreshed in parallel when large.
-        void    SyncPrimitives(ECS::FRegistry& Registry, const FSyncPools& Pools, TSpan<const FRenderDirtyTracker::FEntry> Requests);
-        void    ClassifyPrimitiveSyncs(ECS::FRegistry& Registry, const FSyncPools& Pools, TSpan<const FRenderDirtyTracker::FEntry> Requests);
+        void    SyncPrimitives(ECS::FRegistry& Registry, const FSyncPools& Pools, TSpan<const FPrimitiveChange> Requests);
+        void    ClassifyPrimitiveSyncs(ECS::FRegistry& Registry, const FSyncPools& Pools, TSpan<const FPrimitiveChange> Requests);
         void    ReadPrimitiveState(const FSyncPools& Pools, uint32 Work);
         // False when the component is gone, which leaves the primitive unbound until it is removed.
         bool    ReadMeshState(const FSyncPools& Pools, FPrimitiveSyncWork& Work);
@@ -475,8 +466,8 @@ namespace Lumina
 
         // Dynamic meshes still drawing their previous data because the published data's upload has not landed; re-marked every poll.
         TVector<ECS::FEntity>               DynamicMeshesAwaitingUpload;
-        TVector<FRenderDirtyTracker::FEntry> PrimitiveSyncScratch;
-        TVector<FRenderDirtyTracker::FEntry> PrimitiveMoveScratch;
+        TVector<FPrimitiveChange> PrimitiveSyncScratch;
+        TVector<FPrimitiveChange> PrimitiveMoveScratch;
 
         //~ Bindings
 
@@ -527,10 +518,18 @@ namespace Lumina
         //~ Retained instance slots
 
         uint32  AllocateInstanceSlot();
+        // Count contiguous slots, so every surface of a mesh finds the transform its first surface holds at a fixed offset.
+        uint32  AllocateInstanceSlotRun(uint32 Count);
         // Contiguous run at the end of the retained arrays, bypassing the free list so the block is dense.
         uint32  AllocateInstanceSlotBlock(uint32 Count);
+        uint32  GrowInstanceSlot();
         void    DeactivateInstanceSlot(uint32 Slot);
         void    FreeInstanceSlot(uint32 Slot);
+        void    FreeInstanceSlotRun(uint32 First, uint32 Count);
+        // Files free slots by run length, so the next mesh with as many surfaces takes them back whole.
+        void    AddFreeSlotRun(uint32 First, uint32 Count);
+        // True when the primitive's surfaces hold consecutive slots in surface order, so only the first carries the transform.
+        bool    HasSlotRun(const FScenePrimitive& Prim) const;
         uint32  AllocateSkinnedIndex();
         void    FreeSkinnedIndex(uint32 Index);
         void    MarkInstanceDirty(uint32 Slot);
@@ -550,6 +549,8 @@ namespace Lumina
         TVector<FInstanceProxy>             RetainedProxies;
 
         TVector<uint32>                     InstanceFreeSlots;
+        // First slots of freed runs, indexed by run length; longer runs join FreeSlotBlocks.
+        TVector<TVector<uint32>>            FreeSlotRuns;
         // Cull entry and transform.
         TVector<uint32>                     DirtyInstanceSlots;
         // Freed, so only the active bit changes.
@@ -606,9 +607,8 @@ namespace Lumina
             uint32      CoalesceIndex = Constants::kIndexNoneU32;
             // The stamp of the moved pass that claimed it, so a mover listed twice is applied once.
             uint32      MovedClaim = 0;
-            // The stream frame that last wrote a record for it, and that record.
+            // The stream frame that last wrote a record for it.
             uint32      MoveFrame = 0;
-            uint32      MoveRecord = kNoStreamSlot;
             // What the stream needs of a linked entity, with StreamSlot kNoStreamSlot for one that takes the CPU path.
             uint32      StreamGeneration = 0;
             uint32      StreamSlot = kNoStreamSlot;
@@ -616,6 +616,8 @@ namespace Lumina
             FVector3    StreamCenter = FVector3(0.0f);
             // The slot feeds the world distance field, which reads a mover's sphere from its CPU entry, so the stream keeps that one current.
             bool        bStreamDFCaster = false;
+            // How many contiguous slots from StreamSlot the primitive's surfaces fill, all sharing one transform.
+            uint8       StreamSpan = 1;
         };
         static_assert(sizeof(FEntityRecord) == 64, "One entity per cache line, so movers on different threads never share one.");
         static_assert(kLinkedSources == 3, "FEntityRecord::Links initializer must match kLinkedSources.");
@@ -668,16 +670,22 @@ namespace Lumina
         uint8   GetSourceMask(ECS::FEntity Entity) const;
         void    SetLink(ECS::FEntity Entity, EPrimitiveSource Source, uint32 Index);
         void    ClearLink(ECS::FEntity Entity, EPrimitiveSource Source);
-        // Clears every link and the moved-transform interest they raised, for a reset or a rescan.
+        void    RemoveRecycledIndexPrimitives(ECS::FEntity Entity);
+        // Clears every link, for a reset or a rescan.
         void    ResetEntityRecords();
-        void    SetMovedInterest(ECS::FEntity Entity, bool bInterested);
 
-        // The registry this set draws. Interest only changes inside Sync, Reset and Shutdown on the game thread, while no system writes transforms.
-        ECS::FRegistry*                     BoundRegistry = nullptr;
-        uint32                              MovedConsumer = Constants::kIndexNoneU32;
-        // This set's own queue in the registry's dirty tracker.
-        uint32                              DirtyConsumer = Constants::kIndexNoneU32;
-        FRenderDirtyTracker&                AttachDirtyConsumer(ECS::FRegistry& Registry);
+        // Bevy's extraction cursor, read at LastRun and advanced after the sync so its own stamps never read back as edits.
+        ECS::FChangeCursor                  ChangeCursor;
+        // The set's own re-reads, such as a skeleton that finished loading, which no component edit reports.
+        TVector<FPrimitiveChange>           PendingMarks;
+        uint32                              SeenRescanGeneration = 0;
+        bool                                bRescanRequested = true;
+
+        void    CollectChanges(ECS::FRegistry& Registry, uint32 Since);
+        NODISCARD bool HasPendingChanges(const ECS::FRegistry& Registry, uint32 Since) const;
+        // A removal that rotated out before this set read it, which only a rescan can account for.
+        NODISCARD bool MissedRemovals(const ECS::FRegistry& Registry, uint32 Since) const;
+        TVector<ECS::FEntity>               ChangedScratch;
 
         //~ Foreground
 
@@ -727,6 +735,8 @@ namespace Lumina
             FImpostorPointSet::FRange       PointTypes;
             // A reference on each point type's impostor batch, since its deferred material only shades while the batch is live.
             TVector<uint32>                 PointBatches;
+            // Each instance's hidden flag as this set last drew it, diffed against the component's to find what to flip.
+            TVector<uint8>                  AppliedHidden;
         };
 
         struct FFoliageTypeResolve
@@ -823,15 +833,14 @@ namespace Lumina
         void    FullRescan(ECS::FRegistry& Registry);
         // Drops every primitive, binding, slot and cached table, which Reset and FullRescan share.
         void    ClearScene();
-        void    PollUnhookedSources(ECS::FRegistry& Registry, FRenderDirtyTracker& Tracker);
-        void    PollSkeletalBoneRanges(ECS::FRegistry& Registry, FRenderDirtyTracker& Tracker);
-        void    PollDynamicMeshUploads(FRenderDirtyTracker& Tracker);
+        void    PollUnhookedSources(ECS::FRegistry& Registry);
+        void    PollSkeletalBoneRanges(ECS::FRegistry& Registry);
+        void    PollDynamicMeshUploads();
         void    SweepStaleResolves(ECS::FRegistry& Registry, const FSyncPools& Pools);
 
-        TVector<FRenderDirtyTracker::FEntry> DrainScratch;
-        TVector<FRenderDirtyTracker::FInstanceEdit> InstanceEditScratch;
-        // Flips the active bits of the instances hidden or shown since the last sync, at O(edits).
-        void    ApplyFoliageInstanceEdits(const FSyncPools& Pools, FRenderDirtyTracker& Tracker);
+        TVector<FPrimitiveChange> DrainScratch;
+        // Flips the active bits of the instances whose hidden flag differs from what this set last applied.
+        void    ApplyFoliageHiddenDiff(FFoliageEntityState& State, const SFoliageComponent& Foliage, bool bRebound);
 
         struct FCoalescedEntity
         {
@@ -874,6 +883,8 @@ namespace Lumina
             TVector<ECS::FEntity> Streamed;
             TVector<uint32>       StreamedBlocks;
             TVector<ECS::FEntity> Stopped;
+            // Streamed last frame too, which lets the catch-up skip its scan when none stopped.
+            uint32                Continuing = 0;
         };
         TVector<FDirtySlotBucket>   ParallelDirtySlots;
         // Sized to the task threads, with every bucket's slot lists emptied.
@@ -896,41 +907,9 @@ namespace Lumina
         // Writes the record for a mover the stream can take, and reports false for one that needs the CPU path.
         bool StreamEntityTransform(const FSyncPools& Pools, ECS::FEntity Entity, uint32 Record, FDirtySlotBucket& Bucket);
 
-        // One job thread's share of the move-time stream, so a mover allocates records without touching another's line.
-        static constexpr uint32 kMoveStreamChunk = 256;
-        struct CACHE_ALIGN FMoveStreamLane
-        {
-            uint32                 Next = 0;
-            uint32                 End = 0;
-            // Movers that streamed last frame too, which lets the catch-up skip its scan when none stopped.
-            uint32                 Continuing = 0;
-            TVector<ECS::FEntity>  Streamed;
-            TVector<uint32>        Blocks;
-            // Moved again after their record was written, so the seal rewrites them from the final pose.
-            TVector<ECS::FEntity>  Rewrites;
-        };
-
-        static bool WriteFlatMove(void* Context, ECS::FEntity Entity, const FTransform& World);
-        bool WriteMove(ECS::FEntity Entity, const FTransform& World);
-        // Disarms, closes every lane and returns how many records the movers used, zero when they have to be replayed.
-        uint32 SealMoveStream(ECS::FRegistry& Registry);
-        // A structural sync can move the entity's slot, so a record written for it this frame must not land.
-        void KillMoveRecord(ECS::FEntity Entity);
         void OpenStreamFrame();
-
-        TVector<FMoveStreamLane>    MoveLanes;
-        ECS::Utils::FFlatMoveWriter MoveWriter;
-        std::atomic<uint32>         MoveStreamNext{ 0 };
-        uint32                      MoveTimeRecords = 0;
-        bool                        bMoveStreamArmed = false;
-        bool                        bStreamFrameOpen = false;
-        // A foreground toggle after the movers wrote changes which of them may stream at all.
-        bool                        bDiscardMoveStream = false;
-        TVector<ECS::FEntity>       MoveReplay;
-        uint64                      ContinuingStreams = 0;
-        // False after a frame whose stamps no longer match its lists one to one, so the next catch-up has to scan.
-        bool                        bStreamListsExact = false;
-        void StreamMovedTransforms(const FSyncPools& Pools, TSpan<const ECS::FEntity> Moved);
+        // Returns how many of the streamed movers also streamed the frame before.
+        uint32 StreamMovedTransforms(const FSyncPools& Pools, TSpan<const ECS::FEntity> Moved);
         // A streamed mover that stopped still holds CPU copies from before it streamed, so it takes the CPU path once.
         void CatchUpStoppedStreams(const FSyncPools& Pools, uint32 MovedStamp, bool bNoneStopped);
 
@@ -948,8 +927,6 @@ namespace Lumina
 
         FTransformStreamTarget      StreamTarget;
         uint32                      StreamCount = 0;
-        // Set on a record once its rewrite is queued, so a mover moved many times queues one.
-        static constexpr uint32 kMoveRewriteQueued = 0x80000000u;
         // Bumped every frame the stream opens.
         uint32                      StreamFrame = 0;
         // A frame's streamed movers kept as the lists their threads built, which are swapped in rather than copied into one.

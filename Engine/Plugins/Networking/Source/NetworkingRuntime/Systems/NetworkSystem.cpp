@@ -17,6 +17,7 @@
 #include "Components/NetworkComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Entity/Components/TagComponent.h"
+#include "World/Entity/Components/SocketAttachmentComponent.h"
 #include "Components/RepTransformComponent.h"
 #include "Net/NetReplicationGraph.h"
 #include "Net/NetPrediction.h"
@@ -68,6 +69,12 @@ namespace Lumina
             case ENetMode::DedicatedServer: return "DedicatedServer";
             }
             return "Unknown";
+        }
+
+        // A socket attachment poses itself from its parent's bone on every peer, so a streamed local would fight it.
+        bool StreamsMovement(ECS::FRegistry& Registry, ECS::FEntity Entity, const SNetworkComponent& Net)
+        {
+            return Net.bReplicatesMovement && !Registry.HasAll<SSocketAttachmentComponent>(Entity);
         }
 
         void InheritNetworking(ECS::FRegistry& Registry, ECS::FEntity Parent, TVector<ECS::FEntity>* OutAdded)
@@ -171,7 +178,7 @@ namespace Lumina
 
                 const bool bMirrored = !bServer && Net.LocalRole == ENetRole::SimulatedProxy;
                 SyncTag<SNetProxyTag>(Registry, Entity, bMirrored);
-                SyncTag<SNetDrivenTransformTag>(Registry, Entity, bMirrored && Net.bReplicatesMovement);
+                SyncTag<SNetDrivenTransformTag>(Registry, Entity, bMirrored && StreamsMovement(Registry, Entity, Net));
             });
         }
 
@@ -509,7 +516,7 @@ namespace Lumina
             }
             else if (Registry.IsValid(Spawn.StandIn))
             {
-                ECS::Utils::DestroyEntity(Registry, Spawn.StandIn);
+                Registry.Destroy(Spawn.StandIn);
             }
             ECS::SendEventIfRead(State.Events, Resolved);
         }
@@ -528,7 +535,7 @@ namespace Lumina
                 Refused.Key     = It->Key;
                 if (Registry.IsValid(It->Value.StandIn))
                 {
-                    ECS::Utils::DestroyEntity(Registry, It->Value.StandIn);
+                    Registry.Destroy(It->Value.StandIn);
                 }
                 ECS::SendEventIfRead(State.Events, Refused);
                 It = State.PredictedSpawns.Remove(It);
@@ -573,13 +580,15 @@ namespace Lumina
             }
             if (Reader.HasError())
             {
-                ECS::Utils::DestroyEntity(Registry, Entity);
+                Registry.Destroy(Entity);
                 return;
             }
 
             if (STransformComponent* T = Registry.TryGet<ECS::Write<STransformComponent>>(Entity))
             {
-                T->SetRaw(QPos.ToVector(), QRot.ToQuat(), QScale.ToVector(NetQuantize::ScaleQuantum));
+                T->SetLocation(QPos.ToVector());
+                T->SetRotation(QRot.ToQuat());
+                T->SetScale(QScale.ToVector(NetQuantize::ScaleQuantum));
             }
 
             // A spawned tag arrives as the component alone, and lookups read the per-tag storage it belongs in.
@@ -597,7 +606,6 @@ namespace Lumina
             Net.NetGUID            = SNetGUID{ Guid };
             Net.OwningConnectionId = Owner;
             State.GuidTable.Register(Net.NetGUID, Entity);
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
             // Now that this entity's NetGUID is registered, reparent any children that were waiting on it.
             Net::DrainPendingAttach(Registry, State, Guid, Entity);
 
@@ -640,8 +648,6 @@ namespace Lumina
             }
             if (Registry.IsValid(Entity))
             {
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
-
                 SNetReplicatedEvent Replicated;
                 Replicated.Entity = Entity;
                 ECS::SendEventIfRead(State.Events, Replicated);
@@ -695,30 +701,30 @@ namespace Lumina
 
                 if (const FNetStandIn* StandIn = Registry.TryGet<ECS::Read<FNetStandIn>>(Entity); StandIn != nullptr && Registry.IsValid(StandIn->Entity))
                 {
-                    ECS::Utils::DestroyEntity(Registry, StandIn->Entity);
+                    Registry.Destroy(StandIn->Entity);
                 }
-                ECS::Utils::DestroyEntity(Registry, Entity);
+                Registry.Destroy(Entity);
             }
         }
         
-        void MarkReplicatedChanges(ECS::FRegistry& Registry, FNetWorldState& State)
+        void MarkSyncChanges(ECS::FRegistry& Registry, FNetWorldState& State)
         {
             LUMINA_PROFILE_SCOPE();
             const ECS::FSparseSet* Networked = Registry.FindStorage(static_cast<uint32>(ECS::GetComponentTypeID<SNetworkComponent>()));
-            const uint32 Since = State.ReplicatedChangeTick;
-            State.ReplicatedChangeTick = ECS::FSparseSet::AdvanceChangeTick();
+            const uint32 Since = State.SyncChangeTick;
+            State.SyncChangeTick = ECS::FSparseSet::AdvanceChangeTick();
             if (Networked == nullptr || Networked->GetDenseSize() == 0)
             {
                 return;
             }
 
             const TVector<int32>& TypeIdToIndex = State.ReplTypes.TypeIdToIndex;
-            if (State.ReplicatedWriteEpochs.Num() < TypeIdToIndex.Num())
+            if (State.SyncWriteEpochs.Num() < TypeIdToIndex.Num())
             {
-                State.ReplicatedWriteEpochs.SetNum(TypeIdToIndex.Num(), ~0ull);
+                State.SyncWriteEpochs.SetNum(TypeIdToIndex.Num(), ~0ull);
             }
 
-            TVector<ECS::FEntity>& Changed = State.ReplicatedChangeScratch;
+            TVector<ECS::FEntity>& Changed = State.SyncChangeScratch;
             Changed.Reset();
             for (int32 TypeID = 0; TypeID < TypeIdToIndex.Num(); ++TypeID)
             {
@@ -733,18 +739,19 @@ namespace Lumina
                     Pool->TrackChanges();
                 }
                 const uint64 Epoch = Pool->GetWriteEpoch();
-                if (State.ReplicatedWriteEpochs[TypeID] == Epoch)
+                if (State.SyncWriteEpochs[TypeID] == Epoch)
                 {
                     continue;
                 }
-                State.ReplicatedWriteEpochs[TypeID] = Epoch;
+                State.SyncWriteEpochs[TypeID] = Epoch;
 
                 const ECS::FEntity* Dense = Pool->GetDenseData();
                 const uint32*       Ticks = Pool->GetChangeTickData();
+                const uint32        TickSince = Pool->ClampSince(Since);
                 for (int32 Index = 0; Index < Pool->GetDenseSize(); ++Index)
                 {
                     const ECS::FEntity Entity = Dense[Index];
-                    if (!Entity.IsTombstone() && ECS::FSparseSet::IsNewerTick(Ticks[Index], Since)
+                    if (!Entity.IsTombstone() && ECS::FSparseSet::IsNewerTick(Ticks[Index], TickSince)
                         && Networked->Contains(Entity))
                     {
                         Changed.Add(Entity);
@@ -783,7 +790,6 @@ namespace Lumina
 
             Registry.Remove<SNetworkComponent, FRepTransform, FComponentRepState, FNetDirty, FScriptSyncState, FNetPredictionClient,
                             FNetPredictionServer, FNetCharacterDrive, SNetProxyTag, SNetDrivenTransformTag>(Entity);
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
 
             SNetEntityTornOffEvent TornOff;
             TornOff.Entity = Entity;
@@ -979,17 +985,19 @@ namespace Lumina
                 NetQuantize::FQuantizedVector::FromVector(R.Scale, NetQuantize::ScaleQuantum).Write(Writer);
             }
 
-            bool bPitch = R.bPitch;
-            Writer.SerializeBit(bPitch);
-            if (bPitch)
+            bool bCharacter = R.bCharacter;
+            Writer.SerializeBit(bCharacter);
+            if (bCharacter)
             {
                 uint8 Packed = static_cast<uint8>(R.Pitch);
                 Writer.SerializeBits(&Packed, 8);
+                uint8 MoveState = R.MoveState;
+                Writer.SerializeBits(&MoveState, 8);
             }
         }
 
         constexpr SIZE_T TransformHeaderBytes = 7 + 30;
-        constexpr SIZE_T MaxRecordBytes       = 5 + 30 + 6 + 1 + 30;
+        constexpr SIZE_T MaxRecordBytes       = 5 + 30 + 6 + 2 + 30;
         constexpr int32  MaxRecordsPerFrame   = (Net::MaxFramedMessageSize - TransformHeaderBytes) / MaxRecordBytes;
         static_assert(MaxRecordsPerFrame >= 1 && MaxRecordsPerFrame <= 0xFFFF, "frame chunk size invalid");
 
@@ -1054,7 +1062,7 @@ namespace Lumina
             LUMINA_PROFILE_SCOPE();
             Registry.View<ECS::Read<SNetworkComponent>>().ForEach([&](ECS::FEntity Entity, const SNetworkComponent& Net)
             {
-                const bool bQualifies = Net.bReplicates && Net.bReplicatesMovement && Net.bNetLoadOnClient
+                const bool bQualifies = Net.bReplicates && StreamsMovement(Registry, Entity, Net) && Net.bNetLoadOnClient
                     && Registry.HasAll<STransformComponent>(Entity);
                 const bool bHas = Registry.HasAll<FRepTransform>(Entity);
 
@@ -1350,8 +1358,9 @@ namespace Lumina
                                 R.Rot    = Ex.Rot[Rec].ToQuat();
                                 R.bScale = bScale;
                                 R.Scale  = Ex.Scale[Rec].ToVector(NetQuantize::ScaleQuantum);
-                                R.bPitch = (Ex.Flags[Rec] & NETREC_HasPitch) != 0;
-                                R.Pitch  = Ex.Pitch[Rec];
+                                R.bCharacter = (Ex.Flags[Rec] & NETREC_Character) != 0;
+                                R.Pitch      = Ex.Pitch[Rec];
+                                R.MoveState  = Ex.MoveState[Rec];
 
                                 // Staleness weighted by nearness, so a capped stream rotates through far entities instead of starving them.
                                 const FVector3& P = Ex.WorldPos[Rec];
@@ -1668,20 +1677,20 @@ namespace Lumina
                 }
                 FRepTransform& Rep = RepMut.GetMut();
                 SNetworkComponent& Net = NetMut.GetMut();
-                STransformComponent& T = TransformStorage.Get(Entity);
+                const STransformComponent& T = TransformStorage.Read(Entity);
 
                 bool bScale = false;
-                if (!PrepareTransformSend(Net, Rep, T.GetLocalLocation(), T.GetLocalRotation(), T.GetLocalScale(), DeltaTime, false, bScale))
+                if (!PrepareTransformSend(Net, Rep, T.GetLocation(), T.GetRotation(), T.GetScale(), DeltaTime, false, bScale))
                 {
                     return;
                 }
                 FTransformSendRecord R;
                 R.Guid   = Net.NetGUID.Value;
                 R.Tier   = ENetLODTier::Near; // the owner's own pawn -> full precision upstream
-                R.Pos    = T.GetLocalLocation();
-                R.Rot    = T.GetLocalRotation();
+                R.Pos    = T.GetLocation();
+                R.Rot    = T.GetRotation();
                 R.bScale = bScale;
-                R.Scale  = T.GetLocalScale();
+                R.Scale  = T.GetScale();
                 Records.Add(R);
             });
 
@@ -1748,12 +1757,14 @@ namespace Lumina
             {
                 QScale.Read(Reader);
             }
-            bool bPitch = false;
-            Reader.SerializeBit(bPitch);
+            bool bCharacter = false;
+            Reader.SerializeBit(bCharacter);
             uint8 PackedPitch = 0;
-            if (bPitch)
+            uint8 MoveState = 0;
+            if (bCharacter)
             {
                 Reader.SerializeBits(&PackedPitch, 8);
+                Reader.SerializeBits(&MoveState, 8);
             }
             if (Reader.HasError())
             {
@@ -1767,6 +1778,11 @@ namespace Lumina
             }
 
             const SNetworkComponent* Net = Registry.TryGet<ECS::Read<SNetworkComponent>>(Entity);
+            // A pose sent before the sender saw the attachment would otherwise recreate the ring it just dropped.
+            if (Net != nullptr && !StreamsMovement(Registry, Entity, *Net))
+            {
+                return true;
+            }
             // The client skips entities it controls, since the server pose would be stale.
             if (bSkipAutonomous && Net != nullptr && Net->LocalRole == ENetRole::AutonomousProxy)
             {
@@ -1779,7 +1795,7 @@ namespace Lumina
             }
 
             // Only another player's character takes the pitch, since the owner's own view is its input.
-            if (bPitch && OwnerGate == 0)
+            if (bCharacter && OwnerGate == 0)
             {
                 if (SCharacterControllerComponent* Controller = Registry.TryGet<ECS::Write<SCharacterControllerComponent>>(Entity))
                 {
@@ -1789,7 +1805,7 @@ namespace Lumina
 
             FRepTransform& Rep = Registry.GetOrEmplace<FRepTransform>(Entity);
             Rep.NetGUID = Guid;
-            Rep.Ring.Push(SampleTime, Pos, Rot);
+            Rep.Ring.Push(SampleTime, Pos, Rot, MoveState);
             if (bScale)
             {
                 Rep.CurrentScaleQ = QScale;
@@ -2174,7 +2190,7 @@ namespace Lumina
             if (bServer)
             {
                 ProcessTearOffs(World, Registry, State);
-                MarkReplicatedChanges(Registry, State);
+                MarkSyncChanges(Registry, State);
                 if (State.ConnectedClients > 0)
                 {
                     State.Stats.PropertyUpdatesSent = 0;

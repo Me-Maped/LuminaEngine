@@ -41,6 +41,7 @@
 #include "World/Entity/Components/StaticMeshComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Entity/Components/WeatherComponent.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -67,12 +68,12 @@ namespace Lumina
                 }, bPlacesEntity);
         }
 
-        // Applies to the TComponent DropTarget already has, otherwise to a new one on an entity spawned at SpawnTransform.
+        // Retargets the TComponent DropTarget has unless the drop attaches, since an outliner drop onto a mesh row means a new child.
         template<typename TComponent, typename TApply>
         ECS::FEntity RetargetOrSpawn(CWorld* World, CObject* Asset, const FTransform& SpawnTransform, ECS::FEntity DropTarget, bool bAttachToTarget, TApply&& Apply)
         {
             ECS::FRegistry& Registry = World->GetEntityRegistry();
-            if (IsLiveEntity(Registry, DropTarget))
+            if (!bAttachToTarget && IsLiveEntity(Registry, DropTarget))
             {
                 if (TComponent* Existing = Registry.TryGet<TComponent>(DropTarget))
                 {
@@ -270,7 +271,7 @@ namespace Lumina
             {
                 ECS::FRegistry& Registry = World->GetEntityRegistry();
                 ECS::FEntity Target = DropTarget;
-                if (!IsLiveEntity(Registry, Target) || Registry.TryGet<SStaticMeshComponent>(Target) == nullptr)
+                if (!IsLiveEntity(Registry, Target) || !Registry.HasAll<SStaticMeshComponent>(Target))
                 {
                     CStaticMesh* SourceMesh = Collection->SourceMesh.Get();
                     if (SourceMesh == nullptr)
@@ -308,7 +309,8 @@ namespace Lumina
                     break;
                 }
 
-                return RetargetOrSpawn<SWeatherComponent>(World, Preset, SpawnTransform, Existing != ECS::NullEntity ? Existing : DropTarget, bAttachToTarget,
+                const bool bSwapExisting = Existing != ECS::NullEntity;
+                return RetargetOrSpawn<SWeatherComponent>(World, Preset, SpawnTransform, bSwapExisting ? Existing : DropTarget, !bSwapExisting && bAttachToTarget,
                     [Preset](SWeatherComponent& Weather, bool) { Weather.Preset = Preset; });
             });
 

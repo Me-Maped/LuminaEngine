@@ -40,6 +40,7 @@ namespace Lumina
         bool                                 bOffsetKnownBefore  = false;
         bool                                 bFunctionChange     = false;
         bool                                 bSaveWhenComplete   = false;
+        bool                                 bKeepSavedSourceHash = false;
     };
 
     FMaterialCompileScheduler::FMaterialCompileScheduler() = default;
@@ -69,6 +70,25 @@ namespace Lumina
         {
             ImGuiX::Notifications::NotifyInfo(LOCF("{0} material(s) recompiled into the artifact cache. Save them once to drop the bytecode from their assets."), MaterialsNeedingSave);
             MaterialsNeedingSave = 0;
+        }
+    }
+
+    void FMaterialCompileScheduler::FinishPendingRecompiles()
+    {
+        FRenderManager* Renderer = TryRender();
+        if (Renderer == nullptr || Global::GShaderCompiler == nullptr)
+        {
+            return;
+        }
+
+        const FMaterialCompileQueue& Queue = Renderer->GetMaterialCompileQueue();
+        while (!InFlight.IsEmpty() || !Deferred.IsEmpty() || Queue.HasRecompiles())
+        {
+            for (const TUniquePtr<FJob>& Job : InFlight)
+            {
+                Job->Result.StageLog->Stages.Wait();
+            }
+            Tick();
         }
     }
 
@@ -196,6 +216,7 @@ namespace Lumina
         Job->bOffsetKnownBefore  = Material->bWorldPositionOffsetKnown;
         Job->bFunctionChange     = bFunctionChange;
         Job->bSaveWhenComplete   = bFunctionChange && !Material->GetPackage()->IsDirty() && !Graph->NeedsCompile();
+        Job->bKeepSavedSourceHash = !bFunctionChange && Material->SourceHash != 0 && !Material->GetPackage()->IsDirty() && !Graph->NeedsCompile();
 
         if (!BeginMaterialGraphCompile(Material, Graph, Job->Compiler, Job->Result, {}, kCompilePriority))
         {
@@ -246,9 +267,15 @@ namespace Lumina
     void FMaterialCompileScheduler::FinishRecompile(FJob& Job, FMaterialCompileQueue& Queue)
     {
         CMaterial* Material = Job.Material.Get();
+        const bool bGraphUnchanged = Job.Graph->GetTreeContentVersion() == Job.GraphContentVersion;
+
+        // The saved graph is unchanged, so its saved hash still keys the cache and a shader edit leaves the asset clean.
+        if (Job.bKeepSavedSourceHash && bGraphUnchanged)
+        {
+            Job.Result.SourceHash = Job.SourceHashBefore;
+        }
         FinishMaterialGraphCompile(Material, Job.Compiler, Job.Result);
 
-        const bool bGraphUnchanged = Job.Graph->GetTreeContentVersion() == Job.GraphContentVersion;
         if (Job.bFunctionChange && bGraphUnchanged)
         {
             Job.Graph->MarkCompiled();

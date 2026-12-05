@@ -9,6 +9,7 @@
 #include "World/Entity/Components/PerceptionComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/World.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -94,15 +95,13 @@ namespace Lumina
 
         Physics::IPhysicsScene* Scene = World->GetPhysicsScene();
         ECS::FRegistry& Registry = World->GetEntityRegistry();
-        const STransformComponent* FromXf = Registry.TryGet<ECS::Read<STransformComponent>>(From);
-        const STransformComponent* ToXf = Registry.TryGet<ECS::Read<STransformComponent>>(To);
-        if (Scene == nullptr || FromXf == nullptr || ToXf == nullptr)
+        if (Scene == nullptr || !Registry.HasAll<STransformComponent>(From) || !Registry.HasAll<STransformComponent>(To))
         {
             return false;
         }
 
-        FVector3 Start = FromXf->GetWorldLocation();
-        FVector3 End = ToXf->GetWorldLocation();
+        FVector3 Start = ECS::Utils::ComputeWorldTransform(Registry, From).GetLocation();
+        FVector3 End = ECS::Utils::ComputeWorldTransform(Registry, To).GetLocation();
         if (const SPerceptionComponent* Comp = Registry.TryGet<ECS::Read<SPerceptionComponent>>(From))
         {
             Start = Start + Comp->EyeOffset;

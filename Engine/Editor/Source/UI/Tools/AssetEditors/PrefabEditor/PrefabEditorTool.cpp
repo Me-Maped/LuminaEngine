@@ -37,6 +37,7 @@
 #include "World/World.h"
 #include "Containers/StringFormat.h"
 #include "Scripting/EntityScript.h"
+#include "World/Entity/TransformUtils.h"
 
 
 namespace Lumina
@@ -148,7 +149,7 @@ namespace Lumina
                 if (ImGui::MenuItem(LOC("Unparent")))
                 {
                     BeginRelationshipTransaction({ Data.Entity });
-                    ECS::Utils::RemoveFromParent(Registry, Data.Entity);
+                    ECS::Utils::ReparentEntity(Registry, Data.Entity, ECS::NullEntity);
                     EndTransaction(LOC("Unparent"));
                     OutlinerListView.MarkTreeDirty();
                 }
@@ -257,41 +258,17 @@ namespace Lumina
 
     void FPrefabEditorTool::RegisterEditorActions()
     {
+        RegisterSceneEditorActions();
+
         // Hotkeys are suppressed while right-mouse flying so W/E/R/Q act as fly keys, not mode switches.
         auto Hovered = [this]() { return bViewportHovered && !CameraState.bWasLooking; };
 
-        RegisterAction({LOC("Translate Mode"), LOC_ICON(LE_ICON_MOVE_RESIZE, "Gizmo"), LOC("Switch the gizmo to translate (move) mode"),
-            FInputChord{ImGuiKey_W}, [this]{ GuizmoOp = ImGuizmo::TRANSLATE; }, Hovered});
-
-        RegisterAction({LOC("Rotate Mode"), LOC_ICON(LE_ICON_MOVE_RESIZE, "Gizmo"), LOC("Switch the gizmo to rotate mode"),
-            FInputChord{ImGuiKey_E}, [this]{ GuizmoOp = ImGuizmo::ROTATE; }, Hovered});
-
-        RegisterAction({LOC("Scale Mode"), LOC_ICON(LE_ICON_MOVE_RESIZE, "Gizmo"), LOC("Switch the gizmo to scale mode"),
-            FInputChord{ImGuiKey_R}, [this]{ GuizmoOp = ImGuizmo::SCALE; }, Hovered});
-
-        RegisterAction({LOC("Toggle Local/World"), LOC_ICON(LE_ICON_MOVE_RESIZE, "Gizmo"), LOC("Switch the gizmo between world-space and entity-local space"),
-            FInputChord{ImGuiKey_X}, [this]{ EditorEntityUtils::ToggleGizmoMode(GuizmoMode); }, Hovered});
-
-        RegisterAction({LOC_ICON(LE_ICON_TARGET, "Focus Selection"), LOC_ICON(LE_ICON_EYE, "View"), LOC("Frame the camera on the last-selected entity"),
-            FInputChord{ImGuiKey_F}, [this]{ FocusViewportToEntity(GetLastSelectedEntity()); }});
-
-        RegisterAction({LOC_ICON(LE_ICON_HOME, "Frame All"), LOC_ICON(LE_ICON_EYE, "View"), LOC("Frame the camera on every prefab entity"),
+        RegisterAction({LOC("Frame All"), LOC_ICON(LE_ICON_EYE, "View"), LOC("Frame the camera on every prefab entity"),
             FInputChord{ImGuiKey_Home}, [this]{ FrameAllEntities(); }, Hovered});
 
-        RegisterAction({LOC("Reset Transform"), "Selection", LOC("Reset the selected entities' local transform to identity"),
+        RegisterAction({LOC("Reset Transform"), LOC_ICON(LE_ICON_CURSOR_DEFAULT_OUTLINE, "Selection"), LOC("Reset the selected entities' local transform to identity"),
             FInputChord{ImGuiKey_R, true, true}, [this]{ ResetSelectionTransform(); }, Hovered});
 
-        // Advisory entries, inline-handled shortcuts surfaced under Help and Keybinds.
-        RegisterAction({LOC_ICON(LE_ICON_CONTENT_DUPLICATE, "Duplicate"), "Selection", LOC("Duplicate the selection in place"),
-            FInputChord{ImGuiKey_D, true}, nullptr});
-        RegisterAction({LOC("Copy"), "Selection", LOC("Copy the selection to the entity clipboard"),
-            FInputChord{ImGuiKey_C, true}, nullptr});
-        RegisterAction({LOC("Paste"), "Selection", LOC("Paste previously-copied entities under the prefab root"),
-            FInputChord{ImGuiKey_V, true}, nullptr});
-        RegisterAction({LOC_ICON(LE_ICON_DELETE, "Delete"), "Selection", LOC("Delete the selected entities"),
-            FInputChord{ImGuiKey_Delete}, nullptr});
-        RegisterAction({LOC("Cycle Gizmo"), LOC_ICON(LE_ICON_MOVE_RESIZE, "Gizmo"), LOC("Cycle Translate→Rotate→Scale"),
-            FInputChord{ImGuiKey_Space}, nullptr});
     }
 
     void FPrefabEditorTool::SetupWorldForTool()
@@ -570,13 +547,7 @@ namespace Lumina
 
         ProcessDestroyRequests();
 
-        // Mark selection's transform dirty so the gizmo's edits propagate to children this frame.
         ECS::FRegistry& Registry = World->GetEntityRegistry();
-        Registry.View<FSelectedInEditorComponent>().ForEach([&](ECS::FEntity Entity)
-        {
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
-        });
-
         EntityScripts::DebugDraw(Registry);
 
         const ECS::FEntity LastSelected = GetLastSelectedEntity();
@@ -597,20 +568,6 @@ namespace Lumina
 
         // Drain queued reflected-component removals (the shared DrawComponentHeader pushes here).
         ProcessComponentEditRequests();
-
-        if (bViewportHovered && !ImGui::GetIO().WantTextInput)
-        {
-            // Delete every selected entity (root is filtered out inside the destroy queue).
-            if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && !HasVisualizerSubSelection())
-            {
-                Registry.View<FSelectedInEditorComponent>().ForEach([&](ECS::FEntity Entity)
-                {
-                    RequestDestroyEntity(Entity);
-                });
-            }
-        }
-
-        ProcessClipboardShortcuts();
 
         Registry.View<FSelectedInEditorComponent>().ForEach([&](ECS::FEntity Entity)
         {
@@ -775,10 +732,9 @@ namespace Lumina
         {
             if (STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity))
             {
-                Transform->SetLocalLocation(FVector3(0.0f));
-                Transform->SetLocalRotation(FQuat(1.0f, 0.0f, 0.0f, 0.0f));
-                Transform->SetLocalScale(FVector3(1.0f));
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
+                Transform->SetLocation(FVector3(0.0f));
+                Transform->SetRotation(FQuat(1.0f, 0.0f, 0.0f, 0.0f));
+                Transform->SetScale(FVector3(1.0f));
             }
         }
         EndTransaction(LOC("Reset Transform"));
@@ -816,9 +772,9 @@ namespace Lumina
         const float Distance = (Radius / Math::Tan(Math::Max(HalfFov, Math::Radians(1.0f)))) * 1.5f;
 
         STransformComponent& EditorTransform = Registry.Get<STransformComponent>(EditorEntity);
-        const FVector3 Forward = EditorTransform.GetLocalForward();
-        EditorTransform.SetLocalLocation(Center - Forward * Distance);
-        EditorTransform.SetLocalRotation(Math::FindLookAtRotation(Center, Center - Forward * Distance));
+        const FVector3 Forward = EditorTransform.GetForward();
+        EditorTransform.SetLocation(Center - Forward * Distance);
+        EditorTransform.SetRotation(Math::FindLookAtRotation(Center, Center - Forward * Distance));
     }
 
     bool FPrefabEditorTool::IsOutlinerEntityVisible(ECS::FEntity Entity) const
@@ -994,54 +950,6 @@ namespace Lumina
         return NewEntity;
     }
 
-    void FPrefabEditorTool::ProcessClipboardShortcuts()
-    {
-        if (!bViewportHovered || World == nullptr)
-        {
-            return;
-        }
-
-        const ImGuiIO& IO = ImGui::GetIO();
-        if (IO.WantTextInput || IO.KeyAlt)
-        {
-            return;
-        }
-        const bool bCopyPressed      = IO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C);
-        const bool bDuplicatePressed = IO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D);
-        const bool bPastePressed     = IO.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_V, false);
-
-        ECS::FRegistry& Registry = World->GetEntityRegistry();
-        const ECS::FEntity Root = FindPrefabRoot();
-
-        // FEditorUI routes Ctrl+S to the focused tool, so handling it here saved twice or saved the wrong tool.
-
-        if (bCopyPressed)
-        {
-            Registry.ClearComponent<FCopiedTag>();
-            Registry.View<FSelectedInEditorComponent>().ForEach([&](ECS::FEntity Selected)
-            {
-                if (Selected != Root)
-                {
-                    Registry.EmplaceOrReplace<FCopiedTag>(Selected);
-                }
-            });
-        }
-
-        if (bDuplicatePressed)
-        {
-            TInlineVector<ECS::FEntity, 64> Sources;
-            Registry.View<FSelectedInEditorComponent>().ForEach([&](ECS::FEntity Selected) { Sources.Add(Selected); });
-            DuplicateAndSelect(TSpan<const ECS::FEntity>(Sources.GetData(), Sources.Num()), "Duplicate");
-        }
-
-        if (bPastePressed)
-        {
-            TInlineVector<ECS::FEntity, 64> Sources;
-            Registry.View<FCopiedTag>().ForEach([&](ECS::FEntity Tagged) { Sources.Add(Tagged); });
-            DuplicateAndSelect(TSpan<const ECS::FEntity>(Sources.GetData(), Sources.Num()), "Paste");
-        }
-    }
-
     void FPrefabEditorTool::HandleOutlinerEmptyAreaDrop()
     {
         // A content-browser asset dropped on empty space spawns under the prefab root.
@@ -1056,12 +964,6 @@ namespace Lumina
 
     void FPrefabEditorTool::DrawViewportOverlayElements(const FUpdateContext& UpdateContext, ImTextureRef ViewportTexture, ImVec2 ViewportSize)
     {
-        // Cycle gizmo op on Space, like the world editor.
-        if (bViewportHovered && ImGui::IsKeyPressed(ImGuiKey_Space))
-        {
-            EditorEntityUtils::CycleGizmoOp(GuizmoOp);
-        }
-
         SCameraComponent* CameraComponent = World->TryGetComponent<SCameraComponent>(EditorEntity);
         if (CameraComponent == nullptr)
         {
@@ -1091,24 +993,18 @@ namespace Lumina
             const bool bGizmoTargetValid = PivotEntity != ECS::NullEntity && World->IsValidEntity(PivotEntity);
 
             // Ending the transaction stops IsOver() blocking every future click after a mid-drag vanish.
-            if (!bGizmoTargetValid && bImGuizmoUsedOnce)
-            {
-                EndTransaction("Transform");
-                bImGuizmoUsedOnce = false;
-            }
-
             if (!bGizmoTargetValid)
             {
+                EndGizmoDrag();
                 return;
             }
 
-            STransformComponent* PivotTransform = World->TryGetComponent<STransformComponent>(PivotEntity);
-            if (PivotTransform == nullptr)
+            if (!World->HasComponent<STransformComponent>(PivotEntity))
             {
                 return;
             }
 
-            FMatrix4 EntityMatrix = PivotTransform->GetWorldMatrix();
+            FMatrix4 EntityMatrix = World->GetEntityTransform(PivotEntity).GetMatrix();
             FMatrix4 PreManipulate = EntityMatrix;
 
             float* SnapValues = nullptr;
@@ -1167,9 +1063,7 @@ namespace Lumina
                             Dragged.Add(Selected);
                         }
                     }
-                    BeginTransformTransaction(Dragged);
-
-                    bImGuizmoUsedOnce = true;
+                    BeginGizmoDrag(Dragged);
                 }
 
                 ECS::FRegistry& Registry = World->GetEntityRegistry();
@@ -1182,7 +1076,7 @@ namespace Lumina
                 Math::Decompose(DeltaWorld, DeltaScale, DeltaRotation, DeltaTranslation, DeltaSkew, DeltaPersp);
 
                 // The pivot itself is driven directly with the manipulator's full output.
-                EditorEntityUtils::ApplyWorldMatrixToTransform(Registry, PivotEntity, EntityMatrix);
+                World->SetEntityTransform(PivotEntity, FTransform(EntityMatrix));
 
                 // The prefab editor has no locked instances, so the only filter is valid and not the pivot.
                 const FVector3 PivotPreLocation = FVector3(PreManipulate[3]);
@@ -1192,13 +1086,12 @@ namespace Lumina
                     {
                         continue;
                     }
-                    STransformComponent* OtherTransform = Registry.TryGet<STransformComponent>(Other);
-                    if (OtherTransform == nullptr)
+                    if (!Registry.HasAll<STransformComponent>(Other))
                     {
                         continue;
                     }
 
-                    const FMatrix4 OtherWorld = OtherTransform->GetWorldMatrix();
+                    const FMatrix4 OtherWorld = World->GetEntityTransform(Other).GetMatrix();
                     FMatrix4 NewWorld = OtherWorld;
 
                     switch (GuizmoOp)
@@ -1231,15 +1124,14 @@ namespace Lumina
                     default: break;
                     }
 
-                    EditorEntityUtils::ApplyWorldMatrixToTransform(Registry, Other, NewWorld);
+                    World->SetEntityTransform(Other, FTransform(NewWorld));
                 }
 
                 Asset->GetPackage()->MarkDirty();
             }
-            else if (bImGuizmoUsedOnce)
+            else
             {
-                EndTransaction("Transform");
-                bImGuizmoUsedOnce = false;
+                EndGizmoDrag();
             }
         }();
 

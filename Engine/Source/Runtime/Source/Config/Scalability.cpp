@@ -26,15 +26,21 @@ namespace Lumina::Scalability
                 "Ultra":  { "RendererSettings.ShadowQuality": "Ultra",  "RendererSettings.PointShadowResolution": 1024, "RendererSettings.bCloudShadows": true,  "RendererSettings.CloudShadowSteps": 12 }
             },
             "Effects": {
-                "Low":    { "RendererSettings.bScreenSpaceReflections": false, "RendererSettings.SSRQuality": "Low",    "RendererSettings.bSupersampleVolumetricLights": false },
-                "Medium": { "RendererSettings.bScreenSpaceReflections": false, "RendererSettings.SSRQuality": "Low",    "RendererSettings.bSupersampleVolumetricLights": false },
-                "High":   { "RendererSettings.bScreenSpaceReflections": true,  "RendererSettings.SSRQuality": "Medium", "RendererSettings.bSupersampleVolumetricLights": true },
-                "Ultra":  { "RendererSettings.bScreenSpaceReflections": true,  "RendererSettings.SSRQuality": "Ultra",  "RendererSettings.bSupersampleVolumetricLights": true }
+                "Low":    { "RendererSettings.bSupersampleVolumetricLights": false, "RendererSettings.CloudQuality": "Low" },
+                "Medium": { "RendererSettings.bSupersampleVolumetricLights": false, "RendererSettings.CloudQuality": "Medium" },
+                "High":   { "RendererSettings.bSupersampleVolumetricLights": true,  "RendererSettings.CloudQuality": "High" },
+                "Ultra":  { "RendererSettings.bSupersampleVolumetricLights": true,  "RendererSettings.CloudQuality": "Ultra" }
+            },
+            "Reflections": {
+                "Low":    { "RendererSettings.ReflectionQuality": "Low",    "RendererSettings.bScreenSpaceReflections": false, "RendererSettings.SSRQuality": "Low" },
+                "Medium": { "RendererSettings.ReflectionQuality": "Medium", "RendererSettings.bScreenSpaceReflections": false, "RendererSettings.SSRQuality": "Low" },
+                "High":   { "RendererSettings.ReflectionQuality": "High",   "RendererSettings.bScreenSpaceReflections": true,  "RendererSettings.SSRQuality": "Medium" },
+                "Ultra":  { "RendererSettings.ReflectionQuality": "Ultra",  "RendererSettings.bScreenSpaceReflections": true,  "RendererSettings.SSRQuality": "Ultra" }
             },
             "PostProcess": {
                 "Low":    { "RendererSettings.bEnableGTAO": false, "RendererSettings.GTAOQualityLevel": 0, "RendererSettings.bDistanceFieldAO": false },
                 "Medium": { "RendererSettings.bEnableGTAO": true,  "RendererSettings.GTAOQualityLevel": 1, "RendererSettings.bDistanceFieldAO": false },
-                "High":   { "RendererSettings.bEnableGTAO": true,  "RendererSettings.GTAOQualityLevel": 2, "RendererSettings.bDistanceFieldAO": true },
+                "High":   { "RendererSettings.bEnableGTAO": true,  "RendererSettings.GTAOQualityLevel": 3, "RendererSettings.bDistanceFieldAO": true },
                 "Ultra":  { "RendererSettings.bEnableGTAO": true,  "RendererSettings.GTAOQualityLevel": 3, "RendererSettings.bDistanceFieldAO": true }
             },
             "Textures": {
@@ -159,6 +165,7 @@ namespace Lumina::Scalability
         case EScalabilityGroup::PostProcess:  return "PostProcess";
         case EScalabilityGroup::Textures:     return "Textures";
         case EScalabilityGroup::AntiAliasing: return "AntiAliasing";
+        case EScalabilityGroup::Reflections:  return "Reflections";
         }
         return FString();
     }

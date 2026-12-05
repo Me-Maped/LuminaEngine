@@ -25,6 +25,8 @@ namespace Lumina
         RHI::EQueueType Queue       = RHI::EQueueType::Graphics;
         double          StartMs     = 0.0;
         double          EndMs       = 0.0;
+        // Duration not covered by any child scope, which is where a pass with no finer markers hides its cost.
+        double          SelfMs      = 0.0;
 
         NODISCARD double DurationMs() const { return EndMs - StartMs; }
     };
@@ -40,6 +42,8 @@ namespace Lumina
         double                    QueueBusyMs[kGPUProfileQueueCount] = {};
         // Time the compute queue was busy while graphics was too, which is what async compute bought.
         double                    AsyncOverlapMs = 0.0;
+        // Graphics idle between the previous frame's last graphics work and this frame's first, negative when that frame was not resolved.
+        double                    GraphicsIdleBeforeMs = -1.0;
         uint32                    DroppedScopes  = 0;
 
         NODISCARD bool HasQueue(RHI::EQueueType Queue) const { return QueueBusyMs[(uint32)Queue] > 0.0; }
@@ -111,6 +115,8 @@ namespace Lumina
         FGPUProfileFrame                    Latest;
         TVector<float>                      FrameTimeHistory;
         bool                                bHasResolvedFrame = false;
+        uint64                              LastGraphicsEnd   = 0;
+        uint64                              LastFrameNumber   = 0;
         TAtomic<bool>                       bInitialized{false};
     };
 }

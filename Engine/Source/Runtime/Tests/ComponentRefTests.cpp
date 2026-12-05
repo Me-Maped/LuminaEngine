@@ -46,7 +46,7 @@ TEST(ComponentRef, AttachAddsAndBindsBeforeOnAttach)
 
     EXPECT_TRUE(Script->bTransformAtAttach);
     EXPECT_TRUE(Registry.HasAll<STransformComponent>(Entity));
-    EXPECT_EQ(Script->Transform.Get(), Registry.TryGet<STransformComponent>(Entity));
+    EXPECT_EQ(Script->Transform.Get(), Registry.TryGet<ECS::Read<STransformComponent>>(Entity));
     EXPECT_EQ(Script->Transform.GetEntity(), Entity);
 }
 
@@ -99,7 +99,7 @@ TEST(ComponentRef, FindsTheComponentAgainAfterThePoolChanges)
 
     CComponentRefScriptTest* Script = AttachRefScript(Registry, Entity);
     ASSERT_NE(Script, nullptr);
-    Script->Transform->LocalTransform.SetLocation(FVector3(1.0f, 2.0f, 3.0f));
+    Script->Transform->Transform.SetLocation(FVector3(1.0f, 2.0f, 3.0f));
 
     Registry.Remove<STransformComponent>(Other);
     for (int32 Index = 0; Index < 4096; ++Index)
@@ -107,8 +107,8 @@ TEST(ComponentRef, FindsTheComponentAgainAfterThePoolChanges)
         Registry.Emplace<STransformComponent>(Registry.Create());
     }
 
-    EXPECT_EQ(Script->Transform.Get(), Registry.TryGet<STransformComponent>(Entity));
-    EXPECT_EQ(Script->Transform->LocalTransform.GetLocation(), FVector3(1.0f, 2.0f, 3.0f));
+    EXPECT_EQ(Script->Transform.Get(), Registry.TryGet<ECS::Read<STransformComponent>>(Entity));
+    EXPECT_EQ(Script->Transform->Transform.GetLocation(), FVector3(1.0f, 2.0f, 3.0f));
 }
 
 // Removing the component leaves the reference resolving to nothing instead of the slot it used to occupy.

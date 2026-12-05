@@ -62,7 +62,7 @@
 #include "World/Scene/RenderScene/EnvironmentRenderTypes.h"
 #include "World/Scene/RenderScene/MeshDrawCommand.h"
 #include "World/Scene/RenderScene/MeshResolveCache.h"
-#include "World/Scene/RenderScene/TerrainMeshletBuilder.h"
+#include "World/Terrain/TerrainStoreRegistry.h"
 #include "World/Scene/RenderScene/TerrainRenderTypes.h"
 #include "Core/Threading/Sync.h"
 #include "Log/Log.h"
@@ -207,23 +207,24 @@ namespace Lumina
         return IsGTAOHalfResolution() ? FUIntVector2((ViewExtent.x + 1u) / 2u, (ViewExtent.y + 1u) / 2u) : ViewExtent;
     }
 
-    struct FSunShadowFilter
+    struct FShadowFilter
     {
         float  RadiusTexels;  // in virtual shadow texels, which are about a screen pixel each
-        uint32 ContactSteps;  // the sun's screen-space contact march, 0 when it is off
+        uint32 ContactSteps;  // most steps the sun's screen-space contact march takes, fewer where its reach spans few pixels, 0 when it is off
+        float  LocalRadiusTexels;  // in shadow atlas texels for spot and point lights, where a half-integer radius is one exact tent
     };
 
-    inline FSunShadowFilter GetSunShadowFilter()
+    inline FShadowFilter GetShadowFilter()
     {
         const CRendererSettings* Settings = GetDefault<CRendererSettings>();
         switch (Settings != nullptr ? Settings->ShadowQuality : EShadowQuality::High)
         {
-        case EShadowQuality::Low:    return { 0.0f, 0u };
-        case EShadowQuality::Medium: return { 1.0f, 8u };
-        case EShadowQuality::High:   return { 1.0f, 12u };
-        case EShadowQuality::Ultra:  return { 1.5f, 16u };
+        case EShadowQuality::Low:    return { 0.0f, 0u, 1.5f };
+        case EShadowQuality::Medium: return { 1.0f, 12u, 1.5f };
+        case EShadowQuality::High:   return { 1.0f, 24u, 2.5f };
+        case EShadowQuality::Ultra:  return { 1.5f, 32u, 3.5f };
         }
-        return { 1.0f, 12u };
+        return { 1.0f, 12u, 2.5f };
     }
 
     inline ESSRQuality GetSSRQuality()
@@ -303,7 +304,11 @@ namespace Lumina
     };
     #define SCENE_MARKER_CONCAT_INNER(A, B) A##B
     #define SCENE_MARKER_CONCAT(A, B) SCENE_MARKER_CONCAT_INNER(A, B)
+    #if !defined(LE_SHIPPING)
     #define SCENE_GPU_SCOPE(InCL, Name) FScopedGPUMarker SCENE_MARKER_CONCAT(GpuMarker_, __LINE__)(InCL, Name)
+    #else
+    #define SCENE_GPU_SCOPE(InCL, Name) do {} while (false)
+    #endif
     
     namespace Barriers = RHI::Barriers;
 

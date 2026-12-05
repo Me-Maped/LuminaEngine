@@ -58,7 +58,7 @@ namespace Lumina
 
     static void WarnIfBelowRecommendedVRAM()
     {
-        const RHI::FGPUDeviceInfo Info = RHI::GetDeviceInfo();
+        const RHI::FDeviceCaps& Info = RHI::GetDeviceCaps();
         const uint64 MiB = Info.DeviceLocalMemoryBytes >> 20;
 
         if (MiB == 0 || MiB >= kRecommendedVRAMMiB)
@@ -590,6 +590,8 @@ namespace Lumina
             RHI::Textures::Release(SharedRenderResources.BRDFLut);
             RHI::Textures::Release(SharedRenderResources.SMAAArea);
             RHI::Textures::Release(SharedRenderResources.SMAASearch);
+            RHI::Textures::Release(SharedRenderResources.LTCMatrix);
+            RHI::Textures::Release(SharedRenderResources.LTCAmplitude);
             #if WITH_EDITOR
             for (RHI::FManagedTexture& Icon : SharedRenderResources.EditorIcons)
             {

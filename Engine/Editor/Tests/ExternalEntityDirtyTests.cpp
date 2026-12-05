@@ -239,7 +239,7 @@ namespace
         // Runs Edit as one step, then undoes and redoes it, expecting each pass to mark exactly Expected and leave the world package clean.
         void ExpectEveryPassMarks(const TFunction<void()>& Edit, const TVector<FName>& Expected)
         {
-            const TFunction<void()> Passes[] = { Edit, [&] { ASSERT_TRUE(Tool->RunUndo()); }, [&] { ASSERT_TRUE(Tool->RunRedo()); } };
+            const TFunction<void()> Passes[] = { Edit, [&] { ASSERT_TRUE(Tool->Undo()); }, [&] { ASSERT_TRUE(Tool->Redo()); } };
             for (const TFunction<void()>& Pass : Passes)
             {
                 World->GetExternalEntityChanges() = {};
@@ -266,7 +266,7 @@ TEST_F(ExternalEntityDirty, MovingOneEntityRewritesOnlyItsFile)
     const FStamps Before = Stamps();
 
     Tool->BeginTransformTransaction({ Moved });
-    Registry.Get<STransformComponent>(Moved).SetLocalLocation(FVector3(4.0f, 5.0f, 6.0f));
+    Registry.Get<STransformComponent>(Moved).SetLocation(FVector3(4.0f, 5.0f, 6.0f));
     Tool->EndTransaction("Move");
     EXPECT_FALSE(World->GetPackage()->IsDirty());
     EXPECT_EQ(Marked(), TVector<FName>{ GuidOf(Moved) });
@@ -283,7 +283,7 @@ TEST_F(ExternalEntityDirty, MovingOneEntityRewritesOnlyItsFile)
         if (EntityName.Name == FName("Moved"))
         {
             bFoundMoved = true;
-            EXPECT_EQ(Transform.GetLocalLocation(), FVector3(4.0f, 5.0f, 6.0f));
+            EXPECT_EQ(Transform.GetLocation(), FVector3(4.0f, 5.0f, 6.0f));
         }
     });
     EXPECT_TRUE(bFoundMoved) << "the manifest still lists the entity and its file holds the move";
@@ -303,7 +303,7 @@ TEST_F(ExternalEntityDirty, DeletingRemovesTheFileAndUndoingFirstKeepsIt)
     Tool->EndTransaction("Delete");
     EXPECT_TRUE(World->GetExternalEntityChanges().Deleted.Contains(DoomedGuid));
 
-    ASSERT_TRUE(Tool->RunUndo());
+    ASSERT_TRUE(Tool->Undo());
     EXPECT_TRUE(World->GetExternalEntityChanges().Deleted.IsEmpty()) << "an undone delete must not remove the file";
     EXPECT_TRUE(World->GetExternalEntityChanges().Dirty.Contains(DoomedGuid));
 
@@ -311,7 +311,7 @@ TEST_F(ExternalEntityDirty, DeletingRemovesTheFileAndUndoingFirstKeepsIt)
     ASSERT_TRUE(SaveAfter(BeforeUndoneSave));
     EXPECT_EQ(Touched(BeforeUndoneSave, Stamps()), TVector<FString>{ EntityPath(DoomedGuid) }) << "the restored entity keeps its file";
 
-    ASSERT_TRUE(Tool->RunRedo());
+    ASSERT_TRUE(Tool->Redo());
     EXPECT_TRUE(World->GetExternalEntityChanges().Deleted.Contains(DoomedGuid));
     const FStamps BeforeDeleteSave = Stamps();
     ASSERT_TRUE(SaveAfter(BeforeDeleteSave));
@@ -377,13 +377,13 @@ TEST_F(ExternalEntityDirty, TagAndScriptEditsMarkOnlyTheEditedEntity)
     {
         Tool->RunTransacted("Add Tag", [&] { Registry.NamedStorage<STagComponent>(Tag).Emplace(Tagged).Tag = Tag; }, { Tagged });
     }, { GuidOf(Tagged) });
-    EXPECT_TRUE(ECS::Utils::EntityHasTag(Tag, Registry, Tagged));
+    EXPECT_TRUE(ECS::Utils::EntityHasTag(Registry, Tagged, Tag));
 
     ExpectEveryPassMarks([&]
     {
         Tool->RunTransacted("Remove Tag", [&] { Registry.NamedStorage<STagComponent>(Tag).RemoveEntity(Tagged); }, { Tagged });
     }, { GuidOf(Tagged) });
-    EXPECT_FALSE(ECS::Utils::EntityHasTag(Tag, Registry, Tagged));
+    EXPECT_FALSE(ECS::Utils::EntityHasTag(Registry, Tagged, Tag));
 
     // The same record entity.set_property makes for a script property.
     ExpectEveryPassMarks([&]
@@ -435,7 +435,7 @@ TEST_F(ExternalEntityDirty, AnInlineWorldDirtiesItsPackageAsBefore)
     ASSERT_TRUE(SaveWhole());
 
     Tool->BeginTransformTransaction({ Moved });
-    World->GetEntityRegistry().Get<STransformComponent>(Moved).SetLocalLocation(FVector3(1.0f, 0.0f, 0.0f));
+    World->GetEntityRegistry().Get<STransformComponent>(Moved).SetLocation(FVector3(1.0f, 0.0f, 0.0f));
     Tool->EndTransaction("Move");
     EXPECT_TRUE(World->GetPackage()->IsDirty());
     EXPECT_TRUE(World->GetExternalEntityChanges().IsEmpty());
@@ -444,6 +444,44 @@ TEST_F(ExternalEntityDirty, AnInlineWorldDirtiesItsPackageAsBefore)
     ASSERT_TRUE(SaveAfter(Before));
     EXPECT_EQ(Touched(Before, Stamps()), TVector<FString>{ WorldPath() });
     EXPECT_FALSE(World->GetPackage()->IsDirty());
+}
+
+TEST_F(ExternalEntityDirty, DiscardingUnsavedEditsLetsTheWorldReloadWhole)
+{
+    OpenEditorWorld(false);
+    const ECS::FEntity Moved = World->ConstructEntity("Moved");
+    World->ConstructEntity("Bystander");
+    ASSERT_TRUE(SaveWhole());
+    const TVector<FName> Saved = EntityGuids();
+
+    Tool->BeginTransformTransaction({ Moved });
+    World->GetEntityRegistry().Get<STransformComponent>(Moved).SetLocation(FVector3(1.0f, 0.0f, 0.0f));
+    Tool->EndTransaction("Move");
+    ASSERT_TRUE(Tool->IsUnsavedDocument());
+
+    CPackage* Package = World->GetPackage();
+    const FName Name = World->GetName();
+    Tool->DiscardUnsavedEdits();
+    EXPECT_FALSE(Tool->IsUnsavedDocument());
+    EXPECT_FALSE(Package->IsDirty()) << "a dirty package keeps a torn-down world for the next open or save to reuse";
+
+    Tool.Reset();
+    World = nullptr;
+    Package->Unload();
+    CPackage* Loaded = CPackage::LoadPackage(WorldPath());
+    ASSERT_NE(Loaded, nullptr);
+    World = Cast<CWorld>(Loaded->LoadObjectByName(Name));
+    ASSERT_NE(World, nullptr);
+    FWorldTestAccess::AdoptLoadedEntities(*World);
+
+    EXPECT_EQ(EntityGuids(), Saved);
+    World->GetEntityRegistry().View<SNameComponent, STransformComponent>().ForEach([](ECS::FEntity, const SNameComponent& EntityName, const STransformComponent& Transform)
+    {
+        if (EntityName.Name == FName("Moved"))
+        {
+            EXPECT_EQ(Transform.GetLocation().x, 0.0f) << "the discarded move must not survive the reload";
+        }
+    });
 }
 
 TEST_F(ExternalEntityDirty, RenamingThroughTheWorldEditorKeepsTheWorldPackageClean)
@@ -461,7 +499,7 @@ TEST_F(ExternalEntityDirty, RenamingThroughTheWorldEditorKeepsTheWorldPackageCle
     EXPECT_EQ(Tool->GetUnsavedItemLabels(), TVector<FString>{ "After" });
 
     World->GetExternalEntityChanges() = {};
-    ASSERT_TRUE(Tool->RunUndo());
+    ASSERT_TRUE(Tool->Undo());
     EXPECT_FALSE(World->GetPackage()->IsDirty()) << "the world editor's undo hook must not dirty the world package";
     EXPECT_EQ(Tool->GetUnsavedItemLabels(), TVector<FString>{ "Before" });
 
@@ -478,7 +516,7 @@ TEST_F(ExternalEntityDirty, AnEntityFileThatFailsToWriteStaysDirty)
     ASSERT_TRUE(SaveWhole());
 
     Tool->BeginTransformTransaction({ Moved });
-    Registry.Get<STransformComponent>(Moved).SetLocalLocation(FVector3(1.0f, 2.0f, 3.0f));
+    Registry.Get<STransformComponent>(Moved).SetLocation(FVector3(1.0f, 2.0f, 3.0f));
     Tool->EndTransaction("Move");
 
     FileSystem->SetReadOnly(true);
@@ -574,7 +612,7 @@ TEST_F(ExternalEntityDirty, UndoingAConvertBeforeSavingRestoresTheModeAndKeepsTh
     World->ConstructEntity("Kept");
     ASSERT_TRUE(SaveWhole());
     Tool->BeginTransformTransaction({ Moved });
-    World->GetEntityRegistry().Get<STransformComponent>(Moved).SetLocalLocation(FVector3(1.0f, 2.0f, 3.0f));
+    World->GetEntityRegistry().Get<STransformComponent>(Moved).SetLocation(FVector3(1.0f, 2.0f, 3.0f));
     Tool->EndTransaction("Move");
     const FStamps Before = Stamps();
 
@@ -582,7 +620,7 @@ TEST_F(ExternalEntityDirty, UndoingAConvertBeforeSavingRestoresTheModeAndKeepsTh
     EXPECT_FALSE(IsExternal());
     EXPECT_TRUE(World->GetPackage()->IsDirty());
 
-    ASSERT_TRUE(Tool->RunUndo());
+    ASSERT_TRUE(Tool->Undo());
     EXPECT_TRUE(IsExternal());
     EXPECT_EQ(Marked(), TVector<FName>{ GuidOf(Moved) }) << "the edit made before the convert is still the only one owed";
     EXPECT_FALSE(World->GetPackage()->IsDirty());
@@ -600,5 +638,5 @@ TEST_F(ExternalEntityDirty, AnUnsavedWorldIgnoresTheConvert)
 
     UnsavedTool.ConvertEntityStorage();
     EXPECT_FALSE(ExternalEntities::IsEnabled(Unsaved->GetEntityRegistry()));
-    EXPECT_FALSE(UnsavedTool.RunUndo()) << "nothing was recorded to undo";
+    EXPECT_FALSE(UnsavedTool.Undo()) << "nothing was recorded to undo";
 }

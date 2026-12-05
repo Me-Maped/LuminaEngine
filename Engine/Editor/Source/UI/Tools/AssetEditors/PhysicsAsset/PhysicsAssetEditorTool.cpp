@@ -416,11 +416,10 @@ namespace Lumina
         Skeleton->ComputeBindPoseSkinningMatrices(MeshComponent.BoneTransforms);
         MeshComponent.bRenderBonesDirty = true;
 
-        STransformComponent& MeshTransform = World->GetComponent<STransformComponent>(MeshEntity);
         STransformComponent& EditorTransform = World->GetComponent<STransformComponent>(EditorEntity);
 
-        const FQuat LookAt = Math::FindLookAtRotation(MeshTransform.GetWorldLocation() + FVector3(0.0f, 0.85f, 0.0f), EditorTransform.GetLocalLocation());
-        EditorTransform.SetLocalRotation(LookAt);
+        const FQuat LookAt = Math::FindLookAtRotation(World->GetEntityTransform(MeshEntity).GetLocation() + FVector3(0.0f, 0.85f, 0.0f), EditorTransform.GetLocation());
+        EditorTransform.SetRotation(LookAt);
     }
 
     void FPhysicsAssetEditorTool::OnAssetDataChangedExternally()
@@ -525,7 +524,7 @@ namespace Lumina
         FMatrix4 EntityMatrix = FMatrix4(1.0f);
         if (MeshEntity != ECS::NullEntity)
         {
-            EntityMatrix = World->GetComponent<STransformComponent>(MeshEntity).GetWorldMatrix();
+            EntityMatrix = World->GetEntityTransform(MeshEntity).GetMatrix();
         }
 
         BoneWorldTransforms.SetNum(Resource->GetNumBones());
@@ -677,7 +676,7 @@ namespace Lumina
 
     float FPhysicsAssetEditorTool::GetPreviewScale()
     {
-        return MeshEntity != ECS::NullEntity ? World->GetComponent<STransformComponent>(MeshEntity).GetWorldMaxScaleCached() : 1.0f;
+        return MeshEntity != ECS::NullEntity ? World->GetEntityRegistry().Get<ECS::Read<SGlobalTransformComponent>>(MeshEntity).GetMaxScale() : 1.0f;
     }
 
     void FPhysicsAssetEditorTool::DrawConstraints()
@@ -1402,10 +1401,10 @@ namespace Lumina
 
         if (FloorBodyEntity != ECS::NullEntity)
         {
-            const STransformComponent& FloorTransform = World->GetComponent<STransformComponent>(FloorBodyEntity);
+            const STransformComponent& FloorTransform = World->GetComponent<ECS::Read<STransformComponent>>(FloorBodyEntity);
             if (const SBoxColliderComponent* FloorBox = World->TryGetComponent<SBoxColliderComponent>(FloorBodyEntity))
             {
-                World->GetDebugInterface()->DrawBox(FloorTransform.GetLocalLocation(), FloorBox->HalfExtent, FloorTransform.GetLocalRotation(),
+                World->GetDebugInterface()->DrawBox(FloorTransform.GetLocation(), FloorBox->HalfExtent, FloorTransform.GetRotation(),
                     FVector4(0.25f, 1.0f, 0.45f, 1.0f), 2.0f, false);
             }
 
@@ -1415,7 +1414,7 @@ namespace Lumina
             {
                 bFloorBodyReported = true;
                 LOG_INFO("PhysicsAsset sim: floor body {} created at {}, half extent {}", FloorBodyEntity.Value,
-                    FloorTransform.GetLocalLocation().y, World->GetComponent<SBoxColliderComponent>(FloorBodyEntity).HalfExtent.y);
+                    FloorTransform.GetLocation().y, World->GetComponent<SBoxColliderComponent>(FloorBodyEntity).HalfExtent.y);
             }
             else if (!bFloorBodyReported && SimulationFrames == 60)
             {
@@ -1434,7 +1433,7 @@ namespace Lumina
             return;
         }
 
-        const FMatrix4 EntityMatrix = World->GetComponent<STransformComponent>(MeshEntity).GetWorldMatrix();
+        const FMatrix4 EntityMatrix = World->GetEntityTransform(MeshEntity).GetMatrix();
 
         for (int32 i = 0; i < Resource->GetNumBones(); ++i)
         {
@@ -1471,7 +1470,7 @@ namespace Lumina
 
         // The visual floor plane carries no collider, so the ragdoll needs something to land on.
         FloorBodyEntity = World->ConstructEntity("Simulation Floor");
-        World->GetComponent<STransformComponent>(FloorBodyEntity).SetLocalLocation(FVector3(0.0f, -0.5f, 0.0f));
+        World->GetComponent<STransformComponent>(FloorBodyEntity).SetLocation(FVector3(0.0f, -0.5f, 0.0f));
 
         // The body is built from what the component holds at construction, so pass values in.
         SRigidBodyComponent BodyDesc;
@@ -1521,7 +1520,7 @@ namespace Lumina
                 MeshComponent.bRenderBonesDirty = true;
             }
 
-            World->GetComponent<STransformComponent>(MeshEntity).SetLocalLocation(FVector3(0.0f));
+            World->GetComponent<STransformComponent>(MeshEntity).SetLocation(FVector3(0.0f));
         }
 
         if (FloorBodyEntity != ECS::NullEntity)

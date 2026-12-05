@@ -116,8 +116,7 @@ namespace Lumina::Physics
 
         WorldId = b3CreateWorld(&Def);
 
-        LOG_DISPLAY("[Box3D] Scene created with {} solver worker(s), capacity {} bodies.",
-            TaskBridge.GetWorkerCount(), MaxBodies);
+        LOG_DISPLAY("[Box3D] Scene created with {} solver worker(s), capacity {} bodies.", TaskBridge.GetWorkerCount(), MaxBodies);
 
         static TAtomic<uint64> NextSceneIdentity{ 1 };
         SceneIdentity = NextSceneIdentity.fetch_add(1, std::memory_order_relaxed);
@@ -126,11 +125,6 @@ namespace Lumina::Physics
         BodyHandles.Reserve(MaxBodies);
 
         ApplyWorldSettings(InitSettings);
-
-        ECS::FRegistry& Registry = World->GetEntityRegistry();
-
-        ForEachColliderType([&]<typename TCollider>() { Registry.GetSignals<TCollider>().OnConstruct.template Connect<&ECS::FRegistry::GetOrEmplace<SRigidBodyComponent>>(); });
-        Registry.GetSignals<SVehicleComponent>().OnConstruct.Connect<&ECS::FRegistry::GetOrEmplace<SRigidBodyComponent>>();
     }
 
     FBox3DPhysicsScene::~FBox3DPhysicsScene()
@@ -138,11 +132,6 @@ namespace Lumina::Physics
         DestroyAllConstraints();
         DestroyAllStaticBodyGroups();
         DestroyAllCreatedBodies();
-
-        ECS::FRegistry& Registry = World->GetEntityRegistry();
-
-        ForEachColliderType([&]<typename TCollider>() { Registry.GetSignals<TCollider>().OnConstruct.template Disconnect<&ECS::FRegistry::GetOrEmplace<SRigidBodyComponent>>(); });
-        Registry.GetSignals<SVehicleComponent>().OnConstruct.Disconnect<&ECS::FRegistry::GetOrEmplace<SRigidBodyComponent>>();
 
         if (b3World_IsValid(WorldId))
         {

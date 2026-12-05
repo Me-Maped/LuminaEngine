@@ -11,6 +11,7 @@
 #include "World/Entity/Components/CameraComponent.h"
 #include "World/Entity/Components/PostProcessComponent.h"
 #include "World/Entity/Components/EntityTags.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -138,11 +139,11 @@ namespace Lumina
         }
 
         // Advances no clock, so calling it a second time inside one frame is free of side effects.
-        static void StampResolvedView(const SCameraGlobalState& CameraState, SCameraComponent& Camera, const STransformComponent& CameraTransform,
+        static void StampResolvedView(const SCameraGlobalState& CameraState, SCameraComponent& Camera, const FTransform& CameraWorld,
                                       FVector3& OutPosition, FQuat& OutRotation, float& OutFOV)
         {
-            OutPosition = CameraTransform.GetWorldLocation();
-            OutRotation = CameraTransform.GetWorldRotation();
+            OutPosition = CameraWorld.GetLocation();
+            OutRotation = CameraWorld.GetRotation();
             OutFOV      = Camera.FOV;
 
             const SCameraGlobalState::FBlendState& Blend = CameraState.Blend;
@@ -197,22 +198,17 @@ namespace Lumina
         SCameraGlobalState& CameraState = *GlobalState;
         const ECS::FEntity CameraEntity = CameraState.ActiveCameraEntity;
         SCameraComponent* CameraPtr = Cameras.TryGet<SCameraComponent>(CameraEntity);
-        const STransformComponent* CameraTransformPtr = Cameras.TryGet<STransformComponent>(CameraEntity);
-        if (CameraPtr == nullptr || CameraTransformPtr == nullptr)
+        if (CameraPtr == nullptr)
         {
             return;
         }
 
-        const STransformComponent& CameraTransform = *CameraTransformPtr;
-        (void)CameraTransform.GetWorldMatrix();
-
         SCameraComponent& Camera = *CameraPtr;
 
         // Live pose of the active camera; the blend (if any) eases toward this.
-        FVector3 TargetPosition;
-        FQuat TargetRotation;
-        TargetPosition = CameraTransform.GetWorldLocation();
-        TargetRotation = CameraTransform.GetWorldRotation();
+        const FTransform CameraWorld = ECS::Utils::ComputeWorldTransform(Cameras, CameraEntity);
+        const FVector3 TargetPosition = CameraWorld.GetLocation();
+        const FQuat TargetRotation = CameraWorld.GetRotation();
         const float TargetFOV           = Camera.FOV;
 
         const FVector3 CameraWorldPos = TargetPosition;
@@ -226,7 +222,7 @@ namespace Lumina
         static thread_local TVector<FMaterialVolumeRef> MaterialVolumes;
         MaterialVolumes.Reset();
 
-        Volumes.ForEach([&](const SPostProcessComponent& Volume, const STransformComponent& VolXform)
+        Volumes.ForEach([&](const SPostProcessComponent& Volume, const SGlobalTransformComponent& VolXform)
         {
             if (!Volume.bEnabled)
             {
@@ -243,8 +239,7 @@ namespace Lumina
             float Outside = 0.0f;
             if (!Volume.bInfiniteExtent)
             {
-                const FMatrix4 InvWorld = Math::Inverse(VolXform.GetWorldMatrix());
-                const FVector3 LocalCam = FVector3(InvWorld * FVector4(CameraWorldPos, 1.0f));
+                const FVector3 LocalCam = VolXform.InverseTransformPosition(CameraWorldPos);
                 const FVector3 D = Math::Abs(LocalCam) - Volume.BoxExtent;
                 Outside = Math::Max(D.x, Math::Max(D.y, D.z));
 
@@ -352,7 +347,7 @@ namespace Lumina
         FVector3 FinalPosition = TargetPosition;
         FQuat    FinalRotation = TargetRotation;
         float    FinalFOV      = TargetFOV;
-        StampResolvedView(CameraState, Camera, CameraTransform, FinalPosition, FinalRotation, FinalFOV);
+        StampResolvedView(CameraState, Camera, CameraWorld, FinalPosition, FinalRotation, FinalFOV);
 
         if (CameraState.OverlayFade > FinalPostProcess.FadeAmount)
         {
@@ -394,7 +389,7 @@ namespace Lumina
         FVector3 Position(0.0f);
         FQuat    Rotation;
         float    FOV = 0.0f;
-        CameraSystemInternal::StampResolvedView(CameraState, Camera, Registry.Get<ECS::Read<STransformComponent>>(CameraEntity), Position, Rotation, FOV);
+        CameraSystemInternal::StampResolvedView(CameraState, Camera, ECS::Utils::ComputeWorldTransform(Registry, CameraEntity), Position, Rotation, FOV);
 
         // Only refreshed once Update has published a view, so this never invents one before the first tick.
         FResolvedSceneView& Resolved = Registry.Ctx().Get<FResolvedSceneView>();

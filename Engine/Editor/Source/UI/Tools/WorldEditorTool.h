@@ -49,7 +49,11 @@ namespace Lumina
         void SetWorld(CWorld* InWorld) override;
         bool IsUnsavedDocument() override;
         TVector<FString> GetUnsavedItemLabels() override;
+        void DiscardUnsavedEdits() override;
         NODISCARD bool IsAssetEditorTool() const override;
+
+        // Shows NewWorld in place of the current one, whose unsaved edits are dropped since its teardown empties it.
+        void OpenWorld(CWorld* NewWorld);
         bool ShouldGenerateThumbnailOnSave() const override { return true; }
         FName GetToolName() const override;
         const char* GetTitlebarIcon() const override;
@@ -61,6 +65,7 @@ namespace Lumina
         void DrawViewModeExtraItems() override;
         bool IsViewportPlaying() const override;
         void PersistGizmoSettings() override;
+        void EndGizmoDrag() override;
         void DrawViewportToolbarPlayControls(float ButtonSize) override;
         void DrawViewportToolbarModeSelector(float ButtonSize) override;
 
@@ -72,8 +77,20 @@ namespace Lumina
         void BeginModeCreationTransaction() override { BeginCreationTransaction(); }
         void BeginModeObjectTransaction(CObject* Object, const FObjectSnapshotCommand::FSerializer& Serializer) override;
         void RunModeObjectTransaction(const char* Name, CObject* Object, const FObjectSnapshotCommand::FSerializer& Serializer, const TFunction<void()>& Edit) override { RunObjectTransacted(FName(Name), Object, Edit, Serializer); }
+        void RecordModeCommand(TUniquePtr<IUndoableCommand> Command) override
+        {
+            if (GetTransactionManager().IsRecording())
+            {
+                GetTransactionManager().Record(Move(Command));
+            }
+        }
         ECS::FEntity GetModeSelectionFocus() const override { return GetLastSelectedEntity(); }
         void SetModeSelection(ECS::FEntity Entity) override { SetSingleSelectedEntity(Entity); }
+
+        // Each viewport mode's display name in picker order, with the active one's index.
+        TVector<FString> GetModeNames(int32& OutActive) const;
+        // False when no viewport mode goes by that display name.
+        bool SetActiveModeByName(FStringView Name);
 
         void OnEntityDestroyed(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnEntityScriptChanged(ECS::FRegistry& Registry, ECS::FEntity Entity);
@@ -107,8 +124,8 @@ namespace Lumina
         NODISCARD int32 GetPIEPlayerCount() const { return PlaySettings.NumPlayers; }
         NODISCARD CWorld* GetPIESourceWorld() const { return ProxyWorld.Get(); }
 
-        // Player zero is the server when a server mode is chosen.
-        NODISCARD ENetMode ResolvePlayerNetMode(int32 PlayerIndex) const;
+        // A play world for PlayerIndex, where player zero hosts a listen server and clients target the chosen server.
+        CWorld* StartPlayerWorld(CWorld* Source, int32 PlayerIndex) const;
 
         void NotifyPlayInEditorStart();
         void NotifyPlayInEditorStop();
@@ -160,7 +177,7 @@ namespace Lumina
         // Undo is blocked during play, since its transactions target the editor's source world.
         bool AllowsUndoRedo() const override;
 
-        void OnSelectionChanged() override { bDetailsDirty = true; bSelectionTransformRefreshPending = true; }
+        void OnSelectionChanged() override { bDetailsDirty = true; }
         CPackage* GetScenePackage() const override;
         NODISCARD bool SupportsSceneFolders() const override { return true; }
         void DrawOutlinerWorldSelector() override;
@@ -222,7 +239,12 @@ namespace Lumina
         struct FPlayInEditorSettings
         {
             int32       NumPlayers = 1;
+
+            // Client runs a hidden dedicated server for its players unless they connect to an external one.
             ENetMode    NetMode = ENetMode::Standalone;
+            bool        bExternalServer = false;
+            char        ExternalHost[256] = "127.0.0.1";
+            int32       ExternalPort = 7777;
 
             // A separate game process reads assets off disk, so it opens the edited map only once saved.
             bool        bStandaloneCurrentMap = true;
@@ -245,6 +267,7 @@ namespace Lumina
         void EnterActiveMode();
 
         bool CanDuplicateEntity(ECS::FEntity Entity) const override;
+        bool CanDeleteEntity(ECS::FEntity Entity) const override;
         bool AllowCameraPreview() const override { return !bGameViewMode; }
         void PersistCameraPreviewScale() override;
 
@@ -271,7 +294,7 @@ namespace Lumina
         bool                                    bGamePreviewRunning = false;
         bool                                    bSimulatingWorld = false;
 
-        // Set by the raw event handler and consumed in Update, since stopping tears the play world down mid-dispatch otherwise.
+        // Set by Shift+Escape or the Escape action and consumed at the end of Update, since stopping tears the play world down mid-dispatch otherwise.
         bool                                    bStopPlayRequested = false;
 
         // An eject spawns a free-fly editor camera into the running play world, which possess reverses.

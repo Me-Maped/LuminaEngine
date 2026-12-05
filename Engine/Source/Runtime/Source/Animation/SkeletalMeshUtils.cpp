@@ -1,6 +1,7 @@
 ﻿#include "RuntimePCH.h"
 #include "SkeletalMeshUtils.h"
 
+#include "Animation/AnimGpuClip.h"
 #include "Animation/BindPose.h"
 
 #include <cfloat>
@@ -20,6 +21,7 @@
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Scene/RenderScene/SceneRenderTypes.h"
 #include "Renderer/SkeletonResource.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina::SkeletalUtils
 {
@@ -44,6 +46,12 @@ namespace Lumina::SkeletalUtils
         if (Skeleton == nullptr || !Skeleton->IsBoneIndexValid(BoneIndex))
         {
             return false;
+        }
+
+        if (Mesh.bGpuPose && Mesh.GpuSkeleton == Skeleton)
+        {
+            OutTransform = Anim::EvaluateWeightedBoneGlobal(*Mesh.GpuSkeleton, Mesh.GpuSamples, Mesh.GpuRootLockBone, BoneIndex);
+            return true;
         }
 
         const FMatrix4 BindGlobal = AnimPose::GetBindGlobalMatrix(Skeleton, BoneIndex);
@@ -126,11 +134,11 @@ namespace Lumina::SkeletalUtils
             return false;
         }
 
-        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<SSkeletalMeshComponent>(Entity))
+        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<ECS::Read<SSkeletalMeshComponent>>(Entity))
         {
             return GetSocketComponentTransform(*SkeletalMesh, SocketOrBone, OutTransform);
         }
-        if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<SStaticMeshComponent>(Entity))
+        if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<ECS::Read<SStaticMeshComponent>>(Entity))
         {
             return GetStaticSocketTransform(*StaticMesh, SocketOrBone, OutTransform);
         }
@@ -144,13 +152,13 @@ namespace Lumina::SkeletalUtils
             return false;
         }
 
-        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<SSkeletalMeshComponent>(Entity))
+        if (const SSkeletalMeshComponent* SkeletalMesh = Registry.TryGet<ECS::Read<SSkeletalMeshComponent>>(Entity))
         {
             int32 BoneIndex = Constants::kIndexNone;
             FMatrix4 SocketOffset;
             return ResolveSocket(*SkeletalMesh, SocketOrBone, BoneIndex, SocketOffset);
         }
-        if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<SStaticMeshComponent>(Entity))
+        if (const SStaticMeshComponent* StaticMesh = Registry.TryGet<ECS::Read<SStaticMeshComponent>>(Entity))
         {
             return StaticMesh->StaticMesh.IsValid() && StaticMesh->StaticMesh->FindSocket(SocketOrBone) != nullptr;
         }
@@ -165,13 +173,13 @@ namespace Lumina::SkeletalUtils
             return false;
         }
 
-        STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity);
+        const SGlobalTransformComponent* Transform = Registry.TryGet<ECS::Read<SGlobalTransformComponent>>(Entity);
         if (Transform == nullptr)
         {
             return false;
         }
 
-        OutTransform = Transform->GetWorldMatrix() * ComponentTransform;
+        OutTransform = ECS::Utils::ComputeWorldTransform(Registry, Entity).GetMatrix() * ComponentTransform;
         return true;
     }
 
@@ -182,8 +190,8 @@ namespace Lumina::SkeletalUtils
             return Constants::kIndexNone;
         }
 
-        const SSkeletalMeshComponent* Mesh = Registry.TryGet<SSkeletalMeshComponent>(Entity);
-        STransformComponent* Transform = Registry.TryGet<STransformComponent>(Entity);
+        const SSkeletalMeshComponent* Mesh = Registry.TryGet<ECS::Read<SSkeletalMeshComponent>>(Entity);
+        const SGlobalTransformComponent* Transform = Registry.TryGet<ECS::Read<SGlobalTransformComponent>>(Entity);
         if (Mesh == nullptr || Transform == nullptr)
         {
             return Constants::kIndexNone;
@@ -196,7 +204,7 @@ namespace Lumina::SkeletalUtils
         }
 
         // Compared in component space, one inverse instead of a matrix multiply per bone.
-        const FMatrix4 WorldToComponent = Math::Inverse(Transform->GetWorldMatrix());
+        const FMatrix4 WorldToComponent = Math::Inverse(ECS::Utils::ComputeWorldTransform(Registry, Entity).GetMatrix());
         const FVector3 LocalPoint = FVector3(WorldToComponent * FVector4(WorldPoint, 1.0f));
 
         const bool bLivePose = Mesh->BoneTransforms.Num() == Skeleton->GetNumBones();

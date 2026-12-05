@@ -16,6 +16,8 @@ public partial class CEntityScript
     private FEntity CachedEntity = FEntity.Null;
     private CWorld? CachedWorld;
     private TComponentRef<STransformComponent> CachedTransform;
+    private TComponentRef<STransformComponent> CachedReadTransform;
+    private TComponentRef<SGlobalTransformComponent> CachedGlobalTransform;
 
     public FEntity Entity
     {
@@ -101,6 +103,32 @@ public partial class CEntityScript
         }
     }
 
+    // Transform for a script that only reads it, so its entity is not counted as moved every frame.
+    public ref readonly STransformComponent ReadTransform
+    {
+        get
+        {
+            if (!CachedReadTransform.IsValid)
+            {
+                CachedReadTransform = World.TryReadComponentRef<STransformComponent>(Entity);
+            }
+            return ref CachedReadTransform.Read();
+        }
+    }
+
+    // Bevy's GlobalTransform, the world pose from the last propagation; World.GetEntityTransform is exact between propagations.
+    public ref readonly SGlobalTransformComponent GlobalTransform
+    {
+        get
+        {
+            if (!CachedGlobalTransform.IsValid)
+            {
+                CachedGlobalTransform = World.TryReadComponentRef<SGlobalTransformComponent>(Entity);
+            }
+            return ref CachedGlobalTransform.Read();
+        }
+    }
+
     // The world subsystem of type T, which is where shared gameplay state belongs.
     protected T? GetSubsystem<T>() where T : NativeObject => World.GetSubsystem<T>();
 
@@ -135,6 +163,8 @@ public partial class CEntityScript
         CachedEntity = FEntity.Null;
         CachedWorld = null;
         CachedTransform = default;
+        CachedReadTransform = default;
+        CachedGlobalTransform = default;
         ListenForInputBindings();
     }
 

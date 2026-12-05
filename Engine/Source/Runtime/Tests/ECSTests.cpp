@@ -4,25 +4,14 @@
 #include "Core/Serialization/MemoryArchiver.h"
 #include "Core/Versioning/CoreVersion.h"
 #include "World/Entity/EntityUtils.h"
-#include "World/Entity/Components/DirtyComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
-#include "World/Entity/Systems/MovedTransforms.h"
 #include "World/Scene/RenderScene/WorldRenderSettings.h"
 #include "World/World.h"
 #include "Core/Object/ObjectCore.h"
 #include "LogCountTestHelpers.h"
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
-
-namespace Lumina
-{
-    // Binds a member the way its system's schedule build would, without needing a reflected test system.
-    struct FMovedTransformsTestAccess
-    {
-        static void Bind(FMovedTransforms& Moved, CWorld& World) { FMovedTransforms::GetOps().Bind(&Moved, World); }
-        static bool IsBound(const FMovedTransforms& Moved) { return Moved.Registry != nullptr; }
-    };
-}
 
 namespace
 {
@@ -131,23 +120,19 @@ TEST(ECSTests, ComputeWorldTransform_GrandchildFollowsRootMoveWithoutWriting)
     auto B = Registry.Create();
     auto C = Registry.Create();
 
-    Registry.Emplace<STransformComponent>(A).LocalTransform.SetLocation(FVector3(10.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(B).LocalTransform.SetLocation(FVector3(5.f,  0.f, 0.f));
-    Registry.Emplace<STransformComponent>(C).LocalTransform.SetLocation(FVector3(2.f,  0.f, 0.f));
+    Registry.Emplace<STransformComponent>(A).Transform.SetLocation(FVector3(10.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(B).Transform.SetLocation(FVector3(5.f,  0.f, 0.f));
+    Registry.Emplace<STransformComponent>(C).Transform.SetLocation(FVector3(2.f,  0.f, 0.f));
 
     // AddToParent only links, while ReparentEntity would bake the zeroed world matrix in.
     Registry.AttachChild(B, A);
     Registry.AttachChild(C, B);
 
-    Registry.Emplace<FNeedsTransformUpdate>(A);
-    Registry.Emplace<FNeedsTransformUpdate>(B);
-    Registry.Emplace<FNeedsTransformUpdate>(C);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    ECS::Utils::PropagateTransforms(Registry);
 
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(C).WorldTransform.GetLocation().x, 17.f);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(C).Transform.GetLocation().x, 17.f);
 
-    Registry.Get<STransformComponent>(A).LocalTransform.SetLocation(FVector3(20.f, 0.f, 0.f));
-    Registry.EmplaceOrReplace<FNeedsTransformUpdate>(A);
+    Registry.Get<STransformComponent>(A).Transform.SetLocation(FVector3(20.f, 0.f, 0.f));
 
     // The compute must walk up to the dirty A rather than serving C's stale matrix.
     EXPECT_FLOAT_EQ(ECS::Utils::ComputeWorldTransform(Registry, A).GetLocation().x, 20.f);
@@ -155,30 +140,66 @@ TEST(ECSTests, ComputeWorldTransform_GrandchildFollowsRootMoveWithoutWriting)
     EXPECT_FLOAT_EQ(ECS::Utils::ComputeWorldTransform(Registry, C).GetLocation().x, 27.f);
 
     // Only a propagation writes, so the cached value still shows the last one.
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(C).WorldTransform.GetLocation().x, 17.f);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(C).Transform.GetLocation().x, 17.f);
 
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(C).WorldTransform.GetLocation().x, 27.f);
+    ECS::Utils::PropagateTransforms(Registry);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(C).Transform.GetLocation().x, 27.f);
 }
 
-TEST(ECSTests, ChildrenLinkedBeforeTheDirtyStateStillResolve)
+TEST(ECSTests, ChildrenLinkedBeforeTheFirstPropagationStillCompose)
 {
     ECS::FRegistry Registry{};
 
     auto A = Registry.Create();
     auto B = Registry.Create();
-    Registry.Emplace<STransformComponent>(A).LocalTransform.SetLocation(FVector3(10.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(B).LocalTransform.SetLocation(FVector3(5.f,  0.f, 0.f));
+    Registry.Emplace<STransformComponent>(A).Transform.SetLocation(FVector3(10.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(B).Transform.SetLocation(FVector3(5.f,  0.f, 0.f));
 
-    // A level load links its children this way, before anything has created the transform dirty state.
+    // A level load links its children this way, before anything created the propagation state.
     Registry.AttachChild(B, A);
+    ECS::Utils::PropagateTransforms(Registry);
 
-    // Two resolves, since the first clears the dirty flag and a child it missed would then never resolve.
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(B).WorldTransform.GetLocation().x, 15.f);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(B).Transform.GetLocation().x, 15.f);
     EXPECT_FLOAT_EQ(ECS::Utils::ComputeWorldTransform(Registry, B).GetLocation().x, 15.f);
+}
+
+TEST(ECSTests, ReparentKeepingWorldLandsUnderTheParent)
+{
+    ECS::FRegistry Registry{};
+
+    // Both start as propagated roots, the way a script spawns them before parenting.
+    auto Parent = Registry.Create();
+    auto Child  = Registry.Create();
+    Registry.Emplace<STransformComponent>(Parent).Transform.SetLocation(FVector3(0.f, 300.f, 0.f));
+    Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(0.35f, 300.9f, 0.15f));
+    ECS::Utils::PropagateTransforms(Registry);
+
+    ECS::Utils::ReparentEntity(Registry, Child, Parent, /*bPreserveWorld*/ true);
+    ECS::Utils::PropagateTransforms(Registry);
+
+    const STransformComponent& ChildTransform = Registry.Get<ECS::Read<STransformComponent>>(Child);
+    EXPECT_NEAR(ChildTransform.Transform.GetLocation().y, 0.9f, 1e-3f);
+    EXPECT_NEAR(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Child).GetLocation().y, 300.9f, 1e-3f);
+}
+
+TEST(ECSTests, ReparentInASwappedInRegistryStillComposesWithTheParent)
+{
+    // A loaded level or a play world is built in one registry and swapped into the world's.
+    ECS::FRegistry Loaded{};
+    ECS::Utils::PropagateTransforms(Loaded);
+    ECS::FRegistry Registry{};
+    Registry.Swap(Loaded);
+
+    auto Parent = Registry.Create();
+    auto Child  = Registry.Create();
+    Registry.Emplace<STransformComponent>(Parent).Transform.SetLocation(FVector3(0.f, 300.f, 0.f));
+    Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(0.35f, 300.9f, 0.15f));
+    ECS::Utils::PropagateTransforms(Registry);
+
+    ECS::Utils::ReparentEntity(Registry, Child, Parent, /*bPreserveWorld*/ true);
+    ECS::Utils::PropagateTransforms(Registry);
+
+    EXPECT_NEAR(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Child).GetLocation().y, 300.9f, 1e-3f);
 }
 
 TEST(ECSTests, ComputeWorldTransform_SiblingOfAMovedChainIsCurrent)
@@ -190,32 +211,27 @@ TEST(ECSTests, ComputeWorldTransform_SiblingOfAMovedChainIsCurrent)
     auto C = Registry.Create();
     auto D = Registry.Create();
 
-    Registry.Emplace<STransformComponent>(A).LocalTransform.SetLocation(FVector3(10.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(B).LocalTransform.SetLocation(FVector3(5.f,  0.f, 0.f));
-    Registry.Emplace<STransformComponent>(C).LocalTransform.SetLocation(FVector3(2.f,  0.f, 0.f));
-    Registry.Emplace<STransformComponent>(D).LocalTransform.SetLocation(FVector3(0.f,  3.f, 0.f));
+    Registry.Emplace<STransformComponent>(A).Transform.SetLocation(FVector3(10.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(B).Transform.SetLocation(FVector3(5.f,  0.f, 0.f));
+    Registry.Emplace<STransformComponent>(C).Transform.SetLocation(FVector3(2.f,  0.f, 0.f));
+    Registry.Emplace<STransformComponent>(D).Transform.SetLocation(FVector3(0.f,  3.f, 0.f));
 
     Registry.AttachChild(B, A);
     Registry.AttachChild(C, B);
     Registry.AttachChild(D, A);
 
-    Registry.Emplace<FNeedsTransformUpdate>(A);
-    Registry.Emplace<FNeedsTransformUpdate>(B);
-    Registry.Emplace<FNeedsTransformUpdate>(C);
-    Registry.Emplace<FNeedsTransformUpdate>(D);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    ECS::Utils::PropagateTransforms(Registry);
 
-    Registry.Get<STransformComponent>(A).LocalTransform.SetLocation(FVector3(20.f, 0.f, 0.f));
-    Registry.EmplaceOrReplace<FNeedsTransformUpdate>(A);
+    Registry.Get<STransformComponent>(A).Transform.SetLocation(FVector3(20.f, 0.f, 0.f));
 
-    // D is not dirty itself, but its parent is, so its computed world must include the move.
+    // D never moved itself, but its parent did, so its computed world must include the move.
     const FTransform WorldD = ECS::Utils::ComputeWorldTransform(Registry, D);
     EXPECT_FLOAT_EQ(WorldD.GetLocation().x, 20.f);
     EXPECT_FLOAT_EQ(WorldD.GetLocation().y, 3.f);
 
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(D).WorldTransform.GetLocation().x, WorldD.GetLocation().x);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(D).WorldTransform.GetLocation().y, WorldD.GetLocation().y);
+    ECS::Utils::PropagateTransforms(Registry);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(D).Transform.GetLocation().x, WorldD.GetLocation().x);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(D).Transform.GetLocation().y, WorldD.GetLocation().y);
 }
 
 TEST(ECSTests, ComputeWorldTransform_MatchesThePropagationAcrossADeepRotatedChain)
@@ -230,19 +246,17 @@ TEST(ECSTests, ComputeWorldTransform_MatchesThePropagationAcrossADeepRotatedChai
         FTransform Local;
         Local.SetLocation(FVector3(1.0f, 0.5f * (float)i, 0.0f));
         Local.SetRotation(FQuat(Math::Radians(FVector3(0.0f, 15.0f, 0.0f))));
-        Registry.Emplace<STransformComponent>(E).LocalTransform = Local;
+        Registry.Emplace<STransformComponent>(E).Transform = Local;
         if (!Chain.IsEmpty())
         {
             Registry.AttachChild(E, Chain.Last());
         }
-        Registry.Emplace<FNeedsTransformUpdate>(E);
         Chain.Add(E);
     }
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    ECS::Utils::PropagateTransforms(Registry);
 
     // A move halfway down leaves everything above it clean, which is the base the compute must start from.
-    Registry.Get<STransformComponent>(Chain[Depth / 2]).LocalTransform.SetLocation(FVector3(3.0f, -2.0f, 1.0f));
-    Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Chain[Depth / 2]);
+    Registry.Get<STransformComponent>(Chain[Depth / 2]).Transform.SetLocation(FVector3(3.0f, -2.0f, 1.0f));
 
     TVector<FVector3> Computed;
     for (ECS::FEntity E : Chain)
@@ -250,10 +264,10 @@ TEST(ECSTests, ComputeWorldTransform_MatchesThePropagationAcrossADeepRotatedChai
         Computed.Add(ECS::Utils::ComputeWorldTransform(Registry, E).GetLocation());
     }
 
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    ECS::Utils::PropagateTransforms(Registry);
     for (int32 i = 0; i < Depth; ++i)
     {
-        const FVector3 Resolved = Registry.Get<STransformComponent>(Chain[i]).WorldTransform.GetLocation();
+        const FVector3 Resolved = Registry.Get<ECS::Read<SGlobalTransformComponent>>(Chain[i]).Transform.GetLocation();
         EXPECT_NEAR(Computed[i].x, Resolved.x, 1e-4f) << "level " << i;
         EXPECT_NEAR(Computed[i].y, Resolved.y, 1e-4f) << "level " << i;
         EXPECT_NEAR(Computed[i].z, Resolved.z, 1e-4f) << "level " << i;
@@ -281,31 +295,22 @@ TEST(ECSTests, Parent_Unparent)
     EXPECT_EQ(ParentNode.First, ECS::FEntity{ECS::NullEntity});
 }
 
-// After a clean phase the on_construct hook must re-arm bAnyDirty for the lazy read.
-TEST(ECSTests, LazyResolve_AfterCleanPhase_SeesUpdatedWorld)
+// A parent moved since the last propagation reaches its child's exact read, though the child itself never changed.
+TEST(ECSTests, AnExactReadSeesAParentMovedSinceThePropagation)
 {
     ECS::FRegistry Registry{};
 
     ECS::FEntity Parent = Registry.Create();
     ECS::FEntity Child  = Registry.Create();
-    Registry.Emplace<STransformComponent>(Parent).LocalTransform.SetLocation(FVector3(10.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(Child).LocalTransform.SetLocation(FVector3(5.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(Parent).Transform.SetLocation(FVector3(10.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(5.f, 0.f, 0.f));
     Registry.AttachChild(Child, Parent);
 
-    Registry.Get<STransformComponent>(Parent).Bind(Registry, Parent);
-    Registry.Get<STransformComponent>(Child).Bind(Registry, Child);
+    ECS::Utils::PropagateTransforms(Registry);
+    EXPECT_FLOAT_EQ(ECS::Utils::ComputeWorldTransform(Registry, Child).GetLocation().x, 15.f);
 
-    // Clean phase resolves everything, arming the lock-free fast path.
-    Registry.Emplace<FNeedsTransformUpdate>(Parent);
-    Registry.Emplace<FNeedsTransformUpdate>(Child);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(Child).GetWorldLocation().x, 15.f);
-
-    // Gameplay move through the normal setter -> MarkTransformDirty -> hook re-arms bAnyDirty.
-    Registry.Get<STransformComponent>(Parent).SetLocalLocation(FVector3(20.f, 0.f, 0.f));
-
-    // The child isn't dirty itself; the read must still walk up, see the dirty parent, and resolve.
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(Child).GetWorldLocation().x, 25.f);
+    Registry.Get<STransformComponent>(Parent).SetLocation(FVector3(20.f, 0.f, 0.f));
+    EXPECT_FLOAT_EQ(ECS::Utils::ComputeWorldTransform(Registry, Child).GetLocation().x, 25.f);
 }
 
 // The toggles save with the world's entities, and the debug views and game view override do not.
@@ -547,7 +552,7 @@ TEST(ECSTests, Hierarchy_DestroyOrphansChildrenUnlessCascading)
     }
 }
 
-TEST(ECSTests, Resolve_DirtyChildUnderDirtyParentComposesWithTheNewParent)
+TEST(ECSTests, PropagationComposesAMovedChildWithItsMovedRoot)
 {
     ECS::FRegistry Registry{};
 
@@ -555,25 +560,22 @@ TEST(ECSTests, Resolve_DirtyChildUnderDirtyParentComposesWithTheNewParent)
     const ECS::FEntity Child = Registry.Create();
     const ECS::FEntity Grandchild = Registry.Create();
     Registry.Emplace<STransformComponent>(Root);
-    Registry.Emplace<STransformComponent>(Child).LocalTransform.SetLocation(FVector3(1.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(Grandchild).LocalTransform.SetLocation(FVector3(1.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(Child).Transform.SetLocation(FVector3(1.f, 0.f, 0.f));
+    Registry.Emplace<STransformComponent>(Grandchild).Transform.SetLocation(FVector3(1.f, 0.f, 0.f));
     Registry.AttachChild(Child, Root);
     Registry.AttachChild(Grandchild, Child);
 
-    Registry.Emplace<FNeedsTransformUpdate>(Root);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(Grandchild).WorldTransform.GetLocation().x, 2.f);
+    ECS::Utils::PropagateTransforms(Registry);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Grandchild).Transform.GetLocation().x, 2.f);
 
     // Both ends move, and the grandchild must compose with the root's new world rather than its cached one.
-    Registry.Get<STransformComponent>(Grandchild).LocalTransform.SetLocation(FVector3(3.f, 0.f, 0.f));
-    Registry.Emplace<FNeedsTransformUpdate>(Grandchild);
-    Registry.Get<STransformComponent>(Root).LocalTransform.SetLocation(FVector3(100.f, 0.f, 0.f));
-    Registry.Emplace<FNeedsTransformUpdate>(Root);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    Registry.Get<STransformComponent>(Grandchild).Transform.SetLocation(FVector3(3.f, 0.f, 0.f));
+    Registry.Get<STransformComponent>(Root).Transform.SetLocation(FVector3(100.f, 0.f, 0.f));
+    ECS::Utils::PropagateTransforms(Registry);
 
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(Child).WorldTransform.GetLocation().x, 101.f);
-    EXPECT_FLOAT_EQ(Registry.Get<STransformComponent>(Grandchild).WorldTransform.GetLocation().x, 104.f);
-    EXPECT_FALSE(Registry.Get<STransformComponent>(Grandchild).bWorldDirty);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Child).Transform.GetLocation().x, 101.f);
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Grandchild).Transform.GetLocation().x, 104.f);
+    EXPECT_FALSE(ECS::Utils::HasUnpropagatedTransforms(Registry));
 }
 
 TEST(ECSTests, Hierarchy_SurvivesASaveAndLoad)
@@ -610,7 +612,7 @@ TEST(ECSTests, Hierarchy_SurvivesASaveAndLoad)
     EXPECT_EQ(Hierarchy.GetChildCount(Root), 2u);
     EXPECT_EQ(Hierarchy.GetFirstChild(Root), B) << "sibling order is part of the saved links";
     EXPECT_EQ(Hierarchy.GetNextSibling(B), A);
-    EXPECT_FALSE(ECS::Utils::IsEntityTransformFlat(Loaded, Leaf));
+    EXPECT_TRUE(Hierarchy.IsLinked(Leaf));
 
     Hierarchy.EnsureOrder();
     EXPECT_EQ(Hierarchy.GetSubtreeSizes()[Hierarchy.GetSlot(Root)], 4u);
@@ -694,141 +696,90 @@ TEST(ECSTests, MaxLiveIndexSkipsTombstones)
     EXPECT_EQ(Pool->MaxLiveIndex(), 0u);
 }
 
-// A filtered consumer hears only about the entities it marked, while an unfiltered one still hears about every move.
-TEST(ECSTests, FilteredMovedConsumerSeesOnlyItsEntities)
+// Each reader keeps its own cursor, as a Bevy system keeps its last run, so two readers both see one move and neither sees it twice.
+TEST(ECSTests, ChangedTransformsAreReadAgainstEachReadersOwnCursor)
 {
     ECS::FRegistry Registry{};
-    const uint32 Everything = ECS::Utils::AddMovedTransformConsumer(Registry);
-    const uint32 Filtered   = ECS::Utils::AddMovedTransformConsumer(Registry, true);
+    const ECS::FEntity Moved = Registry.Create();
+    const ECS::FEntity Still = Registry.Create();
+    Registry.Emplace<STransformComponent>(Moved);
+    Registry.Emplace<STransformComponent>(Still);
 
-    const ECS::FEntity Watched = Registry.Create();
-    const ECS::FEntity Ignored = Registry.Create();
-    Registry.Emplace<STransformComponent>(Watched).LocalTransform.SetLocation(FVector3(1.f, 0.f, 0.f));
-    Registry.Emplace<STransformComponent>(Ignored).LocalTransform.SetLocation(FVector3(2.f, 0.f, 0.f));
-    ECS::Utils::SetMovedTransformInterest(Registry, Filtered, Watched, true);
+    ECS::FChangeCursor Renderer;
+    ECS::FChangeCursor Physics;
+    const ECS::FSparseSet& Pool = *Registry.FindStorage(ECS::GetComponentTypeID<STransformComponent>());
+    TVector<ECS::FEntity> Seen;
+    Pool.CollectChangedSince(Renderer.Advance(), Seen);
+    Pool.CollectChangedSince(Physics.Advance(), Seen);
 
-    Registry.Emplace<FNeedsTransformUpdate>(Watched);
-    Registry.Emplace<FNeedsTransformUpdate>(Ignored);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    Registry.Get<STransformComponent>(Moved).SetLocation(FVector3(1.0f, 0.0f, 0.0f));
 
-    TVector<ECS::FEntity> All;
-    TVector<ECS::FEntity> Some;
-    ECS::Utils::DrainMovedTransforms(Registry, Everything, All);
-    ECS::Utils::DrainMovedTransforms(Registry, Filtered, Some);
-    EXPECT_TRUE(Algo::Contains(All, Watched));
-    EXPECT_TRUE(Algo::Contains(All, Ignored));
-    ASSERT_EQ(Some.Num(), 1);
-    EXPECT_EQ(Some[0], Watched);
+    Pool.CollectChangedSince(Renderer.Advance(), Seen);
+    ASSERT_EQ(Seen.Num(), 1);
+    EXPECT_EQ(Seen[0], Moved);
+    Pool.CollectChangedSince(Renderer.Advance(), Seen);
+    EXPECT_TRUE(Seen.IsEmpty()) << "a reader never sees a stamp twice";
 
-    // Dropping interest stops the next move from reaching it.
-    ECS::Utils::SetMovedTransformInterest(Registry, Filtered, Watched, false);
-    Registry.Get<STransformComponent>(Watched).LocalTransform.SetLocation(FVector3(3.f, 0.f, 0.f));
-    Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Watched);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
-    Some.Reset();
-    ECS::Utils::DrainMovedTransforms(Registry, Filtered, Some);
-    EXPECT_TRUE(Some.IsEmpty());
+    Pool.CollectChangedSince(Physics.Advance(), Seen);
+    ASSERT_EQ(Seen.Num(), 1) << "another reader still sees it once";
+    EXPECT_EQ(Seen[0], Moved);
 }
 
-TEST(ECSTests, MovedTransformsPastTheConsumerCapWarnOnceAndStayInert)
+// Const access never stamps, mutable access always does, the split Bevy draws between &T and Mut<T>.
+TEST(ECSTests, OnlyMutableTransformAccessCountsAsAChange)
 {
-    RegisterPendingTypes();
-    TStrongObjectPtr<CWorld> World(NewObject<CWorld>(nullptr, NAME_None, FGuid::New(), OF_Transient));
-    ECS::FRegistry& Registry = World->GetEntityRegistry();
-    constexpr uint32 Cap = ECS::Utils::kMaxMovedTransformConsumers;
-    auto CountFullWarnings = [] { return CountLoggedMessages(ELogLevel::Warn, "All 4 moved-transform consumer slots are taken"); };
-
-    Logging::Flush();
-    Logging::ClearLogQueue();
-    FMovedTransforms Moved[Cap + 2];
-    for (uint32 Index = 0; Index < Cap; ++Index)
-    {
-        FMovedTransformsTestAccess::Bind(Moved[Index], *World);
-        ASSERT_TRUE(FMovedTransformsTestAccess::IsBound(Moved[Index]));
-    }
-    EXPECT_EQ(CountFullWarnings(), 0) << "taking the last free slot refuses nobody";
-
-    FMovedTransforms& Refused = Moved[Cap];
-    FMovedTransformsTestAccess::Bind(Refused, *World);
-    FMovedTransformsTestAccess::Bind(Moved[Cap + 1], *World);
-    EXPECT_FALSE(FMovedTransformsTestAccess::IsBound(Refused));
-    EXPECT_FALSE(FMovedTransformsTestAccess::IsBound(Moved[Cap + 1]));
-    EXPECT_EQ(CountFullWarnings(), 1) << "the first refusal warns and later ones in the same registry stay quiet";
-
+    ECS::FRegistry Registry{};
     const ECS::FEntity Entity = Registry.Create();
-    Registry.Emplace<STransformComponent>(Entity).LocalTransform.SetLocation(FVector3(1.f, 0.f, 0.f));
-    Refused.Watch(Entity, true);
-    Registry.Emplace<FNeedsTransformUpdate>(Entity);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    Registry.Emplace<STransformComponent>(Entity);
 
-    TVector<ECS::FEntity> Out;
-    EXPECT_FALSE(Refused.Drain(Out));
-    EXPECT_TRUE(Out.IsEmpty());
-    EXPECT_TRUE(Moved[0].Drain(Out)) << "the bound consumers still hear the move";
-    EXPECT_TRUE(Algo::Contains(Out, Entity));
+    ECS::FChangeCursor Cursor;
+    const ECS::FSparseSet& Pool = *Registry.FindStorage(ECS::GetComponentTypeID<STransformComponent>());
+    TVector<ECS::FEntity> Seen;
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
+
+    (void)Registry.Get<ECS::Read<SGlobalTransformComponent>>(Entity).GetLocation();
+    (void)Registry.GetStorage<STransformComponent>().Read(Entity).GetLocation();
+    (void)std::as_const(Registry).Get<STransformComponent>(Entity).GetLocation();
+    Registry.View<ECS::Read<STransformComponent>>().ForEach([](ECS::FEntity, const STransformComponent&) {});
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
+    EXPECT_TRUE(Seen.IsEmpty());
+
+    Registry.Get<STransformComponent>(Entity).SetLocation(FVector3(2.0f, 0.0f, 0.0f));
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
+    EXPECT_EQ(Seen.Num(), 1);
 }
 
-// A writer on the gate is offered every flat move, repeats included, and a move it takes skips only its own consumer's list.
-TEST(ECSTests, FlatMoveWriterTakesMovesForItsConsumer)
+// The propagation writes like Bevy's set_if_neq, and SetEntityLocalTransformIfChanged gives gameplay the same, so re-asserting a pose stamps nothing.
+TEST(ECSTests, PropagationStampsOnlyTheWorldTransformsThatChanged)
 {
     ECS::FRegistry Registry{};
-    const uint32 Written = ECS::Utils::AddMovedTransformConsumer(Registry);
-    const uint32 Other   = ECS::Utils::AddMovedTransformConsumer(Registry);
+    const ECS::FEntity Root = Registry.Create();
+    const ECS::FEntity Child = Registry.Create();
+    Registry.Emplace<STransformComponent>(Root);
+    Registry.Emplace<STransformComponent>(Child);
+    Registry.AttachChild(Child, Root);
+    ECS::Utils::PropagateTransforms(Registry);
 
-    const ECS::FEntity Taken   = Registry.Create();
-    const ECS::FEntity Refused = Registry.Create();
-    // A world binds each transform as it is made, which a bare registry leaves to the caller.
-    Registry.Emplace<STransformComponent>(Taken).Bind(Registry, Taken);
-    Registry.Emplace<STransformComponent>(Refused).Bind(Registry, Refused);
-    ECS::Utils::ResolveAllDirtyTransforms(Registry);
+    ECS::FChangeCursor Cursor;
+    const ECS::FSparseSet& Pool = *Registry.FindStorage(ECS::GetComponentTypeID<SGlobalTransformComponent>());
+    const ECS::FSparseSet& Locals = *Registry.FindStorage(ECS::GetComponentTypeID<STransformComponent>());
+    TVector<ECS::FEntity> Seen;
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
 
-    TVector<ECS::FEntity> Settled;
-    ECS::Utils::DrainMovedTransforms(Registry, Written, Settled);
-    ECS::Utils::DrainMovedTransforms(Registry, Other, Settled);
+    // The child never moved itself, so its local stays unstamped and only the propagation stamps its global transform.
+    const uint32 BeforeMove = ECS::FSparseSet::GetChangeTick();
+    Registry.Get<STransformComponent>(Root).SetLocation(FVector3(5.0f, 0.0f, 0.0f));
+    ECS::Utils::PropagateTransforms(Registry);
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
+    EXPECT_TRUE(Algo::Contains(Seen, Root));
+    EXPECT_TRUE(Algo::Contains(Seen, Child));
+    EXPECT_FALSE(Locals.HasChangedSince(Child, BeforeMove));
+    EXPECT_FLOAT_EQ(Registry.Get<ECS::Read<SGlobalTransformComponent>>(Child).GetLocation().x, 5.0f);
 
-    struct FSeen
-    {
-        TVector<ECS::FEntity> Moves;
-        ECS::FEntity          Refuse = ECS::NullEntity;
-        FVector3              Last = FVector3(0.0f);
-    } Seen;
-    Seen.Refuse = Refused;
-
-    ECS::Utils::FFlatMoveWriter Writer;
-    Writer.Write = [](void* Context, ECS::FEntity Entity, const FTransform& World)
-    {
-        FSeen& State = *static_cast<FSeen*>(Context);
-        State.Moves.Add(Entity);
-        State.Last = World.GetLocation();
-        return Entity != State.Refuse;
-    };
-    Writer.Context  = &Seen;
-    Writer.Consumer = Written;
-    ASSERT_TRUE(ECS::Utils::SetFlatMoveWriter(Registry, &Writer));
-
-    ECS::Utils::FFlatMoveWriter Rival = Writer;
-    EXPECT_FALSE(ECS::Utils::SetFlatMoveWriter(Registry, &Rival));
-
-    Registry.Get<STransformComponent>(Taken).SetLocalLocation(FVector3(1.0f, 0.0f, 0.0f));
-    Registry.Get<STransformComponent>(Taken).SetLocalLocation(FVector3(2.0f, 0.0f, 0.0f));
-    Registry.Get<STransformComponent>(Refused).SetLocalLocation(FVector3(3.0f, 0.0f, 0.0f));
-    EXPECT_EQ(Seen.Moves.Num(), 3);
-    EXPECT_TRUE(Seen.Last == FVector3(3.0f, 0.0f, 0.0f));
-
-    TVector<ECS::FEntity> WrittenMoves;
-    TVector<ECS::FEntity> OtherMoves;
-    ECS::Utils::DrainMovedTransforms(Registry, Written, WrittenMoves);
-    ECS::Utils::DrainMovedTransforms(Registry, Other, OtherMoves);
-    EXPECT_FALSE(Algo::Contains(WrittenMoves, Taken));
-    EXPECT_TRUE(Algo::Contains(WrittenMoves, Refused));
-    EXPECT_TRUE(Algo::Contains(OtherMoves, Taken));
-    EXPECT_TRUE(Algo::Contains(OtherMoves, Refused));
-
-    // Cleared, the next move reaches the consumer's list again.
-    ECS::Utils::ClearFlatMoveWriter(Registry, &Writer);
-    Registry.Get<STransformComponent>(Taken).SetLocalLocation(FVector3(4.0f, 0.0f, 0.0f));
-    WrittenMoves.Reset();
-    ECS::Utils::DrainMovedTransforms(Registry, Written, WrittenMoves);
-    EXPECT_TRUE(Algo::Contains(WrittenMoves, Taken));
-    EXPECT_EQ(Seen.Moves.Num(), 3);
+    ECS::Utils::PropagateTransforms(Registry);
+    EXPECT_FALSE(ECS::Utils::SetEntityLocalTransformIfChanged(Registry, Root, Registry.Get<ECS::Read<STransformComponent>>(Root).Transform));
+    ECS::Utils::PropagateTransforms(Registry);
+    Pool.CollectChangedSince(Cursor.Advance(), Seen);
+    EXPECT_TRUE(Seen.IsEmpty());
+    EXPECT_FALSE(ECS::Utils::HasUnpropagatedTransforms(Registry));
 }

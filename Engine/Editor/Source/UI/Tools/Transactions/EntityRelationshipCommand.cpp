@@ -111,12 +111,6 @@ namespace Lumina
             {
                 Links.Links.Emplace(Entity, In[i].Parent, In[i].SiblingIndex);
             }
-
-            // The parent chain moved, so every restored entity owes a world-matrix recompute.
-            if (Registry.HasAll<STransformComponent>(Entity))
-            {
-                Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
-            }
         }
         Links.Apply(Registry);
     }

@@ -2,7 +2,6 @@
 #include "PersistentEntities.h"
 
 #include "Assets/AssetTypes/Prefabs/Prefab.h"
-#include "Components/DirtyComponent.h"
 #include "Components/PersistentComponent.h"
 #include "Components/TagComponent.h"
 #include "Components/TransformComponent.h"
@@ -13,6 +12,7 @@
 #include "UI/UIScript.h"
 #include "World/World.h"
 #include "World/WorldContext.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -57,11 +57,11 @@ namespace Lumina
         {
             if (Registry.Get<SPersistentComponent>(Arrival).bTakePlacement)
             {
-                const STransformComponent* PlacedTransform = Registry.TryGet<STransformComponent>(Placed);
+                const STransformComponent* PlacedTransform = Registry.TryGet<ECS::Read<STransformComponent>>(Placed);
                 STransformComponent* ArrivalTransform = Registry.TryGet<STransformComponent>(Arrival);
                 if (PlacedTransform != nullptr && ArrivalTransform != nullptr)
                 {
-                    ArrivalTransform->SetLocalTransform(PlacedTransform->LocalTransform);
+                    ArrivalTransform->SetTransform(PlacedTransform->Transform);
                 }
                 ECS::Utils::ReparentEntity(Registry, Arrival, Registry.GetHierarchy().GetParent(Placed), /*bPreserveWorld*/ false);
             }
@@ -163,7 +163,6 @@ namespace Lumina
         for (const auto& [Staged, Entity] : Arrived)
         {
             ArrivedSet.Add(Entity);
-            Registry.EmplaceOrReplace<FNeedsTransformUpdate>(Entity);
         }
 
         for (FCarriedScript& Carried : Scripts)

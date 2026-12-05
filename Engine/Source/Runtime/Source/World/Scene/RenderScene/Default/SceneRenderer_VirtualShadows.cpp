@@ -189,8 +189,12 @@ namespace Lumina
         Res.bComputeRasterActive   = Res.ComputeRasterDemand >= kMinComputeRasterMeshlets;
         OutList    = { Res.ComputeRasterList, 2u * VSM_COMPUTE_RASTER_CAPACITY };
         OutList.Count = Res.bComputeRasterActive ? OutList.Count : 0u;
-        OutCursors.Address = Res.Counters.Gpu + kComputeRasterCount * sizeof(uint32);
-        OutCursors.Count   = 2u;
+        OutCursors    = GetVirtualShadowComputeCursors();
+    }
+
+    RHI::TGPUSpan<uint32> FDefaultSceneRenderer::GetVirtualShadowComputeCursors() const
+    {
+        return RHI::TGPUSpan<uint32>::FromAddress(VirtualShadowResources.Counters.Gpu + SceneRendererVirtualShadowInternal::kComputeRasterCount * sizeof(uint32), 2u);
     }
 
     void FDefaultSceneRenderer::PrepareComputeRaster(RHI::FCmdListH CL)
@@ -226,7 +230,7 @@ namespace Lumina
         // Wireframe draws edges the compute raster never produces, and a device without 64-bit buffer atomics cannot keep depth and ID together.
         const CRendererSettings* Settings = GetDefault<CRendererSettings>();
         const FSceneImage& VisRT = GetNamedImage(ENamedImage::VisBuffer);
-        if (Settings == nullptr || !Settings->bVisBufferComputeRaster || !RHI::SupportsBufferInt64Atomics() || FrameSettings.bWireframe
+        if (Settings == nullptr || !Settings->bVisBufferComputeRaster || !RHI::GetDeviceCaps().bBufferInt64Atomics || FrameSettings.bWireframe
             || !VisRT.IsValid() || Frame.Views.CullViews.IsEmpty())
         {
             return;
@@ -315,20 +319,25 @@ namespace Lumina
             ComputeToCompute(CL);
         };
 
-        if (Res.bNeedsTable)
         {
-            Run(kModeInitialize, Math::Max(kTotalPages, PoolPages));
-            Res.bNeedsTable = false;
+            SCENE_GPU_SCOPE(CL, "Reset Pages");
+            if (Res.bNeedsTable)
+            {
+                Run(kModeInitialize, Math::Max(kTotalPages, PoolPages));
+                Res.bNeedsTable = false;
+            }
+            Run(kModeReset, 1u);
         }
-        Run(kModeReset, 1u);
 
         if (!Virtual.InvalidSpheres.IsEmpty())
         {
+            SCENE_GPU_SCOPE(CL, "Invalidate Pages");
             PC.Spheres = RHI::CopyTransientArray(Virtual.InvalidSpheres.GetData(), Virtual.InvalidSpheres.Num());
             Run(kModeInvalidate, (uint32)Virtual.InvalidSpheres.Num() * VSM_MAX_LEVELS);
         }
 
         {
+            SCENE_GPU_SCOPE(CL, "Mark Requested Pages");
             const FSceneImage& Depth = GetNamedImage(ENamedImage::DepthAttachment);
             FMarkPC Mark;
             Mark.Pages        = PC.Pages;
@@ -342,19 +351,27 @@ namespace Lumina
             ComputeToCompute(CL);
         }
 
-        Run(kModeCount, kTotalPages);
-        Run(kModeRelease, kTotalPages);
-        Run(kModeAllocate, kTotalPages);
-        Run(kModeFinish, 1u);
-        Run(kModeMaskBase, kTotalPages);
-        for (uint32 Mip = 1u; Mip < VSM_MASK_MIPS; ++Mip)
         {
-            PC.Mip = Mip;
-            const uint32 Side = VSM_LEVEL_PAGES >> Mip;
-            Run(kModeMaskMip, VSM_MAX_LEVELS * Side * Side);
+            SCENE_GPU_SCOPE(CL, "Allocate Pages");
+            Run(kModeCount, kTotalPages);
+            Run(kModeRelease, kTotalPages);
+            Run(kModeAllocate, kTotalPages);
+            Run(kModeFinish, 1u);
+        }
+
+        {
+            SCENE_GPU_SCOPE(CL, "Build Page Masks");
+            Run(kModeMaskBase, kTotalPages);
+            for (uint32 Mip = 1u; Mip < VSM_MASK_MIPS; ++Mip)
+            {
+                PC.Mip = Mip;
+                const uint32 Side = VSM_LEVEL_PAGES >> Mip;
+                Run(kModeMaskMip, VSM_MAX_LEVELS * Side * Side);
+            }
         }
 
         // Fresh and invalidated static pages start at the far plane before the raster fills them.
+        SCENE_GPU_SCOPE(CL, "Clear Static Pages");
         FFillPC Fill;
         Fill.Pages     = PC.Pages;
         Fill.List      = PC.StaticList;
@@ -402,8 +419,7 @@ namespace Lumina
 
             SCENE_GPU_SCOPE(CL, bStatic ? "Compute Raster Static" : "Compute Raster Dynamic");
             PC.List            = { Res.ComputeRasterList, 2u * VSM_COMPUTE_RASTER_CAPACITY };
-            PC.Cursors.Address = Res.Counters.Gpu + kComputeRasterCount * sizeof(uint32);
-            PC.Cursors.Count   = 2u;
+            PC.Cursors         = GetVirtualShadowComputeCursors();
             PC.bStatic        = bStatic ? 1u : 0u;
             DispatchCompute(CL, ComputeRasterShader, PC, VSM_COMPUTE_RASTER_GROUPS, 1u, 1u);
             RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite,
@@ -492,7 +508,10 @@ namespace Lumina
                 if (Res.bComputeRasterCounting)
                 {
                     const uint64 CountOffset = kComputeRasterCount * sizeof(uint32);
-                    RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite, RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferRead);
+                    // Transfer too, since the page pass copied the whole block over these same words earlier in the frame.
+                    RHI::CmdBarrier(CL,
+                                    RHI::EStageFlags::Compute | RHI::EStageFlags::Transfer, RHI::EAccessFlags::ShaderWrite | RHI::EAccessFlags::TransferWrite,
+                                    RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferRead | RHI::EAccessFlags::TransferWrite);
                     RHI::CmdMemcpy(CL, { Res.StatsReadback[CurrentFrameSlot].Gpu + CountOffset, 2u * sizeof(uint32) },
                                    { Res.Counters.Gpu + CountOffset, 2u * sizeof(uint32) });
                 }

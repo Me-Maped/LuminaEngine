@@ -58,13 +58,15 @@ namespace Lumina
 
             const float    FieldOfView = Camera->GetFieldOfView();
             const FVector2 Viewport    = Camera->GetViewportSize();
+            // Radius over each mesh's share of the threshold, since the band starts where the latest swapping type has swapped.
             float Radius = 0.0f;
             for (const SFoliageType& Type : State.Types)
             {
                 const CStaticMesh* Mesh = Type.Mesh.Get();
                 if (Mesh != nullptr && Mesh->HasImpostor())
                 {
-                    Radius = Math::Max(Radius, Math::Length(Mesh->GetAABB().GetSize()) * 0.5f * Type.ScaleMax);
+                    const float Share = Mesh->GetImpostorTransitionPixels(Renderer->ImpostorTransitionPixels) / Renderer->ImpostorTransitionPixels;
+                    Radius = Math::Max(Radius, Math::Length(Mesh->GetAABB().GetSize()) * 0.5f * Type.ScaleMax / Share);
                 }
             }
             if (FieldOfView <= 0.0f || Viewport.x <= 0.0f || Viewport.y <= 0.0f || Radius <= 0.0f)
@@ -143,7 +145,7 @@ namespace Lumina
         }
 
         TVector<ECS::FEntity> Live;
-        for (ECS::FEntity Entity : World->View<SForestComponent, STransformComponent>())
+        for (ECS::FEntity Entity : World->View<SForestComponent, ECS::Read<SGlobalTransformComponent>>())
         {
             if (!World->HasComponent<SDisabledTag>(Entity))
             {
@@ -210,10 +212,10 @@ namespace Lumina
         // Every terrain the forest overlaps, since a coarse backdrop around the playable one carries the plants beyond it.
         const float ForestHalf = Forest.Extent * 0.5f;
         TVector<FTerrainTrack> Tracks;
-        for (ECS::FEntity Entity : World.View<STerrainComponent, STransformComponent>())
+        for (ECS::FEntity Entity : World.View<STerrainComponent, ECS::Read<SGlobalTransformComponent>>())
         {
-            const STerrainComponent& Terrain = World.GetComponent<STerrainComponent>(Entity);
-            const FVector3 Origin = World.GetComponent<STransformComponent>(Entity).GetWorldLocation();
+            const STerrainComponent& Terrain = World.GetComponent<ECS::Read<STerrainComponent>>(Entity);
+            const FVector3 Origin = World.GetComponent<ECS::Read<SGlobalTransformComponent>>(Entity).GetLocation();
             const float Reach = Terrain.TileWorldSize * 0.5f + ForestHalf;
             if (Math::Abs(Center.x - Origin.x) > Reach || Math::Abs(Center.z - Origin.z) > Reach)
             {
@@ -344,7 +346,7 @@ namespace Lumina
         LUMINA_PROFILE_SCOPE();
         using namespace ForestSystemInternal;
 
-        const FVector3 Center = World.GetComponent<STransformComponent>(Entity).GetWorldLocation();
+        const FVector3 Center = World.GetComponent<ECS::Read<SGlobalTransformComponent>>(Entity).GetLocation();
         RefreshState(World, Forest, Center, bWritten, State);
         if (State.Rules->Species.IsEmpty())
         {
@@ -523,7 +525,7 @@ namespace Lumina
             {
                 return true;
             }
-            if (const SFoliageComponent* Foliage = World.TryGetComponent<SFoliageComponent>(Tile.Entity))
+            if (const SFoliageComponent* Foliage = World.TryGetComponent<const SFoliageComponent>(Tile.Entity))
             {
                 return Foliage->BakedVersion == Foliage->InstancesVersion && !Foliage->bBakeIncomplete
                     && Algo::AllOf(Foliage->Types, [](const SFoliageType& Type) { return Type.ResolveHandle != Constants::kIndexNoneU32; });
@@ -555,7 +557,7 @@ namespace Lumina
             {
                 continue;
             }
-            if (const SFoliageComponent* Foliage = World.TryGetComponent<SFoliageComponent>(Tile.Entity))
+            if (const SFoliageComponent* Foliage = World.TryGetComponent<const SFoliageComponent>(Tile.Entity))
             {
                 ++Tiles;
                 Plants += Foliage->Instances.Num();

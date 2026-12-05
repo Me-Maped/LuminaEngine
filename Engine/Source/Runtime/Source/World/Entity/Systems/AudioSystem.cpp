@@ -1,6 +1,7 @@
 #include "RuntimePCH.h"
 #include "AudioSystem.h"
 #include "CameraSystem.h"
+#include "TransformPropagationSystem.h"
 #include "Assets/AssetTypes/Audio/AudioStream.h"
 #include "Audio/AudioGlobals.h"
 #include "Audio/AudioSettings.h"
@@ -15,12 +16,25 @@ namespace Lumina
         QueuesNoCommands();
 
         RequireUpdate(EUpdateStage::FrameEnd);
-        RunsAfter<CCameraSystem>();
-        ExcludeFromHasWork(AllSources, Transforms);
+        RunsAfter<CCameraSystem, CTransformPropagationSystem>();
+        ExcludeFromHasWork(Transforms);
     }
 
 	namespace AudioSystemInternal
 	{
+		// Rearming clears bReady, so a play-on-ready source starts again once its entity is enabled.
+		template<typename TSource>
+		void StopSource(TSource& Audio, bool bRearm)
+		{
+			if (Audio.bPlaying && Audio.ActiveHandle.IsValid())
+			{
+				Audio::Context().StopSound(Audio.ActiveHandle);
+			}
+			Audio.ActiveHandle = SAudioHandle::Invalid();
+			Audio.bPlaying = false;
+			Audio.bReady = Audio.bReady && !bRearm;
+		}
+
 		struct FVolumeGroupWinner
 		{
 			FName        Group;
@@ -49,7 +63,7 @@ namespace Lumina
 					GroupVoices.Add(FGroupVoice{ Entity, &Current });
 				}
 
-				const STransformComponent* Xform = Current.bEnabled ? Transforms.template TryGet<STransformComponent>(Entity) : nullptr;
+				const SGlobalTransformComponent* Xform = Current.bEnabled ? Transforms.template TryGet<SGlobalTransformComponent>(Entity) : nullptr;
 				Volume.SetIfChanged(&SAudioVolumeComponent::InsideWeight, Xform != nullptr ? Current.ListenerWeight(*Xform, Listener) : 0.0f);
 				Volume.SetIfChanged(&SAudioVolumeComponent::bListenerInside, Current.InsideWeight > 0.0f);
 				if (!Current.bListenerInside)
@@ -167,18 +181,10 @@ namespace Lumina
 			return;
 		}
 
-		// Stop all sounds owned by audio source components in this world.
-		auto StopOwnedSound = [](auto Audio)
-		{
-			if (Audio.Get().bPlaying && Audio.Get().ActiveHandle.IsValid())
-			{
-				Audio::Context().StopSound(Audio.Get().ActiveHandle);
-				Audio->ActiveHandle = SAudioHandle::Invalid();
-				Audio->bPlaying = false;
-			}
-		};
-		AllSources.ForEach(StopOwnedSound);
-		ProceduralSources.ForEach(StopOwnedSound);
+		// Through the registry, which skips nobody, so a disabled entity's voice stops with the rest.
+		ECS::FRegistry& Registry = Context.GetRegistry();
+		Registry.View<SAudioSourceComponent>().ForEach([](SAudioSourceComponent& Audio) { AudioSystemInternal::StopSource(Audio, false); });
+		Registry.View<SProceduralAudioComponent>().ForEach([](SProceduralAudioComponent& Audio) { AudioSystemInternal::StopSource(Audio, false); });
 
 		Volumes.ForEach([](ECS::TMut<SAudioVolumeComponent> Volume)
 		{
@@ -202,6 +208,9 @@ namespace Lumina
 			return;
 		}
 
+		NewlyDisabledSources.ForEach([](ECS::TMut<SAudioSourceComponent> Source) { StopSource(Source.GetMut(), true); });
+		NewlyDisabledProcedural.ForEach([](ECS::TMut<SProceduralAudioComponent> Source) { StopSource(Source.GetMut(), true); });
+
 		const CAudioSettings* Settings = GetDefault<CAudioSettings>();
 		const float DeltaTime = Context.GetDeltaTime();
 		const FKinematicsState& Kinematics = *KinematicsState;
@@ -223,12 +232,12 @@ namespace Lumina
 					return;
 				}
 
-				const STransformComponent& Transform = Transforms.Get<STransformComponent>(Ears);
-				const FVector3 Position = Transform.GetWorldLocation();
+				const SGlobalTransformComponent& Transform = Transforms.Get<SGlobalTransformComponent>(Ears);
+				const FVector3 Position = Transform.Transform.GetLocation();
 
 				const FVector3 Velocity = Kinematics.GetVelocity(Ears);
 
-				Audio::Context().UpdateListener(Index, Position, Transform.GetWorldRotation(),
+				Audio::Context().UpdateListener(Index, Position, Transform.Transform.GetRotation(),
 					Listener.bApplyDoppler ? Velocity : FVector3(0.0f));
 
 				if (!bHasListener || Index == 0)
@@ -261,10 +270,10 @@ namespace Lumina
 		const FSignificanceState& Significance = *SignificanceState;
 
 		{
-			Sources.ForEach([&](ECS::FEntity Entity, ECS::TMut<SAudioSourceComponent> Source, const STransformComponent& Transform)
+			Sources.ForEach([&](ECS::FEntity Entity, ECS::TMut<SAudioSourceComponent> Source, const SGlobalTransformComponent& Transform)
 			{
 				const SAudioSourceComponent& Audio = Source.Get();
-				const FVector3 Position = Transform.GetWorldLocation();
+				const FVector3 Position = Transform.Transform.GetLocation();
 				Source.SetIfChanged(&SAudioSourceComponent::LastPosition, Position);
 
 				// The mixer may have retired the voice (one-shot ended, evicted by a higher priority).
@@ -406,8 +415,8 @@ namespace Lumina
 				{
 					if (Audio.bSpatialized && Transforms.Contains(Entity))
 					{
-						const STransformComponent& Transform = Transforms.Get<STransformComponent>(Entity);
-						Audio::Context().SetPosition(Audio.ActiveHandle, Transform.GetWorldLocation());
+						const SGlobalTransformComponent& Transform = Transforms.Get<SGlobalTransformComponent>(Entity);
+						Audio::Context().SetPosition(Audio.ActiveHandle, Transform.Transform.GetLocation());
 					}
 
 					if (Audio.bVolumeDirty)

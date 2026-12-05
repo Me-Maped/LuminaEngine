@@ -6,6 +6,7 @@
 #include "Containers/Vector.h"
 #include "Memory/SmartPtr.h"
 #include "Physics/PhysicsTypes.h"
+#include "World/ECS/ComponentType.h"
 #include "World/Entity/Events/CollisionEvent.h"
 #include "PhysicsComponent.generated.h"
 
@@ -82,7 +83,7 @@ namespace Lumina
         PROPERTY(Editable, Category = "Physics")
         bool bUseGravity = true;
 
-        // Per-axis world space locks for dynamic bodies, and locking all six is ignored (use a Static body).
+        // World space locks for dynamic bodies, where rotation locks act in pairs (turn about the third axis only) or all three, and one alone does nothing.
 
         /** Prevent the body from translating along the world X axis. */
         PROPERTY(Editable, Category = "Physics|Constraints")
@@ -129,10 +130,19 @@ namespace Lumina
 
     };
 
+    inline void MakeStaticBody(SRigidBodyComponent& Body)
+    {
+        Body.BodyType = EBodyType::Static;
+        Body.CollisionProfile.Layer = ECollisionProfiles::Static;
+    }
+
     REFLECT(Component, Category = "Physics")
     struct RUNTIME_API SBoxColliderComponent
     {
         GENERATED_BODY()
+
+        // A collider alone is static level geometry, as in Avian; add the rigid body first, or change its type, for anything that moves.
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Half-size of the box along each axis in local space (meters). */
         PROPERTY(Editable)
@@ -164,6 +174,8 @@ namespace Lumina
     {
         GENERATED_BODY()
 
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
+
         /** Radius of the sphere collider in meters. */
         PROPERTY(Editable)
         float Radius = 0.5f;
@@ -190,6 +202,8 @@ namespace Lumina
     struct RUNTIME_API SCapsuleColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Radius of the hemispherical caps (meters). */
         PROPERTY(Editable, ClampMin = 0.001f)
@@ -225,6 +239,8 @@ namespace Lumina
     struct RUNTIME_API SCylinderColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Radius at the cylinder's equator (meters). */
         PROPERTY(Editable, ClampMin = 0.001f)
@@ -265,6 +281,8 @@ namespace Lumina
     {
         GENERATED_BODY()
 
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
+
         /** Half-height of the cylindrical middle section between the two caps (meters). */
         PROPERTY(Editable, ClampMin = 0.0f)
         float HalfHeight = 0.5f;
@@ -303,6 +321,8 @@ namespace Lumina
     struct RUNTIME_API STaperedCylinderColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Half the cylinder's total height (meters). */
         PROPERTY(Editable, ClampMin = 0.001f)
@@ -343,6 +363,8 @@ namespace Lumina
     {
         GENERATED_BODY()
 
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
+
         /** Half-size of the plane's collision bounding box (meters). Keep as small as covers the play area
             for broad-phase performance; collisions outside it are undefined. */
         PROPERTY(Editable, ClampMin = 1.0f)
@@ -373,6 +395,8 @@ namespace Lumina
     struct RUNTIME_API SDynamicMeshColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Build a convex hull (allows dynamic bodies). False builds a concave triangle mesh: static/kinematic only,
             which is what terrain wants. Read when the cook takes the triangles, so a change needs another Commit. */
@@ -414,7 +438,7 @@ namespace Lumina
         uint32 TakenGeometryVersion = 0;
     };
 
-    /** Static collider built from an STerrainComponent's heightmap (height field). Requires both components on the same entity. */
+    // Streams static height field patches of the STerrainComponent on the same entity, around cameras, characters and moving bodies.
     REFLECT(Component, Category = "Physics")
     struct RUNTIME_API STerrainColliderComponent
     {
@@ -431,6 +455,10 @@ namespace Lumina
         /** When true, this collider contributes its shape to NavMesh bakes. */
         PROPERTY(Editable, Category = "Navigation")
         bool bAffectsNavigation = true;
+
+        // Collision reaches this far around each camera, while characters and moving bodies keep only the patches under them.
+        PROPERTY(Editable, ClampMin = 0.0f, Category = "Streaming")
+        float StreamingRadius = 512.0f;
     };
 
     /** Primitive type for one child of a compound collider. */
@@ -479,6 +507,8 @@ namespace Lumina
     struct RUNTIME_API SCompoundColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Child primitives, each at its own local offset/rotation, merged into one collider. */
         PROPERTY(Editable)
@@ -567,6 +597,8 @@ namespace Lumina
     struct RUNTIME_API SMeshColliderComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<ECS::TRequireWith<SRigidBodyComponent, &MakeStaticBody>>;
 
         /** Mesh asset used as collision geometry. If null, the system falls back to the entity's StaticMeshComponent. */
         PROPERTY(Editable)

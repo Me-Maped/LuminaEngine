@@ -84,7 +84,6 @@ namespace Lumina
             bool bRender = true;
             bool bTrigger = false;
             bool bNav = true;
-            bool bBodyFromExtras = false;
             if (Name.StartsWith("UCX_"))
             {
                 Collision = ESceneCollision::ConvexHull;
@@ -140,7 +139,6 @@ namespace Lumina
                     {
                         FJsonStructuredArchive::LoadStruct(Fields, Component, Data);
                     }
-                    bBodyFromExtras |= Component == SRigidBodyComponent::StaticStruct();
                 }
                 else
                 {
@@ -161,16 +159,11 @@ namespace Lumina
                 return;
             }
 
-            SRigidBodyComponent& Body = Registry.GetOrEmplace<SRigidBodyComponent>(Entity);
-            if (!bBodyFromExtras)
-            {
-                Body.BodyType = EBodyType::Static;
-            }
-
+            // Without a body from the extras, the collider brings its own static one.
             SMeshColliderComponent& Collider = Registry.GetOrEmplace<SMeshColliderComponent>(Entity);
             Collider.Mesh = Mesh;
             // Triangle meshes cannot simulate, so a body the extras made dynamic gets a hull instead.
-            Collider.bConvex = Collision == ESceneCollision::ConvexHull || Body.BodyType == EBodyType::Dynamic;
+            Collider.bConvex = Collision == ESceneCollision::ConvexHull || Registry.Get<ECS::Read<SRigidBodyComponent>>(Entity).BodyType == EBodyType::Dynamic;
             Collider.bIsTrigger = bTrigger;
             Collider.bAffectsNavigation = bNav && !bTrigger;
         }

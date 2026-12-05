@@ -2,6 +2,7 @@
 
 #include "Core/Math/Math.h"
 #include "Core/Object/ObjectMacros.h"
+#include "Renderer/RenderLayers.h"
 #include "ReflectionProbeComponent.generated.h"
 
 namespace Lumina
@@ -39,8 +40,7 @@ namespace Lumina
         SolidColor,
     };
 
-    /** Per-probe capture face size. Higher tiers cost VRAM in the shared cube array (every probe
-        allocates at the array's face size, which is the max over all probes) and bake time. */
+    // Face size at High reflection quality, which each step halves or doubles, and every probe's array slice shares the largest.
     REFLECT()
     enum class EReflectionProbeResolution : uint8
     {
@@ -124,6 +124,10 @@ namespace Lumina
             centered on the entity. Lets a probe sit at eye height in a room whose volume is floor-aligned. */
         PROPERTY(Editable, Category = "Reflection Probe|Capture", Units = "m")
         FVector3 CaptureOffset = FVector3(0.0f);
+
+        // Render layers the capture draws, so a hero object can stay out of the room it reflects.
+        PROPERTY(Editable, Category = "Reflection Probe|Capture")
+        SRenderLayerMask CaptureLayers = SRenderLayerMask(RenderLayers::kAllMask);
     };
 
     /**

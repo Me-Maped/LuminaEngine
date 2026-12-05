@@ -101,11 +101,12 @@ void EnumRemoveFlags(Enum& Flags, Enum FlagsToRemove)
         Private         = BIT(4),
         Protected       = BIT(5),
         EditorOnly      = BIT(11),
-        Replicated      = BIT(12),
+        Sync            = BIT(12),
         ScriptReadOnly  = BIT(13),
         ScriptWritable  = BIT(14),
         ScriptHidden    = BIT(15),
         DuplicateTransient = BIT(16),
+        OutParam        = BIT(17),
         SaveGame        = BIT(19),
     };
 
@@ -139,12 +140,13 @@ void EnumRemoveFlags(Enum& Flags, Enum FlagsToRemove)
         AppendFlag(EPropertyFlags::Private, "Lumina::EPropertyFlags::Private");
         AppendFlag(EPropertyFlags::Protected, "Lumina::EPropertyFlags::Protected");
         AppendFlag(EPropertyFlags::EditorOnly, "Lumina::EPropertyFlags::EditorOnly");
-        AppendFlag(EPropertyFlags::Replicated, "Lumina::EPropertyFlags::Replicated");
+        AppendFlag(EPropertyFlags::Sync, "Lumina::EPropertyFlags::Sync");
         AppendFlag(EPropertyFlags::ScriptReadOnly, "Lumina::EPropertyFlags::ScriptReadOnly");
         AppendFlag(EPropertyFlags::ScriptWritable, "Lumina::EPropertyFlags::ScriptWritable");
         AppendFlag(EPropertyFlags::ScriptHidden, "Lumina::EPropertyFlags::ScriptHidden");
         AppendFlag(EPropertyFlags::DuplicateTransient, "Lumina::EPropertyFlags::DuplicateTransient");
-        AppendFlag(EPropertyFlags::SaveGame, "Lumina::EPropertyFlags::SaveGame");
+        AppendFlag(EPropertyFlags::OutParam, "Lumina::EPropertyFlags::OutParam");
+        AppendFlag(EPropertyFlags::SaveGame,"Lumina::EPropertyFlags::SaveGame");
 
         return Result;
     }

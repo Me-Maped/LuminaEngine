@@ -353,15 +353,14 @@ namespace Lumina::SkeletonDebugDraw
 
     namespace
     {
-        // Reading a world transform can resolve a dirty chain, which mutates, so this stays serial.
         template <typename TFunc>
         void ForEachVisibleSkeleton(CWorld* World, const FDebugDrawState* State, const FOptions& Options, TFunc&& Callback)
         {
-            auto View = World->View<SSkeletalMeshComponent, STransformComponent>();
+            auto View = World->View<ECS::Read<SSkeletalMeshComponent>, ECS::Read<SGlobalTransformComponent>>();
 
             for (ECS::FEntity Entity : View)
             {
-                const SSkeletalMeshComponent& Mesh = View.Get<SSkeletalMeshComponent>(Entity);
+                const SSkeletalMeshComponent& Mesh = View.Get<ECS::Read<SSkeletalMeshComponent>>(Entity);
                 if (!Mesh.SkeletalMesh.IsValid())
                 {
                     continue;
@@ -380,7 +379,7 @@ namespace Lumina::SkeletonDebugDraw
                 }
 
                 FSkeletonJob Job;
-                Job.MeshWorld = View.Get<STransformComponent>(Entity).GetWorldMatrix();
+                Job.MeshWorld = View.Get<ECS::Read<SGlobalTransformComponent>>(Entity).GetMatrix();
                 Job.Skeleton  = Skeleton;
                 Job.Pose      = ((int32)Mesh.BoneTransforms.Num() == Skeleton->GetNumBones()) ? &Mesh.BoneTransforms : nullptr;
 
@@ -450,7 +449,7 @@ namespace Lumina::SkeletonDebugDraw
             ? FImmediateLineRenderer::DepthTested
             : FImmediateLineRenderer::XRay;
 
-        Jobs::ParallelFor((uint32)Jobs.Num(), [&](const Jobs::FParallelRange& Range)
+        Jobs::ParallelFor((uint32)Jobs.Num(), [&](const Jobs::FRange& Range)
         {
             for (uint32 i = Range.Start; i < Range.End; ++i)
             {

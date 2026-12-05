@@ -1,5 +1,6 @@
 #include "RuntimePCH.h"
 #include "SceneRendererInternal.h"
+#include "World/Entity/Components/VisibilityComponent.h"
 
 namespace Lumina
 {
@@ -38,12 +39,12 @@ namespace Lumina
     void FDefaultSceneRenderer::SchedulePrimitiveExtracts(ECS::FRegistry& Registry, FFrameData& Frame)
     {
         LUMINA_PROFILE_SCOPE();
-        auto Transforms   = Registry.GetStorage<STransformComponent>();
+        auto Transforms   = Registry.GetStorage<SGlobalTransformComponent>();
         auto TriangleView = Registry.View<FTriangleBatcherComponent>();
-        auto WidgetView   = Registry.View<ECS::Write<SWidgetComponent>, ECS::Without<SDisabledTag>>();
-        auto TextView     = Registry.View<ECS::Read<STextComponent>, ECS::Without<SDisabledTag>>();
-        auto SpriteView   = Registry.View<ECS::Read<SSprite3DComponent>, ECS::Without<SDisabledTag>>();
-        auto DecalView    = Registry.View<ECS::Read<SDecalComponent>, ECS::Without<SDisabledTag>>();
+        auto WidgetView   = Registry.View<ECS::Write<SWidgetComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
+        auto TextView     = Registry.View<ECS::Read<STextComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
+        auto SpriteView   = Registry.View<ECS::Read<SSprite3DComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
+        auto DecalView    = Registry.View<ECS::Read<SDecalComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
         auto WaterView    = Registry.View<ECS::Read<SWaterComponent>, ECS::Without<SDisabledTag>>();
 
         const bool bTextMayHaveChanged  = PoolMayHaveChanged(Registry, ECS::GetComponentTypeID<STextComponent>(), TextPoolWatch);
@@ -92,7 +93,7 @@ namespace Lumina
             SWidgetComponent& WidgetComponent = WidgetComponentMut.BypassChangeDetection();
             FWidgetRuntime& Runtime = WidgetComponent.Runtime;
 
-            const FMatrix4 WorldMatrix = Transforms.Get(Entity).GetWorldMatrixCached();
+            const FMatrix4 WorldMatrix = Transforms.Read(Entity).GetMatrix();
             const FVector3 Center = FVector3(WorldMatrix[3]);
             const float ScaleXY = Math::Max(Math::Length(FVector3(WorldMatrix[0])), Math::Length(FVector3(WorldMatrix[1])));
             const float Radius  = 0.5f * Math::Length(WidgetComponent.WorldSize) * Math::Max(1.0f, ScaleXY);
@@ -155,7 +156,7 @@ namespace Lumina
                 return;
             }
 
-            const FMatrix4 WorldMatrix = Transforms.Get(Entity).GetWorldMatrixCached();
+            const FMatrix4 WorldMatrix = Transforms.Read(Entity).GetMatrix();
             const FVector3 Origin = FVector3(WorldMatrix[3]);
 
             const float HAlign = (TextComponent.HorizontalAlign == ETextHorizontalAlign::Left)   ? 0.0f
@@ -350,7 +351,7 @@ namespace Lumina
                 const float SwapV = V0; V0 = V1; V1 = SwapV;
             }
 
-            const FMatrix4 WorldMatrix = Transforms.Get(Entity).GetWorldMatrixCached();
+            const FMatrix4 WorldMatrix = Transforms.Read(Entity).GetMatrix();
             const FVector3 Origin      = FVector3(WorldMatrix[3]);
 
             const float ScaleX = Math::Length(FVector3(WorldMatrix[0]));
@@ -468,7 +469,7 @@ namespace Lumina
     void FDefaultSceneRenderer::ScheduleBillboardExtract(ECS::FRegistry& Registry, FFrameData& Frame)
     {
         LUMINA_PROFILE_SCOPE();
-        auto Transforms    = Registry.GetStorage<STransformComponent>();
+        auto Transforms    = Registry.GetStorage<SGlobalTransformComponent>();
         auto BillboardView = Registry.View<ECS::Read<SBillboardComponent>, ECS::Without<SDisabledTag>>();
 
         #if USING(WITH_EDITOR)
@@ -514,7 +515,7 @@ namespace Lumina
 
             FBillboardInstance& Billboard   = BillboardInstances.EmplaceGetRef();
             Billboard.TextureIndex          = BillboardComponent.Texture->GetResourceID();
-            Billboard.Position              = Transforms.Get(Entity).GetWorldLocationCached();
+            Billboard.Position              = Transforms.Read(Entity).GetLocation();
             Billboard.Size                  = BillboardComponent.Scale;
             Billboard.EntityID              = Entity.Value;
         });
@@ -540,29 +541,23 @@ namespace Lumina
 
         auto EmplaceAt = [&](ECS::FEntity Entity, ENamedImage Icon, const FVector4& Color)
         {
-            EmplaceVisualizer(Entity, Transforms.Get(Entity).GetWorldLocationCached(), Icon, Color);
+            EmplaceVisualizer(Entity, Transforms.Read(Entity).GetLocation(), Icon, Color);
         };
 
-        // The light pass recorded each light's icon; its chunks run back to front to match a whole-pool walk.
-        auto EmplaceLightIcons = [&](uint32 FirstChunk, uint32 NumChunks, ENamedImage Icon)
+        auto EmplaceLightIcons = [&](ESceneLightKind Kind, ENamedImage Icon)
         {
-            for (uint32 Chunk = FirstChunk + NumChunks; Chunk-- > FirstChunk;)
+            for (const FLightIcon& LightIcon : LocalLightIcons[(uint32)Kind])
             {
-                const FLightBatch& Batch = LightBatches[Chunk];
-                for (uint32 Index = 0; Index < Batch.NumIcons; ++Index)
-                {
-                    const FLightIcon& LightIcon = Batch.Icons[Index];
-                    EmplaceVisualizer(LightIcon.Entity, LightIcon.Position, Icon, FVector4(LightIcon.Color, 1.0f));
-                }
+                EmplaceVisualizer(LightIcon.Entity, LightIcon.Position, Icon, FVector4(LightIcon.Color, 1.0f));
             }
         };
 
         CameraView.ForEach([&](ECS::FEntity Entity, const SCameraComponent&)                            { EmplaceAt(Entity, ENamedImage::CameraIcon, FColor::White); });
         CharacterView.ForEach([&](ECS::FEntity Entity, const SCharacterControllerComponent&)            { EmplaceAt(Entity, ENamedImage::CharacterIcon, FColor::White); });
 
-        EmplaceLightIcons(0u, NumPointLightChunks, ENamedImage::PointLightIcon);
-        EmplaceLightIcons(NumPointLightChunks, NumSpotLightChunks, ENamedImage::SpotLightIcon);
-        EmplaceLightIcons(NumPointLightChunks + NumSpotLightChunks, NumAreaLightChunks, ENamedImage::SpotLightIcon);
+        EmplaceLightIcons(ESceneLightKind::Point, ENamedImage::PointLightIcon);
+        EmplaceLightIcons(ESceneLightKind::Spot,  ENamedImage::SpotLightIcon);
+        EmplaceLightIcons(ESceneLightKind::Area,  ENamedImage::SpotLightIcon);
         for (const FLightIcon& LightIcon : DirectionalLightIcons)
         {
             EmplaceVisualizer(LightIcon.Entity, LightIcon.Position, ENamedImage::DirectionalLightIcon, FVector4(LightIcon.Color, 1.0f));
@@ -622,31 +617,61 @@ namespace Lumina
             {
                 // Pixels per em.
                 const float PxSize = 32.0f;
-                const float Margin = 12.0f;
-                float       PenY   = Margin;
+                // Located text is 28 px at 50 m and shrinks with the square root of distance, softer than perspective.
+                const float LocatedPxSizeAtReference = 28.0f;
+                const float LocatedReferenceDistance = 50.0f;
+                const float MinReadablePxSize       = 8.0f;
+                const float MaxLocatedPxSize        = 64.0f;
+                const float Margin                  = 12.0f;
+                float       PenY                    = Margin + DebugTextTopInset;
+                const FVector2 DisplaySize((float)SceneViews[0].DisplaySize.x, (float)SceneViews[0].DisplaySize.y);
 
                 TVector<FShapedGlyph> DebugShaped;
                 for (const FDebugTextLine& Line : DebugLines)
                 {
-                    const uint32 Color = PackColor(Line.Color);
-                    if (DebugFont->ShapeText(Line.Text, 0.0f, 0.0f, 1.0f, DebugShaped))
-                    {
-                        for (const FShapedGlyph& S : DebugShaped)
-                        {
-                            FGPUGlyph& G = Frame.Primitives.DebugTextGlyphs.EmplaceGetRef();
-                            G.PlaneMin  = FVector2(Margin + S.Min.x * PxSize, PenY - S.Max.y * PxSize);
-                            G.PlaneMax  = FVector2(Margin + S.Max.x * PxSize, PenY - S.Min.y * PxSize);
-                            G.UVRect    = S.UV;
-                            G.ColorPack = Color;
-                        }
-                    }
-
                     int32 NumLines = 1;
                     for (const char C : Line.Text)
                     {
                         if (C == '\n') ++NumLines;
                     }
-                    PenY += (float)NumLines * DebugFont->GetLineHeight() * PxSize;
+
+                    FVector2 Origin(Margin, PenY);
+                    float    LinePxSize = PxSize;
+                    float    Align      = 0.0f;
+                    if (Line.Location.IsSet())
+                    {
+                        float ViewDepth;
+                        if (!Frame.ViewVolume.WorldToScreen(*Line.Location, DisplaySize, Origin, ViewDepth))
+                            continue;
+                        LinePxSize = Math::Min(
+                            Line.Scale * LocatedPxSizeAtReference * Math::Sqrt(LocatedReferenceDistance / ViewDepth),
+                            MaxLocatedPxSize);
+                        if (LinePxSize < MinReadablePxSize)
+                            continue;
+                        // No glyph is wider than an em, so this bounds how far the label reaches from its center.
+                        const float ReachX = (float)Line.Text.Len() * LinePxSize;
+                        const float ReachY = (float)NumLines * LinePxSize;
+                        if (Origin.x < -ReachX || Origin.x > DisplaySize.x + ReachX ||
+                            Origin.y < -ReachY || Origin.y > DisplaySize.y + ReachY)
+                            continue;
+                        Align = 0.5f;
+                    }
+
+                    const uint32 Color = PackColor(Line.Color);
+                    if (DebugFont->ShapeText(Line.Text, Align, Align, 1.0f, DebugShaped))
+                    {
+                        for (const FShapedGlyph& S : DebugShaped)
+                        {
+                            FGPUGlyph& G = Frame.Primitives.DebugTextGlyphs.EmplaceGetRef();
+                            G.PlaneMin  = FVector2(Origin.x + S.Min.x * LinePxSize, Origin.y - S.Max.y * LinePxSize);
+                            G.PlaneMax  = FVector2(Origin.x + S.Max.x * LinePxSize, Origin.y - S.Min.y * LinePxSize);
+                            G.UVRect    = S.UV;
+                            G.ColorPack = Color;
+                        }
+                    }
+
+                    if (!Line.Location.IsSet())
+                        PenY += (float)NumLines * DebugFont->GetLineHeight() * PxSize;
                 }
 
                 if (!Frame.Primitives.DebugTextGlyphs.IsEmpty())
@@ -729,7 +754,7 @@ namespace Lumina
             }
 
             // Transforms carry no change ticks, so the cheap key is checked every frame and only the inverse is cached.
-            const FTransform& WorldTransform = Transforms.Get(Entity).GetWorldTransformCached();
+            const FTransform& WorldTransform = Transforms.Read(Entity).Transform;
             const uint64      Key            = DecalBoxKey(WorldTransform, Decal.Size);
             if (!Cache.bValid || Cache.Key != Key)
             {
@@ -812,10 +837,10 @@ namespace Lumina
 
         WaterView.ForEach([&](ECS::FEntity Entity, const SWaterComponent& Water)
         {
-            const STransformComponent& Transform = Transforms.Get(Entity);
+            const SGlobalTransformComponent& Transform = Transforms.Read(Entity);
 
             FGPUWater Item    = {};
-            Item.WaterToWorld = WaterToWorld(Water, Transform.GetWorldMatrixCached());
+            Item.WaterToWorld = WaterToWorld(Water, Transform.GetMatrix());
             Item.WorldToWater = Math::Inverse(Item.WaterToWorld);
 
             Item.ShallowColor = FVector4(Water.ShallowColor, 1.0f);
@@ -864,7 +889,7 @@ namespace Lumina
             {
                 BestUnderwaterLocalY = LocalCam.y;
 
-                const FVector3 SurfaceCenter = Transform.GetWorldLocationCached();
+                const FVector3 SurfaceCenter = Transform.GetLocation();
                 Frame.Water.bUnderwaterActive = true;
                 Frame.Water.Underwater.PlaneNormalAndHeight = FVector4(0.0f, 1.0f, 0.0f, SurfaceCenter.y);
                 Frame.Water.Underwater.FogColorDensity      = FVector4(Water.UnderwaterFogColor, Math::Max(Water.UnderwaterFogDensity, 0.0f));

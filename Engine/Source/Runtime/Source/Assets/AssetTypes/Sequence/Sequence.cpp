@@ -15,6 +15,7 @@
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Entity/Systems/CameraSystem.h"
 #include "World/Entity/Systems/SystemSingletons.h"
+#include "World/Entity/TransformUtils.h"
 
 namespace Lumina
 {
@@ -75,27 +76,29 @@ namespace Lumina
             return;
         }
 
-        STransformComponent* Transform = Context.World->TryGetComponent<STransformComponent>(Entity);
+        const STransformComponent* Transform = Context.World->TryGetComponent<ECS::Read<STransformComponent>>(Entity);
         if (Transform == nullptr)
         {
             return;
         }
 
         // Each channel group is opt-in, so a track can drive rotation while gameplay keeps owning position.
+        FTransform Local = Transform->Transform;
         if (Location.bEnabled)
         {
-            Transform->SetLocalLocation(Location.Evaluate(Context.Time));
+            Local.SetLocation(Location.Evaluate(Context.Time));
         }
 
         if (Rotation.bEnabled)
         {
-            Transform->SetLocalRotation(Math::FromYawFirstEuler(Math::Radians(Rotation.Evaluate(Context.Time))));
+            Local.SetRotation(Math::FromYawFirstEuler(Math::Radians(Rotation.Evaluate(Context.Time))));
         }
 
         if (Scale.bEnabled)
         {
-            Transform->SetLocalScale(Scale.Evaluate(Context.Time));
+            Local.SetScale(Scale.Evaluate(Context.Time));
         }
+        ECS::Utils::SetEntityLocalTransformIfChanged(Context.World->GetEntityRegistry(), Entity, Local);
     }
 
     int32 CSequenceTrack_CameraCut::FindCutAt(float Time) const
@@ -301,7 +304,7 @@ namespace Lumina
 
         const ECS::FEntity Entity = Context.Resolve(BindingIndex);
         const STransformComponent* Transform = (Entity != ECS::NullEntity && Context.World != nullptr && Context.World->IsValidEntity(Entity))
-            ? Context.World->TryGetComponent<STransformComponent>(Entity) : nullptr;
+            ? Context.World->TryGetComponent<ECS::Read<STransformComponent>>(Entity) : nullptr;
 
         for (int32 ClipIndex = 0; ClipIndex < Clips.Num(); ++ClipIndex)
         {
@@ -351,7 +354,7 @@ namespace Lumina
             if (Transform != nullptr)
             {
                 Params.bSpatialized = true;
-                Params.Position = Transform->GetWorldLocation();
+                Params.Position = ECS::Utils::ComputeWorldTransform(Context.World->GetEntityRegistry(), Entity).GetLocation();
             }
             if (const CAudioStream* Stream = Cast<CAudioStream>(Clip.Sound.Get()); Stream != nullptr && Offset > 0.0f)
             {
@@ -481,8 +484,8 @@ namespace Lumina
             return;
         }
 
-        STransformComponent* Transform = Context.World->TryGetComponent<STransformComponent>(Entity);
-        if (Transform == nullptr)
+        ECS::FRegistry& Registry = Context.World->GetEntityRegistry();
+        if (!Registry.HasAll<STransformComponent>(Entity))
         {
             return;
         }
@@ -491,18 +494,17 @@ namespace Lumina
         if (TargetBindingIndex != Constants::kIndexNone)
         {
             const ECS::FEntity Target = Context.Resolve(TargetBindingIndex);
-            const STransformComponent* TargetTransform = Target != ECS::NullEntity && Context.World->IsValidEntity(Target)
-                ? Context.World->TryGetComponent<STransformComponent>(Target) : nullptr;
-            if (TargetTransform == nullptr)
+            if (Target == ECS::NullEntity || !Context.World->IsValidEntity(Target) || !Context.World->HasComponent<STransformComponent>(Target))
             {
                 return;
             }
-            To += TargetTransform->GetWorldLocation();
+            To += ECS::Utils::ComputeWorldTransform(Registry, Target).GetLocation();
         }
 
         // An unkeyed weight means a plain aim, so the common case needs no keys at all.
         const float Amount = Weight.Curve.Keys.IsEmpty() && !Weight.bUseAsset ? 1.0f : Math::Clamp(Weight.Evaluate(Context.Time), 0.0f, 1.0f);
-        const FVector3 From = Transform->GetWorldLocation();
+        FTransform World = ECS::Utils::ComputeWorldTransform(Registry, Entity);
+        const FVector3 From = World.GetLocation();
         if (bAutoFocus)
         {
             if (SCameraComponent* Camera = Context.World->TryGetComponent<SCameraComponent>(Entity))
@@ -515,8 +517,10 @@ namespace Lumina
             return;
         }
 
+        // The aim is a world rotation, so it is blended and written in world space and a parented camera aims true.
         const FQuat Aim = Math::FindLookAtRotation(To, From);
-        Transform->SetLocalRotation(Amount >= 1.0f ? Aim : Math::Slerp(Transform->GetLocalRotation(), Aim, Amount));
+        World.SetRotation(Amount >= 1.0f ? Aim : Math::Slerp(World.GetRotation(), Aim, Amount));
+        ECS::Utils::SetEntityWorldTransform(Registry, Entity, World);
     }
 
     void FSequenceInstance::Bind(const CSequence* Sequence, CWorld* World)
@@ -595,13 +599,13 @@ namespace Lumina
                 continue;
             }
 
-            if (STransformComponent* Transform = World->TryGetComponent<STransformComponent>(Entity))
+            if (const STransformComponent* Transform = World->TryGetComponent<ECS::Read<STransformComponent>>(Entity))
             {
                 FRestoreEntry Entry;
                 Entry.Entity = Entity;
-                Entry.Location = Transform->GetLocalLocation();
-                Entry.Rotation = Transform->GetLocalRotation();
-                Entry.Scale = Transform->GetLocalScale();
+                Entry.Location = Transform->GetLocation();
+                Entry.Rotation = Transform->GetRotation();
+                Entry.Scale = Transform->GetScale();
                 RestoreState.Add(Entry);
             }
         }
@@ -650,9 +654,9 @@ namespace Lumina
 
                     if (STransformComponent* Transform = World->TryGetComponent<STransformComponent>(Entry.Entity))
                     {
-                        Transform->SetLocalLocation(Entry.Location);
-                        Transform->SetLocalRotation(Entry.Rotation);
-                        Transform->SetLocalScale(Entry.Scale);
+                        Transform->SetLocation(Entry.Location);
+                        Transform->SetRotation(Entry.Rotation);
+                        Transform->SetScale(Entry.Scale);
                     }
                 }
             }

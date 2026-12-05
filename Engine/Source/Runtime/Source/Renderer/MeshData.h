@@ -339,9 +339,15 @@ namespace Lumina
         float  ImpostorCenterX, ImpostorCenterY, ImpostorCenterZ;
         float  ImpostorRadius;
         uint32 ImpostorFrameSize;
-        uint32 _Pad0;
+        // Multiplies the renderer's impostor threshold for this mesh, see Impostor::TransitionScale.
+        float  ImpostorTransitionScale;
+        // Bindless slot of the emissive atlas, 0 when the bake saw no emission, and the brightness its texels are fractions of.
+        uint32 ImpostorEmissiveIndex;
+        float  ImpostorEmissiveScale;
+        uint32 _ImpostorPad0;
+        uint32 _ImpostorPad1;
     };
-    static_assert(sizeof(FMeshletHeaderGPU) == 224, "FMeshletHeaderGPU must match FMeshletHeader in Common.slang");
+    static_assert(sizeof(FMeshletHeaderGPU) == 240, "FMeshletHeaderGPU must match FMeshletHeader in Common.slang");
 
     struct FGeometrySurface final
     {
@@ -428,6 +434,7 @@ namespace Lumina
             RHI::FManagedTexture DistanceFieldTexture;
             RHI::FManagedTexture ImpostorBaseColorTexture;
             RHI::FManagedTexture ImpostorNormalDepthTexture;
+            RHI::FManagedTexture ImpostorEmissiveTexture;
 
             FMeshBuffers()                               = default;
             FMeshBuffers(const FMeshBuffers&)            = delete;
@@ -496,6 +503,17 @@ namespace Lumina
         FORCEINLINE int32 GetNumSurfaces() const { return GeometrySurfaces.Num(); }
         FORCEINLINE int32 GetNumVertices() const { return Positions.Num(); }
         FORCEINLINE int32 GetNumIndices()  const { return Indices.Num(); }
+
+        // The source level's triangles, which outlive the CPU index stream the upload frees.
+        uint32 GetSourceTriangleCount() const
+        {
+            uint32 SurfaceIndices = 0;
+            for (const FGeometrySurface& Surface : GeometrySurfaces)
+            {
+                SurfaceIndices += Surface.IndexCount;
+            }
+            return SurfaceIndices / 3u;
+        }
 
         // Synthetic interleaved vertex size; only meshopt fetch/overdraw analysis needs it.
         FORCEINLINE size_t GetVertexTypeSize() const

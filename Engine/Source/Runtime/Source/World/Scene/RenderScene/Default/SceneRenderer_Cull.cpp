@@ -15,6 +15,45 @@ namespace Lumina
         constexpr float kDrawPressureRelax  = 1.02f;
         constexpr float kMaxDrawPressureLODDivisor = 16.0f;
 
+        // Mirrors MESHLET_BUILD_* in BuildMeshletBlocks.slang.
+        enum class EMeshletBuildMode : uint32
+        {
+            Early        = 0,
+            Late         = 1,
+            EarlyNoSplit = 2,
+        };
+
+        // Mirrors bDeferShadows in MeshletCull.slang, where shadow levels wait for this frame's pages and then cull in their own phase.
+        enum class EShadowDeferral : uint32
+        {
+            None        = 0,
+            Deferred    = 1,
+            ShadowPhase = 2,
+        };
+
+        // The shadow build appends to the front like an unsplit early build, since shadow levels never take two phases.
+        EMeshletBuildMode MeshletBuildMode(bool bShadowPhase, bool bLatePass, bool bSplitPhases)
+        {
+            if (bShadowPhase)
+            {
+                return EMeshletBuildMode::EarlyNoSplit;
+            }
+            if (bLatePass)
+            {
+                return EMeshletBuildMode::Late;
+            }
+            return bSplitPhases ? EMeshletBuildMode::Early : EMeshletBuildMode::EarlyNoSplit;
+        }
+
+        EShadowDeferral ShadowDeferral(bool bShadowPhase, bool bVirtualShadows)
+        {
+            if (bShadowPhase)
+            {
+                return EShadowDeferral::ShadowPhase;
+            }
+            return bVirtualShadows ? EShadowDeferral::Deferred : EShadowDeferral::None;
+        }
+
         #if !defined(LE_SHIPPING)
         TConsoleVar<float> CVarCullDebugCapacityScale("r.Cull.DebugCapacityScale", 1.0f,
             "Scales the meshlet draw and block lists below demand, to exercise the coarse-LOD overflow fallback.");
@@ -246,8 +285,10 @@ namespace Lumina
         constexpr uint32 BlocksPerTask = 256;
         const uint32 NumTasks = RenderUtils::GetGroupCount(NumWork, BlocksPerTask);
         const bool bAll = bBlockBoundsRebuildAll;
+        // The merge swapped the blocks dirtied on the CPU into the scratch, and only those can have changed flags.
+        const TVector<uint32>* CPUDirtyBlocks = (!bAll && !StreamedBlocks->IsEmpty()) ? &BlockMergeScratch : nullptr;
         bBlockBoundsRunning = true;
-        const auto ComputeBlockBounds = [this, Entries, NumSlots, NumWork, bAll, StreamedBlocks](const Jobs::FParallelRange& Range)
+        const auto ComputeBlockBounds = [this, Entries, NumSlots, NumWork, bAll, StreamedBlocks, CPUDirtyBlocks](const Jobs::FRange& Range)
         {
             for (uint32 TaskIndex = Range.Start; TaskIndex < Range.End; ++TaskIndex)
             {
@@ -258,6 +299,14 @@ namespace Lumina
                     const uint32 First = Block * kInstanceCullBlockSize;
                     const uint32 Last  = Math::Min(First + kInstanceCullBlockSize, NumSlots);
                     const bool bStreamed = !StreamedBlocks->IsEmpty() && Algo::BinarySearch(StreamedBlocks->begin(), StreamedBlocks->end(), Block);
+
+                    // A block only the stream moved is scanned whole by the cull and keeps its flags, so neither scan below can change anything.
+                    if (bStreamed && CPUDirtyBlocks != nullptr && !Algo::BinarySearch(CPUDirtyBlocks->begin(), CPUDirtyBlocks->end(), Block))
+                    {
+                        InstanceBlockBounds[Block] = FInstanceBlockBounds{ FVector3(0.0f), 0.0f, FVector3(0.0f), 1u };
+                        continue;
+                    }
+
                     InstanceBlockBounds[Block] = SceneCull::ComputeInstanceBlockBounds(Entries, First, Last,
                                                                                       bStreamed || SceneRendererCullInternal::OverlapsAny(GPUWrittenSlotRanges, First, Last));
 
@@ -558,19 +607,46 @@ namespace Lumina
         SkinnedSlotsUploaded = (uint32)Slots.Num();
 
         //~ Bounds arena layout, assigned before the upload below carries the bases to the GPU.
-        uint64 BoundsTotal = 0;
-
-        for (uint32 Slot : Slots)
+        // Chunks of the gathered list split both passes across workers, with a prefix over the chunk totals joining them.
+        constexpr uint32 kLayoutChunk = 8192;
+        const uint32 DataCount = (uint32)Data.Num();
+        const uint32 NumChunks = RenderUtils::GetGroupCount((uint32)Slots.Num(), kLayoutChunk);
+        const auto ChunkSlots = [&Slots](uint32 Chunk)
         {
-            if (Slot >= (uint32)Data.Num())
+            const uint32 First = Chunk * kLayoutChunk;
+            return TSpan<const uint32>(Slots.GetData() + First, Math::Min(kLayoutChunk, (uint32)Slots.Num() - First));
+        };
+
+        SkinnedLayoutChunks.SetNum(NumChunks);
+        Jobs::ParallelForOrSerial(NumChunks, 2u, [&](const Jobs::FRange& Range)
+        {
+            for (uint32 Chunk = Range.Start; Chunk < Range.End; ++Chunk)
             {
-                continue;
+                FUIntVector3 Totals(0u);
+                for (const uint32 Slot : ChunkSlots(Chunk))
+                {
+                    if (Slot < DataCount)
+                    {
+                        const uint32 Len = Data[Slot].SurfaceMeshletCount;
+                        Totals.x += Len;
+                        Totals.y = Math::Max(Totals.y, Len);
+                        ++Totals.z;
+                    }
+                }
+                SkinnedLayoutChunks[Chunk] = Totals;
             }
+        });
 
-            const uint32 Len = Data[Slot].SurfaceMeshletCount;
-
-            SkinnedBoundsMaxRange = Math::Max(SkinnedBoundsMaxRange, Len);
-            BoundsTotal += Len;
+        uint64 BoundsTotal = 0;
+        uint32 ListedBase  = 0;
+        for (FUIntVector3& Chunk : SkinnedLayoutChunks)
+        {
+            SkinnedBoundsMaxRange = Math::Max(SkinnedBoundsMaxRange, Chunk.y);
+            const FUIntVector3 Totals = Chunk;
+            Chunk.x = (uint32)Math::Min<uint64>(BoundsTotal, Constants::kIndexNoneU32);
+            Chunk.z = ListedBase;
+            BoundsTotal += Totals.x;
+            ListedBase  += Totals.z;
         }
 
         SkinWorkCapacity = (uint32)Math::Min<uint64>(BoundsTotal, Constants::kIndexNoneU32 - 1u);
@@ -580,50 +656,49 @@ namespace Lumina
         ReserveBuffer(CL, SkinnedMeshletConeBuffer, Math::Max<SIZE_T>(sizeof(FMeshletCone), (SIZE_T)BoundsTotal * sizeof(FMeshletCone)));
 
         // The smaller of the two, since one base indexes both and a slot must fit in each.
-        const uint32 SphereCap = SkinnedMeshletBoundsBuffer
-            ? SkinnedMeshletBoundsBuffer.CapacityOf<FMeshletSphere>()
-            : 0u;
-        const uint32 ConeCap = SkinnedMeshletConeBuffer
-            ? SkinnedMeshletConeBuffer.CapacityOf<FMeshletCone>()
-            : 0u;
+        SkinnedMeshletBoundsCapacity = Math::Min(SkinnedMeshletBoundsBuffer.CapacityOf<FMeshletSphere>(),
+                                                 SkinnedMeshletConeBuffer.CapacityOf<FMeshletCone>());
 
-        SkinnedMeshletBoundsCapacity = Math::Min(SphereCap, ConeCap);
-
-        // Stamped on the render thread, since the merge ran against a different FFrameData.
-        uint32 BoundsCursor  = 0;
-        uint32 DispatchIndex = 0;
-
-        for (uint32 Slot : Slots)
+        // Stamped on the render thread, since the merge ran against a different FFrameData. Each gathered slot is listed once, so chunks write disjoint entries.
+        const uint32 FrameTag = CurrentSkinnedFrameTag;
+        const uint64 Capacity = SkinnedMeshletBoundsCapacity;
+        Jobs::ParallelForOrSerial(NumChunks, 2u, [&](const Jobs::FRange& Range)
         {
-            if (Slot >= (uint32)Data.Num())
+            for (uint32 Chunk = Range.Start; Chunk < Range.End; ++Chunk)
             {
-                continue;
+                uint64 Cursor        = SkinnedLayoutChunks[Chunk].x;
+                uint32 DispatchIndex = SkinnedLayoutChunks[Chunk].z;
+                for (const uint32 Slot : ChunkSlots(Chunk))
+                {
+                    if (Slot >= DataCount)
+                    {
+                        continue;
+                    }
+
+                    // Position in this list is the bounds dispatch's y index, which cannot exceed the grid limit.
+                    const bool bDispatchable = DispatchIndex < SceneRendererCullInternal::kMaxSkinnedBoundsDispatchY;
+                    DispatchIndex++;
+
+                    FSkinnedFrameData& D = Data[Slot];
+                    D.FrameTag = FrameTag;
+
+                    const uint32 Begin = D.SurfaceMeshletOffset;
+                    const uint32 Len   = D.SurfaceMeshletCount;
+                    const uint64 Start = Cursor;
+                    Cursor += Len;
+
+                    // All or nothing, because a partly written slice leaves the cull rejecting against stale data, and a fold onto the no-bounds marker would read as unbounded.
+                    if (Len == 0u || !bDispatchable || Start + Len > Capacity || (uint32)Start - Begin == kNoSkinnedBounds)
+                    {
+                        D.SkinnedBoundsBase = kNoSkinnedBounds;
+                        continue;
+                    }
+
+                    // Folded so the shader indexes by a mesh-global meshlet index, same trick as the pre-skin slice.
+                    D.SkinnedBoundsBase = (uint32)Start - Begin;
+                }
             }
-
-            // Position in this list is the bounds dispatch's y index, which cannot exceed the grid limit.
-            const bool bDispatchable = DispatchIndex < SceneRendererCullInternal::kMaxSkinnedBoundsDispatchY;
-            DispatchIndex++;
-
-            FSkinnedFrameData& D = Data[Slot];
-            D.FrameTag = CurrentSkinnedFrameTag;
-
-            const uint32 Begin = D.SurfaceMeshletOffset;
-            const uint32 Len   = D.SurfaceMeshletCount;
-
-            // A fold that lands on the no-bounds marker would read as unbounded, so that slice starts one entry later.
-            const uint32 Cursor = (BoundsCursor - Begin == kNoSkinnedBounds) ? BoundsCursor + 1u : BoundsCursor;
-
-            // All or nothing, because a partly written slice leaves the cull rejecting against stale data.
-            if (Len == 0u || !bDispatchable || (uint64)Cursor + Len > SkinnedMeshletBoundsCapacity)
-            {
-                D.SkinnedBoundsBase = kNoSkinnedBounds;
-                continue;
-            }
-
-            // Folded so the shader indexes by a mesh-global meshlet index, same trick as the pre-skin slice.
-            D.SkinnedBoundsBase = Cursor - Begin;
-            BoundsCursor = Cursor + Len;
-        }
+        });
 
         // A merged gap is still staged and copied, so this trades one copy region against ~1 KiB of bytes.
         constexpr uint32 kSkinnedMergeGap = 24;
@@ -885,7 +960,9 @@ namespace Lumina
         const SIZE_T MeshletDrawListSize = Math::Clamp<SIZE_T>((SIZE_T)DrawListWanted * sizeof(FUIntVector2), sizeof(FUIntVector2), kMaxDrawListBytes);
         MeshletDrawListRing[Slot].MaxBytes = kMaxDrawListBytes;
         ReserveBuffer(CL, MeshletDrawListRing[Slot], MeshletDrawListSize);
-        // Shadow views follow the camera in the list and write no visibility IDs, so the list may run past the ID range the camera's slots stay inside.
+        // Ahead of PublishSceneRoot, which hands every view's decode this table's address.
+        ReserveBuffer(CL, ViewDrawBaseRing[Slot], (uint64)GMaxCullViews * sizeof(uint32), /*bAllowShrink*/ false);
+        // Visibility IDs count from each view's region, so the list may run past the ID range as far as memory allows.
         DrawListCapacity = Math::Min<uint32>(MeshletDrawListRing[Slot].CapacityOf<FUIntVector2>(), kMaxDrawListEntries);
         if (SceneRendererCullInternal::IsDebugCapacityScaled())
         {
@@ -1040,8 +1117,9 @@ namespace Lumina
     {
         auto& LightData = Frame.Lighting.LightData;
 
-        // Only the live prefix of each array reaches the ring; the header carries where they landed.
-        LightData.Lights  = RHI::CopyTransientArray(Frame.Lighting.Lights.GetData(),  NumLiveLights);
+        // Only the sun goes up per frame, since every local light lives in the retained set the cull copies from.
+        const bool bSun   = !Frame.Lighting.Lights.IsEmpty() && EnumHasAnyFlags(Frame.Lighting.Lights[0].Flags, ELightFlags::Directional);
+        LightData.Lights  = RHI::CopyTransientArray(Frame.Lighting.Lights.GetData(), bSun ? 1u : 0u);
         LightData.Shadows = RHI::CopyTransientArray(Frame.Lighting.Shadows.GetData(), NumLiveShadows);
         const uint32 NumLightFunctions = (uint32)Frame.Lighting.LightFunctionDraws.Num();
         if (NumLightFunctions != 0 && !LightFunctionAtlas)
@@ -1056,6 +1134,7 @@ namespace Lumina
         }
         LightData.LightFunctions     = RHI::CopyTransientArray(Frame.Lighting.LightFunctions.GetData(), NumLightFunctions);
         LightData.LightFunctionAtlas = LightFunctionAtlas ? (uint32)LightFunctionAtlas.GetResourceID() : 0u;
+        LightData.ViewLayerMask      = Frame.ViewLayers.CullMask;
         SceneBindings.Lights = RHI::CopyTransient(LightData);
     }
 
@@ -1153,13 +1232,14 @@ namespace Lumina
         ProbeBufferSpan  = {};
         if (NumActiveProbes > 0)
         {
-            InitReflectionProbeTargets();
+            SyncReflectionProbeArray(Frame.ReflectionProbes.ArrayFaceSize, Frame.ReflectionProbes.ArrayProbes);
             ProbeBufferSpan = RHI::CopyTransientArray(Frame.ReflectionProbes.Probes.GetData(), Frame.ReflectionProbes.Probes.Num());
         }
 
         SceneRootShared.Materials            = Render().GetMaterialManager().GetMaterialTable();
         SceneRootShared.Collections          = Render().GetCollectionManager().GetSpan();
         SceneRootShared.MeshletDrawList      = { GetMeshletDrawList(), DrawListCapacity };
+        SceneRootShared.ViewDrawBases        = { GetViewDrawBases(), (uint32)GMaxCullViews };
         SceneRootShared.PreSkinnedVertices   = { GetPreSkinnedVerticesBuffer(), PreSkinnedVertexCapacity };
         SceneRootShared.PreSkinnedPrevPositions = { PreSkinnedPrevPositionsBuffer, PreSkinnedPrevCapacity };
         SceneRootShared.SkinnedFrameData     = { SkinnedFrameDataBuffer };
@@ -1170,6 +1250,7 @@ namespace Lumina
         PublishViewImageIndices(Frame);
         PublishFogGlobals(SceneGlobalData);
         PublishWeatherGlobals(SceneGlobalData);
+        PublishVirtualTextureGlobals(SceneGlobalData);
 
         SetSceneRoot(CL, *CurrentView, RHI::CopyTransient(SceneGlobalData));
     }
@@ -1197,6 +1278,14 @@ namespace Lumina
         }
 
         SceneGlobalData.SceneDepthIndex = (uint32)Images[(int)ENamedImage::DepthAttachment].GetResourceID();
+
+        const FSceneImage& GBufferE = Images[(int)ENamedImage::GBufferE];
+        const FSceneImage& GBufferF = Images[(int)ENamedImage::GBufferF];
+        const bool bExtension = GBufferE.IsValid() && GBufferF.IsValid() && GBufferE.GetMipUAVIndex(0) >= 0 && GBufferF.GetMipUAVIndex(0) >= 0;
+        SceneGlobalData.GBufferEIndex = bExtension ? (uint32)GBufferE.GetResourceID() : Constants::kIndexNoneU32;
+        SceneGlobalData.GBufferFIndex = bExtension ? (uint32)GBufferF.GetResourceID() : Constants::kIndexNoneU32;
+        SceneGlobalData.GBufferEUAV   = bExtension ? (uint32)GBufferE.GetMipUAVIndex(0) : Constants::kIndexNoneU32;
+        SceneGlobalData.GBufferFUAV   = bExtension ? (uint32)GBufferF.GetMipUAVIndex(0) : Constants::kIndexNoneU32;
 
         const bool bDecals = !Frame.Primitives.DecalExtracts.IsEmpty();
         SceneGlobalData.DBufferAIndex = bDecals ? (uint32)Images[(int)ENamedImage::DBufferA].GetResourceID() : Constants::kIndexNoneU32;
@@ -1248,21 +1337,25 @@ namespace Lumina
                 RHI::TGPUSpan<uint32>            SlotList;
                 RHI::TGPUSpan<FSkinnedFrameData> SkinnedData;
                 RHI::TGPUSpan<uint32>            OutWorkBase;
-                RHI::TGPUSpan<RHI::FDispatchIndirectArguments> OutDispatchArgs;
-                RHI::TGPUSpan<uint32>            WorkEntry;
+                RHI::TGPUSpan<uint32>            OutGroupCount;
             } WPC = {};
-            static_assert(sizeof(FBuildSkinWorkPC) == 80, "FBuildSkinWorkPC must match BuildSkinWork.slang.");
+            static_assert(sizeof(FBuildSkinWorkPC) == 64, "FBuildSkinWorkPC must match BuildSkinWork.slang.");
 
             WPC.SlotList        = { SkinnedSlotListBuffer, NumSkinned };
             WPC.SkinnedData     = { SkinnedFrameDataBuffer };
             WPC.OutWorkBase     = { SkinWorkBaseRing[Slot], NumSkinned };
-            WPC.OutDispatchArgs = { GetSkinDispatchArgs() };
-            WPC.WorkEntry       = { SkinWorkEntryRing[Slot], WorkEntryCount };
+            WPC.OutGroupCount   = RHI::TGPUSpan<uint32>::FromAddress(GetSkinDispatchArgs().Gpu, 1u);
 
-            DispatchCompute(CL, WorkShader, WPC, 1u, 1u, 1u);
+            // The group count is the running total the work build adds into, folded into a grid once every entry has its base.
+            const RHI::FDispatchIndirectArguments ZeroArgs = { 0u, 1u, 1u };
+            WriteBuffer(CL, GetSkinDispatchArgs().Gpu, &ZeroArgs, sizeof(ZeroArgs));
+            Barriers::TransferToCompute(CL);
+
+            const FUIntVector2 Groups = RenderUtils::FoldGroupCount(RenderUtils::GetGroupCount(NumSkinned, 64u));
+            DispatchCompute(CL, WorkShader, WPC, Groups.x, Groups.y, 1u);
 
             RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite,
-                RHI::EStageFlags::Compute | RHI::EStageFlags::IndirectArguments, RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite | RHI::EAccessFlags::IndirectRead);
+                RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite);
         }
 
         //~ Stamp each work index with its entry, one thread per entry so the stores spread over the whole GPU.
@@ -1275,19 +1368,21 @@ namespace Lumina
                 RHI::TGPUSpan<FSkinnedFrameData> SkinnedData;
                 RHI::TGPUSpan<uint32>            WorkBase;
                 RHI::TGPUSpan<uint32>            OutWorkEntry;
+                RHI::TGPUSpan<RHI::FDispatchIndirectArguments> OutDispatchArgs;
             } EPC = {};
-            static_assert(sizeof(FSkinWorkEntriesPC) == 64, "FSkinWorkEntriesPC must match SkinWorkEntries.slang.");
+            static_assert(sizeof(FSkinWorkEntriesPC) == 80, "FSkinWorkEntriesPC must match SkinWorkEntries.slang.");
 
-            EPC.SlotList     = { SkinnedSlotListBuffer, NumSkinned };
-            EPC.SkinnedData  = { SkinnedFrameDataBuffer };
-            EPC.WorkBase     = { SkinWorkBaseRing[Slot], NumSkinned };
-            EPC.OutWorkEntry = { SkinWorkEntryRing[Slot], WorkEntryCount };
+            EPC.SlotList        = { SkinnedSlotListBuffer, NumSkinned };
+            EPC.SkinnedData     = { SkinnedFrameDataBuffer };
+            EPC.WorkBase        = { SkinWorkBaseRing[Slot], NumSkinned };
+            EPC.OutWorkEntry    = { SkinWorkEntryRing[Slot], WorkEntryCount };
+            EPC.OutDispatchArgs = { GetSkinDispatchArgs() };
 
             const FUIntVector2 Groups = RenderUtils::FoldGroupCount(RenderUtils::GetGroupCount(NumSkinned, 64u));
             DispatchCompute(CL, EntryShader, EPC, Groups.x, Groups.y, 1u);
 
             RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite,
-                RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderRead);
+                RHI::EStageFlags::Compute | RHI::EStageFlags::IndirectArguments, RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::IndirectRead);
         }
 
         struct FSkinningPushConstants
@@ -1441,9 +1536,24 @@ namespace Lumina
             LastPreSkinRequested     = Mapped[6];
             LastVisIDRequired        = Mapped[9];
             LastCameraRasterDemand   = Mapped[kCameraRasterDemandSlot];
+
+#if !defined(LE_SHIPPING)
+            if (RHI::IsCollectingStats())
+            {
+                // In RenderStats.slang's word order; a listed retained slot is a proxy, so it is neither drawn nor culled.
+                const uint32* Stats = Mapped + kReadbackSlots;
+                RenderStats.NumInstancesDrawn      = Stats[1];
+                RenderStats.NumInstancesCulled     = Stats[0] - Math::Min(Stats[0], Stats[1] + Stats[2]);
+                RenderStats.NumMeshletsDrawn       = Stats[3];
+                RenderStats.NumTrianglesDrawn      = Stats[4];
+                RenderStats.NumShadowMeshletsDrawn = Stats[5];
+                RenderStats.NumImpostorsDrawn      = Stats[6];
+                RenderStats.NumFarProxiesDrawn     = Stats[7];
+            }
+#endif
         }
 
-        // Shadow views write no visibility IDs, so only the views that do push the cut coarser as they near the ID range.
+        // Each view has its own ID range, and the camera's is the one this shared cut keeps inside it, so a busy capture never coarsens the camera.
         using namespace SceneRendererCullInternal;
         const float Fill = (float)LastVisIDRequired / (float)VISBUFFER_MAX_MESHLET_SLOTS;
         float Divisor = DrawPressureLODDivisor.load(std::memory_order_relaxed);
@@ -1517,7 +1627,11 @@ namespace Lumina
             RHI::CmdMemset(CL, { GetRenderBuckets().Gpu, ViewDrawEntries * sizeof(FRenderBucketGPU) }, 0u);
         }
 
+        PrepareGpuPoses(CL, Frame);
         Barriers::TransferToCompute(CL);
+
+        // Overwrites the uploaded mirror for GPU-crowd slices, so it lands after the upload and before every bone reader.
+        EvaluateGpuPoses(CL);
 
         // Reads RetainedStatic, so it has to sit after that upload and after the barrier publishing it.
         SkinnedMeshletBoundsPass(CL, Frame);
@@ -1592,9 +1706,7 @@ namespace Lumina
             // Zeroed because zero is the one tag no frame ever stamps, so a new slot has no history.
             ReserveBuffer(CL, InstanceVisibilityBuffers[v], VisBytes);
 
-            VisCapacity = Math::Min(VisCapacity, InstanceVisibilityBuffers[v]
-                ? InstanceVisibilityBuffers[v].CapacityOf<uint32>()
-                : 0u);
+            VisCapacity = Math::Min(VisCapacity, InstanceVisibilityBuffers[v].CapacityOf<uint32>());
         }
 
         InstanceVisibilityCapacity = VisCapacity;
@@ -1602,7 +1714,7 @@ namespace Lumina
         // History is kept across a grow, since the zeroed tail is the only part with none.
         ReserveBuffer(CL, MeshletVisibilityBuffer, Math::Max<SIZE_T>(sizeof(uint32), (SIZE_T)Upload.MeshletVisibilityWords * sizeof(uint32)),
                       /*bAllowShrink*/ false, /*bPreserveContents*/ true);
-        MeshletVisibilityCapacity = MeshletVisibilityBuffer ? MeshletVisibilityBuffer.CapacityOf<uint32>() : 0u;
+        MeshletVisibilityCapacity = MeshletVisibilityBuffer.CapacityOf<uint32>();
 
         // A grow that failed leaves a buffer shorter than the slot range, and the writes below are unchecked.
         const bool bRetainedFits = RetainedCullEntryBuffer.CapacityOf<FInstanceCullEntry>() >= RetainedSlots
@@ -1634,9 +1746,15 @@ namespace Lumina
 
         // Published after the grow, so the proxy pass reads the arrays the cull reads this frame and not a retired copy.
         const uint32 ProxyCap = RetainedProxyBuffer.CapacityOf<FInstanceProxy>();
-        SceneRootShared.RetainedTransforms = bRetainedFits ? RHI::TGPUSpan<FTransform3x4>{ RetainedTransformBuffer, Math::Min(RetainedSlots, TransformCap) } : RHI::TGPUSpan<FTransform3x4>{};
-        SceneRootShared.RetainedStatic     = bRetainedFits ? RHI::TGPUSpan<FInstanceStatic>{ RetainedStaticBuffer, Math::Min(RetainedSlots, StaticCap) } : RHI::TGPUSpan<FInstanceStatic>{};
-        SceneRootShared.RetainedProxies    = bRetainedFits ? RHI::TGPUSpan<FInstanceProxy>{ RetainedProxyBuffer, Math::Min(RetainedSlots, ProxyCap) } : RHI::TGPUSpan<FInstanceProxy>{};
+        SceneRootShared.RetainedTransforms = {};
+        SceneRootShared.RetainedStatic     = {};
+        SceneRootShared.RetainedProxies    = {};
+        if (bRetainedFits)
+        {
+            SceneRootShared.RetainedTransforms = { RetainedTransformBuffer, Math::Min(RetainedSlots, TransformCap) };
+            SceneRootShared.RetainedStatic     = { RetainedStaticBuffer, Math::Min(RetainedSlots, StaticCap) };
+            SceneRootShared.RetainedProxies    = { RetainedProxyBuffer, Math::Min(RetainedSlots, ProxyCap) };
+        }
         return bRetainedFits;
     }
 
@@ -1809,19 +1927,23 @@ namespace Lumina
         PC.PreSkinArena           = { GetPreSkinnedVerticesBuffer(), PreSkinnedVertexCapacity };
         PC.OutPreSkinCursor       = RHI::TGPUSpan<uint32>::FromAddress(GetCullCounters().Address + sizeof(uint32) * 2, 1u);
         // An empty span turns the block skip off, which is the safe answer whenever the bounds are not current.
-        PC.BlockBounds            = bInstanceBlockBoundsValid && SceneRendererCullInternal::CVarInstanceBlockCull.GetValue()
-                                  ? RHI::TGPUSpan<FInstanceBlockBounds>{ InstanceBlockBoundsBuffer, (uint32)InstanceBlockBounds.Num() }
-                                  : RHI::TGPUSpan<FInstanceBlockBounds>{};
+        PC.BlockBounds            = {};
+        if (SceneRendererCullInternal::CVarInstanceBlockCull.GetValue())
+        {
+            PC.BlockBounds = CurrentInstanceBlockBounds();
+        }
 
         // An empty list turns the proxy path off in the shader, which is also what a list that failed to grow gets.
         const bool bProxies = ProxyListRing[Slot] && ProxyDrawArgsRing[Slot] && ProxyListCapacity > 0u && RetainedProxyBuffer;
         PC.OutProxyList           = bProxies ? RHI::TGPUSpan<uint32>{ ProxyListRing[Slot], ProxyListCapacity } : RHI::TGPUSpan<uint32>{};
         PC.OutProxyDrawArgs       = bProxies ? RHI::TGPUSpan<uint32>{ ProxyDrawArgsRing[Slot], 4u } : RHI::TGPUSpan<uint32>{};
-        // A two-phase camera draws the second half, which its late occlusion cull fills, so every reader indexes the list that was drawn.
-        SceneRootShared.ProxyList = bProxies ? RHI::TGPUSpan<uint32>::Slice(ProxyListRing[Slot], IsTwoPhaseView(Frame, 0u) ? ProxyListCapacity : 0u, ProxyListCapacity)
-                                             : RHI::TGPUSpan<uint32>{};
+        SceneRootShared.ProxyList = {};
         if (bProxies)
         {
+            // A two-phase camera draws the second half, which its late occlusion cull fills, so every reader indexes the list that was drawn.
+            const uint32 DrawnHalf = IsTwoPhaseView(Frame, 0u) ? ProxyListCapacity : 0u;
+            SceneRootShared.ProxyList = RHI::TGPUSpan<uint32>::Slice(ProxyListRing[Slot], DrawnHalf, ProxyListCapacity);
+
             // One four-corner strip per proxy, and each cull counts its list into the second word.
             const RHI::FDrawIndirectArguments ProxyArgs[2] = { { 4u, 0u, 0u, 0u }, { 4u, 0u, 0u, 0u } };
             WriteBuffer(CL, ProxyDrawArgsRing[Slot].Gpu, ProxyArgs, sizeof(ProxyArgs));
@@ -1831,10 +1953,13 @@ namespace Lumina
         // Blades are appended into the retained block between its upload and the cull that reads it, so grass is just more instances downstream.
         GrassScatterPass(CL);
 
-        RHI::CmdSetPipeline(CL, GetOrCreateComputePipeline(CullInstancesShader));
-        // CullInstances.slang undoes the fold with GroupID.y * MAX_DISPATCH_AXIS * LOCAL_SIZE_X.
-        const FUIntVector2 Grid = RenderUtils::FoldGroupCount(RenderUtils::GetGroupCount(RetainedSlots, 64u));
-        RHI::CmdDispatch(CL, MakeArgs(PC), Grid.x, Grid.y, 1u);
+        {
+            SCENE_GPU_SCOPE(CL, "Cull Retained Slots");
+            RHI::CmdSetPipeline(CL, GetOrCreateComputePipeline(CullInstancesShader));
+            // CullInstances.slang undoes the fold with GroupID.y * MAX_DISPATCH_AXIS * LOCAL_SIZE_X.
+            const FUIntVector2 Grid = RenderUtils::FoldGroupCount(RenderUtils::GetGroupCount(RetainedSlots, 64u));
+            RHI::CmdDispatch(CL, MakeArgs(PC), Grid.x, Grid.y, 1u);
+        }
 
         // Appends to the same list and count, which needs no barrier since both only add through the counter.
         if (bProxies)
@@ -1861,8 +1986,9 @@ namespace Lumina
             RHI::TGPUSpan<uint32>            InstanceCount;
             RHI::TGPUSpan<uint32>            OutTotals;
             RHI::TGPUSpan<RHI::FDispatchIndirectArguments> OutBlockDispatchArgs;
+            RHI::TGPUSpan<uint32>            OutViewDrawBases;
         };
-        static_assert(sizeof(FBuildDrawPrefixPC) == 136, "FBuildDrawPrefixPC must match BuildDrawPrefix.slang.");
+        static_assert(sizeof(FBuildDrawPrefixPC) == 152, "FBuildDrawPrefixPC must match BuildDrawPrefix.slang.");
 
         FBuildDrawPrefixPC PC = {};
         PC.NumViews             = Math::Max((uint32)Frame.Views.CullViews.Num(), 1u);
@@ -1875,6 +2001,7 @@ namespace Lumina
         PC.InstanceCount        = RHI::TGPUSpan<uint32>::FromAddress(GetCullCounters().Address, 4u);
         PC.OutTotals            = { GetTotals(), kTotalsSlots };
         PC.OutBlockDispatchArgs = { GetBlockDispatchArgs() };
+        PC.OutViewDrawBases     = { GetViewDrawBases(), (uint32)GMaxCullViews };
 
         DispatchCompute(CL, DrawPrefixShader, PC, 1u, 1u, 1u);
 
@@ -1925,9 +2052,8 @@ namespace Lumina
         {
             bSplitMeshletPhasesThisFrame = SceneRendererCullInternal::CVarSplitMeshletPhases.GetValue();
         }
-        // The shadow build appends to the front like an unsplit early build, since shadow levels never take two phases.
-        BPC.BuildMode          = bShadowPhase ? 2u : (bLatePass ? 1u : (bSplitMeshletPhasesThisFrame ? 0u : 2u));
-        BPC.bDeferShadows      = bShadowPhase ? 2u : (bVirtualShadowsThisFrame ? 1u : 0u);
+        BPC.BuildMode          = (uint32)SceneRendererCullInternal::MeshletBuildMode(bShadowPhase, bLatePass, bSplitMeshletPhasesThisFrame);
+        BPC.bDeferShadows      = (uint32)SceneRendererCullInternal::ShadowDeferral(bShadowPhase, bVirtualShadowsThisFrame);
         BPC.VisibilityTag      = InstanceVisibilityTag;
         BPC.PrevVisibility     = { GetInstanceVisibilityPrev(), InstanceVisibilityCapacity };
 
@@ -2008,10 +2134,10 @@ namespace Lumina
         APC.NumDraws                = NumDraws;
         APC.Slice                   = (uint32)Slice;
         APC.MaxMeshGroups           = MeshletsPerSubDraw();
-        APC.VertexPathCorners       = RHI::SupportsMeshShaders() ? 0u : (uint32)MESHLET_MAX_TRIANGLES * 3u;
+        APC.VertexPathCorners       = RHI::GetDeviceCaps().bMeshShaders ? 0u : (uint32)MESHLET_MAX_TRIANGLES * 3u;
         APC.SubDrawsPerSlice        = MeshSubDrawsPerSlice;
         APC.bSplitPhases            = bSplitMeshletPhasesThisFrame ? 1u : 0u;
-        APC.bDeferShadows           = bShadowPhase ? 2u : (bVirtualShadowsThisFrame ? 1u : 0u);
+        APC.bDeferShadows           = (uint32)SceneRendererCullInternal::ShadowDeferral(bShadowPhase, bVirtualShadowsThisFrame);
         APC.Buckets             = { GetRenderBuckets() };
         APC.Totals              = { GetTotals(), kTotalsSlots };
         APC.OutCullDispatchArgs = { GetMeshletCullDispatchArgs() };
@@ -2061,7 +2187,9 @@ namespace Lumina
         CPC.BlockList      = { GetMeshletBlocks() };
         CPC.PrevVisibility = { GetInstanceVisibilityPrev(), InstanceVisibilityCapacity };
         CPC.OutVisibility  = { GetInstanceVisibilityWrite(), InstanceVisibilityCapacity };
-        CPC.MeshletVisibility = { GetMeshletVisibility(), SceneRendererCullInternal::CVarCullMeshletVisibility.GetValue() != 0 ? MeshletVisibilityCapacity : 0u };
+        // An empty span decides the occlusion phase per instance, the A/B the console variable asks for.
+        const bool bMeshletVisibility = SceneRendererCullInternal::CVarCullMeshletVisibility.GetValue() != 0;
+        CPC.MeshletVisibility = { GetMeshletVisibility(), bMeshletVisibility ? MeshletVisibilityCapacity : 0u };
         CPC.bDeferShadows  = APC.bDeferShadows;
         CPC.CullDispatch   = APC.OutCullDispatchArgs;
         CPC.SurfaceDescs   = { SurfaceDescBuffer, UploadedSurfaceDescs };
@@ -2137,7 +2265,7 @@ namespace Lumina
         // One mesh workgroup or one vertex-path instance per surviving meshlet, so the grid is the survivor count.
         const uint32 SliceArgBase = (ArgIndex * kMeshletSliceCount + Slice) * MeshSubDrawsPerSlice;
         const RHI::FGPURange SliceArgs = GetMeshDrawArgs().Skip(SliceArgBase * sizeof(FMeshletDrawArgs));
-        const bool bMeshShaders = RHI::SupportsMeshShaders();
+        const bool bMeshShaders = RHI::GetDeviceCaps().bMeshShaders;
 
         if (Ctx.ShadowViews.Count > 0u)
         {
@@ -2171,7 +2299,9 @@ namespace Lumina
         {
             return;
         }
-        RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite, RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferRead);
+        // Transfer too, ordering this copy after the one this slot took kFramesInFlight frames ago.
+        RHI::CmdBarrier(CL, RHI::EStageFlags::Compute | RHI::EStageFlags::Transfer, RHI::EAccessFlags::ShaderWrite | RHI::EAccessFlags::TransferWrite,
+            RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferRead | RHI::EAccessFlags::TransferWrite);
         RHI::CmdMemcpy(CL, { MeshletBoundReadback[Slot].Gpu, sizeof(uint32) * kTotalsSlots }, { GetTotals().Gpu, sizeof(uint32) * kTotalsSlots });
         const RHI::FGPURange Demand = { MeshletBoundReadback[Slot].Gpu + sizeof(uint32) * kCameraRasterDemandSlot, sizeof(uint32) };
         if (bCameraComputeRasterCounting)
@@ -2184,4 +2314,72 @@ namespace Lumina
         }
         RHI::CmdBarrier(CL, RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferWrite, RHI::EStageFlags::Host, RHI::EAccessFlags::HostRead);
     }
+
+#if !defined(LE_SHIPPING)
+    // Before CopyCullTotalsForReadback, whose host barrier also covers the copy made here.
+    void FDefaultSceneRenderer::RenderStatsPass(RHI::FCmdListH CL)
+    {
+        static const FShaderH StatsShader = FShaderLibrary::Get("RenderStats.slang");
+        const uint8 Slot = CurrentFrameSlot;
+        if (!RHI::IsCollectingStats() || StatsShader == nullptr || RenderFrame == nullptr || !bCullBucketsValid
+            || MeshletBoundReadback[Slot].Gpu == 0 || !GetTotals())
+        {
+            return;
+        }
+
+        SCENE_GPU_SCOPE(CL, "Render Stats");
+
+        struct FRenderStatsPC
+        {
+            uint32 NumViews;
+            uint32 NumDraws;
+            uint32 NumWorkerGroups;
+            uint32 ShadowComputeLayerCapacity;
+            RHI::TGPUSpan<FRenderBucketGPU>   Buckets;
+            RHI::TGPUSpan<FInstanceCullEntry> RetainedCullEntries;
+            RHI::TGPUSpan<uint32>             InstanceCount;
+            RHI::TGPUSpan<FUIntVector2>       InstanceViewRanges;
+            RHI::TGPUSpan<uint32>             ProxyDrawArgs;
+            RHI::TGPUSpan<uint32>             ShadowComputeCursors;
+            RHI::TGPUSpan<uint32>             OutStats;
+        };
+        static_assert(sizeof(FRenderStatsPC) == 128, "FRenderStatsPC must match RenderStats.slang.");
+
+        const FFrameData& Frame = *RenderFrame;
+        const RHI::FGPURange Stats = GetTotals().Sub(sizeof(uint32) * kTotalsSlots, sizeof(uint32) * kRenderStatsWords);
+        constexpr uint32 DrawArgsWords = sizeof(RHI::FDrawIndirectArguments) / sizeof(uint32);
+        const bool bProxies = ProxyDrawArgsRing[Slot] && !SceneRootShared.ProxyList.IsEmpty();
+
+        FRenderStatsPC PC = {};
+        PC.NumViews            = (uint32)Frame.Views.CullViews.Num();
+        PC.NumDraws            = Math::Max(Frame.Views.NumDrawsPerView, 1u);
+        PC.NumWorkerGroups     = 64u;
+        PC.Buckets             = { GetRenderBuckets(), PC.NumViews * PC.NumDraws };
+        PC.RetainedCullEntries = { RetainedCullEntryBuffer, Math::Min(Frame.Geometry.RetainedUpload.SlotCount, RetainedCullEntryBuffer.CapacityOf<FInstanceCullEntry>()) };
+        PC.InstanceCount       = RHI::TGPUSpan<uint32>::FromAddress(GetCullCounters().Address, 1u);
+        PC.InstanceViewRanges  = { GetInstanceViewRanges() };
+        // The args DrawFarProxies draws with, which count the half SceneRootShared.ProxyList points at.
+        PC.ProxyDrawArgs       = bProxies ? RHI::TGPUSpan<uint32>::Slice(ProxyDrawArgsRing[Slot], IsTwoPhaseView(Frame, 0u) ? DrawArgsWords : 0u, DrawArgsWords)
+                                          : RHI::TGPUSpan<uint32>{};
+        // Meshlets the shadow compute raster took never reach a bucket, and its cursors count demand even while it is off.
+        if (bVirtualShadowsThisFrame && VirtualShadowResources.bComputeRasterActive)
+        {
+            PC.ShadowComputeCursors       = GetVirtualShadowComputeCursors();
+            PC.ShadowComputeLayerCapacity = VSM_COMPUTE_RASTER_CAPACITY;
+        }
+        PC.OutStats            = RHI::TGPUSpan<uint32>::FromAddress(Stats.Address, kRenderStatsWords);
+
+        RHI::CmdMemset(CL, Stats, 0u);
+        RHI::CmdBarrier(CL,
+            RHI::EStageFlags::Compute | RHI::EStageFlags::Transfer, RHI::EAccessFlags::ShaderWrite | RHI::EAccessFlags::TransferWrite,
+            RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderRead | RHI::EAccessFlags::ShaderWrite);
+
+        // One group per camera bucket, then the workers that stride over the instance and proxy lists.
+        const FUIntVector2 Grid = RenderUtils::FoldGroupCount(PC.NumDraws + PC.NumWorkerGroups);
+        DispatchCompute(CL, StatsShader, PC, Grid.x, Grid.y, 1u);
+
+        RHI::CmdBarrier(CL, RHI::EStageFlags::Compute, RHI::EAccessFlags::ShaderWrite, RHI::EStageFlags::Transfer, RHI::EAccessFlags::TransferRead);
+        RHI::CmdMemcpy(CL, { MeshletBoundReadback[Slot].Gpu + sizeof(uint32) * kReadbackSlots, Stats.Size }, Stats);
+    }
+#endif
 }

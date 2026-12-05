@@ -766,7 +766,7 @@ namespace Lumina
 
                 if (Value.IsSet())
                 {
-                    AutoCompleteCandidates.Emplace(Name, Var.Hint, Value.GetValue(), Score);
+                    AutoCompleteCandidates.Emplace(Name, Var->Hint, Value.GetValue(), Score);
                 }
             }
         }

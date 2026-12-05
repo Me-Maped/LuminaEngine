@@ -3,6 +3,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Lumina;
 
 namespace LuminaSharp;
@@ -47,14 +48,14 @@ internal sealed class FrameMarshalTarget : NativeObject
 
     // An async body that yields once, so the token is observably running before the tick completes it.
     [Function]
-    public async System.Threading.Tasks.Task MarshalAsync(int Value)
+    public async Task MarshalAsync(int Value)
     {
-        AsyncGate = new System.Threading.Tasks.TaskCompletionSource();
+        AsyncGate = new TaskCompletionSource();
         await AsyncGate.Task;
         AsyncSeen = Value;
     }
 
-    internal static System.Threading.Tasks.TaskCompletionSource? AsyncGate;
+    internal static TaskCompletionSource? AsyncGate;
     internal static int AsyncSeen;
 
     // A delegate and an instanced struct name the slot they view, which the frame binder used to refuse.
@@ -1129,6 +1130,138 @@ internal static unsafe class InteropTestHooks
         }
     }
 
+    // Failure bits for Sync on a component (replicated), a component setting Change or Rate, a plain struct, Quantize without Sync and a Change handler of the wrong shape (all refused), and an CEntityScript (kept).
+    [ManagedExport]
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    public static int Test_CompileComponentSync()
+    {
+        const string Component = """
+            using Lumina;
+            using LuminaSharp;
+            [Reflect]
+            public partial struct SyncProbeData : IComponent<SyncProbeData>
+            {
+                [Property(Sync)] public float Health;
+                [Property] public float Local;
+            }
+            """;
+        const string ComponentWithChange = """
+            using Lumina;
+            using LuminaSharp;
+            [Reflect]
+            public partial struct SyncChangeProbeData : IComponent<SyncChangeProbeData>
+            {
+                [Property(Sync, Change = "OnHealth")] public float Health;
+            }
+            """;
+        const string PlainStruct = """
+            using Lumina;
+            using LuminaSharp;
+            [Reflect]
+            public partial struct SyncPlainProbeData : INativeStruct<SyncPlainProbeData>
+            {
+                [Property(Sync)] public float Health;
+            }
+            """;
+        const string Script = """
+            using Lumina;
+            using LuminaSharp;
+            public partial class SyncProbeScript : CEntityScript
+            {
+                [Property(Sync = ESyncFlags.FromOwner, Change = nameof(OnHealth), Validate = nameof(IsHealthy), Quantize = 0.25, Rate = 20)] public float Health;
+                void OnHealth(float Old, float New) { }
+                bool IsHealthy(float Proposed) => Proposed >= 0.0f;
+            }
+            """;
+        const string ComponentWithRate = """
+            using Lumina;
+            using LuminaSharp;
+            [Reflect]
+            public partial struct SyncRateProbeData : IComponent<SyncRateProbeData>
+            {
+                [Property(Sync, Rate = 10)] public float Health;
+            }
+            """;
+        const string QuantizeWithoutSync = """
+            using Lumina;
+            using LuminaSharp;
+            public partial class SyncQuantizeProbeScript : CEntityScript
+            {
+                [Property(Quantize = 0.5)] public float Health;
+            }
+            """;
+        const string WrongChangeHandler = """
+            using Lumina;
+            using LuminaSharp;
+            public partial class SyncHandlerProbeScript : CEntityScript
+            {
+                [Property(Sync, Change = nameof(OnHealth))] public float Health;
+                void OnHealth(int Value) { }
+            }
+            """;
+
+        int Failures = 0;
+        FScriptImage? Image = ScriptCompiler.Compile("ComponentSyncProbe", new[] { ("ComponentSyncProbe.cs", Component) });
+        if (Image is not { } Compiled)
+        {
+            Failures |= 1;
+        }
+        else
+        {
+            var Context = new ScriptLoadContext("ComponentSyncProbe");
+            try
+            {
+                Type[] Types = Context.LoadScriptAssembly("ComponentSyncProbe", Compiled).GetTypes();
+                var Library = new TypeLibrary(Types);
+                Type Probe = Types.First(Candidate => Candidate.Name == "SyncProbeData");
+                System.Collections.Generic.IReadOnlyList<ScriptProperty> Properties = Library.Describe(Probe).Properties;
+                if (!Properties.First(Property => Property.Name == "Health").ExtraFlags.HasFlag(EPropertyFlags.Sync))
+                {
+                    Failures |= 2;
+                }
+                if (Properties.First(Property => Property.Name == "Local").ExtraFlags.HasFlag(EPropertyFlags.Sync))
+                {
+                    Failures |= 4;
+                }
+            }
+            catch (Exception Error)
+            {
+                Native.Log(ELogLevel.Error, "ComponentSyncProbe threw " + Error);
+                Failures |= 8;
+            }
+            finally
+            {
+                Context.Unload();
+            }
+        }
+
+        if (ScriptCompiler.Compile("SyncChangeProbe", new[] { ("SyncChangeProbe.cs", ComponentWithChange) }) != null)
+        {
+            Failures |= 16;
+        }
+        if (ScriptCompiler.Compile("SyncPlainProbe", new[] { ("SyncPlainProbe.cs", PlainStruct) }) != null)
+        {
+            Failures |= 32;
+        }
+        if (ScriptCompiler.Compile("SyncScriptProbe", new[] { ("SyncScriptProbe.cs", Script) }) == null)
+        {
+            Failures |= 64;
+        }
+        if (ScriptCompiler.Compile("SyncRateProbe", new[] { ("SyncRateProbe.cs", ComponentWithRate) }) != null)
+        {
+            Failures |= 128;
+        }
+        if (ScriptCompiler.Compile("SyncQuantizeProbe", new[] { ("SyncQuantizeProbe.cs", QuantizeWithoutSync) }) != null)
+        {
+            Failures |= 256;
+        }
+        if (ScriptCompiler.Compile("SyncHandlerProbe", new[] { ("SyncHandlerProbe.cs", WrongChangeHandler) }) != null)
+        {
+            Failures |= 512;
+        }
+        return Failures;
+    }
+
     // Failure bits for Get and TryGet on an instanced struct holding an SInteropOpaqueStruct, and on an unbound one.
     [ManagedExport]
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
@@ -1326,6 +1459,41 @@ internal static unsafe class InteropTestHooks
         }
         return Sum;
     }
+
+    // Keeps a transform reference across calls, as an entity script keeps its own.
+    private sealed class KeptTransform(Lumina.CWorld InWorld, FEntity InEntity)
+    {
+        public readonly Lumina.CWorld World = InWorld;
+        public readonly FEntity Entity = InEntity;
+        public readonly TComponentRef<STransformComponent> Ref = InWorld.TryGetComponent<STransformComponent>(InEntity)!.Value;
+    }
+
+    [ManagedExport]
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    public static IntPtr Test_ComponentReadsBind(IntPtr World, uint Entity)
+        => GCHandle.ToIntPtr(GCHandle.Alloc(new KeptTransform(new Lumina.CWorld(World), new FEntity(Entity))));
+
+    // Mode 0 reads through the world, 1 reads through the kept reference, 2 writes through it.
+    [ManagedExport]
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    public static float Test_ComponentReadsRun(IntPtr Handle, int Mode)
+    {
+        KeptTransform Kept = (KeptTransform)GCHandle.FromIntPtr(Handle).Target!;
+        switch (Mode)
+        {
+            case 0:
+                return Kept.World.ReadComponent<STransformComponent>(Kept.Entity).Transform.Location.Y;
+            case 1:
+                return Kept.Ref.Read().Transform.Location.Y;
+            default:
+                Kept.Ref.Get().Transform.Location.Y += 1.0f;
+                return Kept.Ref.Read().Transform.Location.Y;
+        }
+    }
+
+    [ManagedExport]
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    public static void Test_ComponentReadsRelease(IntPtr Handle) => GCHandle.FromIntPtr(Handle).Free();
 }
 
 // A script event with no native counterpart, laid out from C# alone and padded so its alignment is not four.

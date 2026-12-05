@@ -77,8 +77,8 @@ namespace Lumina
 
     private:
 
-        ECS::TQuery<ECS::Read<SPostProcessComponent>, ECS::Read<STransformComponent>, ECS::Without<SDisabledTag>> Volumes;
-        ECS::TQuery<ECS::Write<SCameraComponent>, ECS::Read<STransformComponent>> Cameras;
+        ECS::TQuery<ECS::Read<SPostProcessComponent>, ECS::Read<SGlobalTransformComponent>> Volumes;
+        ECS::TQuery<ECS::Write<SCameraComponent>, ECS::Read<STransformComponent>, ECS::Read<SGlobalTransformComponent>, ECS::Allow<SDisabledTag>> Cameras;
         TResMut<FResolvedSceneView> ResolvedView;
         TResMut<SCameraGlobalState> GlobalState;
     };

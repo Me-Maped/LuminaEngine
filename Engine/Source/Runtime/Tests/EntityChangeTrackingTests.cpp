@@ -6,6 +6,7 @@
 #include "World/World.h"
 #include "World/Entity/Systems/CameraRigSystem.h"
 #include "WorldTestAccess.h"
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
 
@@ -45,7 +46,7 @@ namespace EntityChangeTrackingTestsInternal
     ECS::FEntity CreatePlaced(ECS::FRegistry& Registry)
     {
         const ECS::FEntity Entity = Registry.Create();
-        Registry.Emplace<STransformComponent>(Entity).Bind(Registry, Entity);
+        Registry.Emplace<STransformComponent>(Entity);
         return Entity;
     }
 
@@ -197,11 +198,35 @@ TEST(EntityChangeTracking, SettledCameraRigLeavesItsTransformUnchanged)
     ExpectRigsChanged(Step(), true);
     ExpectRigsChanged(Step(), false);
 
-    Registry.Get<STransformComponent>(Target).SetLocalLocation(FVector3(5.0f, 0.0f, 0.0f));
+    Registry.Get<STransformComponent>(Target).SetLocation(FVector3(5.0f, 0.0f, 0.0f));
     ExpectRigsChanged(Step(), true);
-    EXPECT_GT(Registry.Get<STransformComponent>(Follower).GetWorldLocation().x, 0.0f) << "the follower lags toward the moved target";
-    EXPECT_NEAR(Registry.Get<STransformComponent>(Arm).GetWorldLocation().x, 5.0f, 1e-4f) << "the arm pivot has no lag by default";
+    EXPECT_GT(ECS::Utils::ComputeWorldTransform(Registry, Follower).GetLocation().x, 0.0f) << "the follower lags toward the moved target";
+    EXPECT_NEAR(ECS::Utils::ComputeWorldTransform(Registry, Arm).GetLocation().x, 5.0f, 1e-4f) << "the arm pivot has no lag by default";
 
     System->OnTeardown(SExclusiveContext(FWorldTestAccess::SystemContext(*World)));
     System->SetOwningWorld(nullptr);
+}
+
+TEST(EntityChangeTracking, WorldTransformAccessorsStampOnlyARealMove)
+{
+    RegisterPendingTypes();
+    TStrongObjectPtr<CWorld> World(NewObject<CWorld>(nullptr, FName("WorldAccessorChangeTestWorld"), FGuid::New(), OF_Transient));
+    ECS::FRegistry& Registry = World->GetEntityRegistry();
+    Registry.TrackChanges<STransformComponent>();
+    const ECS::FEntity Entity = CreatePlaced(Registry);
+    const FTransform Placed = World->GetEntityTransform(Entity);
+
+    uint32 Since = Registry.AdvanceChangeTick();
+    (void)World->GetEntityLocation(Entity);
+    (void)World->GetEntityRotation(Entity);
+    World->SetEntityLocation(Entity, Placed.GetLocation());
+    World->SetEntityRotation(Entity, Placed.GetRotation());
+    World->SetEntityScale(Entity, Placed.GetScale());
+    World->SetEntityTransform(Entity, Placed);
+    World->TranslateEntity(Entity, FVector3(0.0f));
+    EXPECT_FALSE(HasChangedSince<STransformComponent>(Registry, Entity, Since)) << "reading or re-asserting the same transform is not a move";
+
+    Since = Registry.AdvanceChangeTick();
+    World->SetEntityLocation(Entity, Placed.GetLocation() + FVector3(1.0f, 0.0f, 0.0f));
+    EXPECT_TRUE(HasChangedSince<STransformComponent>(Registry, Entity, Since));
 }

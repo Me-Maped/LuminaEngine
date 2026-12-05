@@ -5,6 +5,7 @@
 
 #include <box3d/box3d.h>
 
+#include "AI/Avoidance/AvoidanceGrid.h"
 #include "Box3DTaskBridge.h"
 #include "Containers/HashTable.h"
 #include "World/ECS/EntityMap.h"
@@ -30,7 +31,6 @@ namespace Lumina
     struct SDefaultWorldSettings;
     struct SRagdollComponent;
     struct SRagdollLocomotionComponent;
-    struct STransformComponent;
     struct SMeshCollision;
     struct SMeshColliderComponent;
     class CMesh;
@@ -87,13 +87,14 @@ namespace Lumina::Physics
 
         TOwnedGeometry<b3MeshData> Mesh;
         TOwnedGeometry<b3HullData> Hull;
+        // Turned a quarter about Y with its first sample on the patch's maximum Z edge, which the body placement undoes.
+        TOwnedGeometry<b3HeightFieldData> HeightField;
     };
 
     // Box3D keeps pointing at a mesh or height field while the shape lives, so the body holds what was built for it, or a ref on what it shares.
     struct FBodyGeometry
     {
         TOwnedGeometry<b3MeshData>          Mesh;
-        TOwnedGeometry<b3HeightFieldData>   HeightField;
         TSharedPtr<const FCollisionShape>   Shape;
     };
 
@@ -124,6 +125,10 @@ namespace Lumina::Physics
 
         FVector3                SurfaceLinearVelocity = FVector3(0.0f);
         FVector3                SurfaceAngularVelocity = FVector3(0.0f);
+
+        // World axes a motion lock joint holds once the body exists, since a Box3D body itself only fixes all rotation or none.
+        bool                    bLockLinear[3] = { false, false, false };
+        int32                   FreeRotationAxis = Constants::kIndexNone;
     };
 
     // Contact snapshot resolved from Box3D's post-step event arrays and dispatched on the game thread.
@@ -149,6 +154,62 @@ namespace Lumina::Physics
         SCharacterPhysicsComponent*     Physics;
         SCharacterMovementComponent*    Movement;
         ECS::FEntity                    Entity = ECS::NullEntity;
+        uint32                          ContactIndex = 0;
+        // A character stepped on its own has no contact pass, so it meets other characters through their proxies instead.
+        bool                            bProxyCharacterContacts = false;
+        // Longer than a fixed step for a character past the LOD distance, which moves once for the steps it held.
+        float                           StepDt = 0.0f;
+    };
+
+    // A character as the contact pass sees it, posed after the mover so every pair reads the same snapshot.
+    struct FCharacterContactBody
+    {
+        FPhysicsCharacterHandle*        Character = nullptr;
+        SCollisionProfile               Profile{};
+        ECS::FEntity                    Entity = ECS::NullEntity;
+        float                           Bottom = 0.0f;
+        float                           Top = 0.0f;
+        float                           Radius = 0.0f;
+        float                           InvMass = 0.0f;
+        // A bound on how far the step can carry it, so a pair is bounded whenever either side could close the gap.
+        float                           Reach = 0.0f;
+        // Only a character stepped this substep yields, the rest hold still like a wall.
+        bool                            bMovable = false;
+        bool                            bCollides = false;
+    };
+
+    inline constexpr int32 kMaxCharacterPlanes = 16;
+
+    // What a substep owes one character, decided in parallel and finished serially only where Box3D gets written.
+    enum class ECharacterPrep : uint8
+    {
+        Skip,
+        Hold,
+        Rest,
+        Step,
+        Serial,
+    };
+
+    // Counts for one run of the dense character pool, so the parallel fill knows where each run writes.
+    struct FCharacterPrepChunk
+    {
+        uint32  ContactStart = 0;
+        uint32  WorkStart = 0;
+        uint32  Contacts = 0;
+        uint32  Works = 0;
+        uint32  Resting = 0;
+        uint32  Sources = 0;
+        float   MaxRadius = 0.0f;
+        float   MaxReach = 0.0f;
+    };
+
+    // The neighbors bounding one step, each a plane fixed where the step began.
+    struct FCharacterPlanes
+    {
+        b3Vec3  Normals[kMaxCharacterPlanes];
+        // How far toward the neighbor this step may close, negative when it starts overlapped and has to back out.
+        float   Allowed[kMaxCharacterPlanes];
+        int32   Count = 0;
     };
 
     struct FPendingCharacterPush
@@ -165,12 +226,36 @@ namespace Lumina::Physics
         TVector<SCharacterLandedEvent>  Landings;
         TVector<SCharacterJumpedEvent>  Jumps;
 
+        // Resting characters a stepped one leaned on, woken after the fan-out since another thread owns them.
+        TVector<FPhysicsCharacterHandle*> Wakes;
         void Clear()
         {
             Pushes.Reset();
             Landings.Reset();
             Jumps.Reset();
+            Wakes.Reset();
         }
+    };
+
+    // Wall time of the last Update's phases summed over its fixed steps, which benchmarks and the character budget read.
+    struct FPhysicsUpdateTimings
+    {
+        double SyncMs           = 0.0;
+        double InterpMs         = 0.0;
+        double LatchMs          = 0.0;
+        double WorldStepMs      = 0.0;
+        double DrainMs          = 0.0;
+        double CharacterPrepMs  = 0.0;
+        double CharacterStepMs  = 0.0;
+        double CharacterContactMs = 0.0;
+        double CharacterApplyMs = 0.0;
+        // Box3D's own stage times for the last step.
+        b3Profile LastStepProfile{};
+        uint32 Steps               = 0;
+        // Steps the frame owed but could not afford, which the scene dropped instead of spiraling.
+        uint32 DroppedSteps        = 0;
+        uint32 SteppedCharacters   = 0;
+        uint32 RestingCharacters   = 0;
     };
 
     class RUNTIME_API FBox3DPhysicsScene : public IPhysicsScene
@@ -208,6 +293,10 @@ namespace Lumina::Physics
                          const FVector3& WorldUp, float Gravity, float Dt);
         void PoseVehicleWheels();
         void StepCharacter(const FCharacterWork& Work, float FixedDt, uint32 ThreadSlot);
+        // Poses every character for the step and buckets them, so a mover can find its neighbors without touching Box3D.
+        void BuildCharacterContacts();
+        // Each side of a pair closes its inverse-mass share of the gap, so two stepped characters can at most meet.
+        void GatherCharacterPlanes(const FCharacterWork& Work, float Reach, FCharacterPlanes& Out, uint32 ThreadSlot);
         void LatchCharacterInput();
 
         bool GetCharacterNetState(ECS::FEntity Entity, FCharacterNetState& Out) const override;
@@ -218,12 +307,21 @@ namespace Lumina::Physics
         // Teleports and ground seating, shared by the loop and an isolated step. False means no collide-and-solve is owed.
         bool ResolveCharacterPreStep(ECS::FEntity Entity, SCharacterPhysicsComponent& Physics, SCharacterMovementComponent& Movement);
 
+        // Serial returns before anything that writes Box3D unless bMayWriteBox3D, so the same call finishes the job on one thread.
+        ECharacterPrep PrepareCharacter(ECS::FRegistry& Registry, ECS::FEntity Entity, SCharacterPhysicsComponent& Physics,
+            SCharacterMovementComponent& Movement, float FixedDt, bool bMayWriteBox3D);
+
         // Sends the landings and jumps a step recorded, which turn readable at the next sync point.
         void DeliverCharacterEvents(const FCharacterPushBucket& Bucket);
         void FollowTransform(ECS::FRegistry& Registry, ECS::FEntity Entity, SCharacterPhysicsComponent& Physics,
-            SCharacterMovementComponent& Movement, float FixedDt);
+            SCharacterMovementComponent& Movement);
         void BuildInterpolatedTransforms(float Alpha);
+        // Writes the interpolated poses inside a window that QueueMovedBodies never reads back.
         void ApplyInterpolatedTransforms(bool bCarriersOnly);
+        void WriteInterpolatedTransforms(ECS::FRegistry& Registry, bool bCarriersOnly);
+
+        // Marks every body whose transform changed since physics last looked, the way a Bevy system reads Changed against its last run.
+        void QueueMovedBodies(ECS::FRegistry& Registry);
 
         EPhysicsBodyStatus GetBodyStatus(ECS::FEntity Entity) const override;
         bool TryGetBodyState(ECS::FEntity Entity, FPhysicsBodyState& Out) const override;
@@ -256,6 +354,12 @@ namespace Lumina::Physics
         void OnRigidBodyComponentUpdated(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnRigidBodyComponentConstructed(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnRigidBodyComponentDestroyed(ECS::FRegistry& Registry, ECS::FEntity Entity);
+
+        // Disabling or enabling an entity takes its bodies out of the world or puts them back, applied with the other pending body work.
+        void OnEntityDisablingChanged(ECS::FRegistry& Registry, ECS::FEntity Entity);
+        void ApplyPendingEnableChanges(ECS::FRegistry& Registry);
+        void ApplyEntityEnabled(ECS::FRegistry& Registry, ECS::FEntity Entity, bool bEnabled);
+        void ApplyCharacterEnabled(FPhysicsCharacterHandle& Character, bool bEnabled);
         void OnColliderComponentAdded(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnColliderComponentRemoved(ECS::FRegistry& Registry, ECS::FEntity Entity);
 
@@ -318,12 +422,15 @@ namespace Lumina::Physics
         void SetSurfaceVelocity(ECS::FEntity Entity, const FVector3& Linear, const FVector3& Angular) override;
 
         b3WorldId GetWorldId() const { return WorldId; }
+        const FPhysicsUpdateTimings& GetLastUpdateTimings() const { return LastUpdateTimings; }
+        // Out of line, since a caller linking its own Box3D cannot read this world through it.
+        b3Counters GetWorldCounters() const;
 
         // Handle table translating the engine's opaque uint32 body id to Box3D's generational b3BodyId.
         b3BodyId ResolveBody(uint32 BodyID) const;
         uint32 RegisterBody(b3BodyId BodyId);
         void UnregisterBody(uint32 BodyID);
-        // False when Count more bodies would pass MaxBodies, warning once per scene.
+        // False when Count more rigid, ragdoll or anchor bodies would pass MaxBodies, warning once per scene.
         bool HasBodyCapacity(uint32 Count);
 
         const b3HullData* GetOrCreateBoxHull(const FVector3& HalfExtent);
@@ -332,7 +439,7 @@ namespace Lumina::Physics
         const b3HullData* GetOrCreateMeshHull(const CMesh* Mesh);
         const b3MeshData* GetOrCreateTriangleMesh(const CMesh* Mesh);
 
-        bool BuildCompoundShapes(const SCompoundColliderComponent& Comp, const STransformComponent& Transform, TVector<FPendingShape>& OutShapes);
+        bool BuildCompoundShapes(const SCompoundColliderComponent& Comp, const FVector3& Scale, TVector<FPendingShape>& OutShapes);
         bool BuildMeshCollision(const SMeshCollision& Collision, const FVector3& Scale, FRigidBodyBuildResult& Out);
 
         // Geometry held by live bodies, built for each body alone rather than drawn from a shared cache.
@@ -349,6 +456,12 @@ namespace Lumina::Physics
 
         void StoreBodyMaterial(uint32 BodyID, const FRigidBodyBuildResult& Build);
         void ClearBodyMaterial(uint32 BodyID);
+
+        // Box3D has no world body, so whatever is anchored to the world hangs off one shared static body at the origin.
+        b3BodyId EnsureWorldAnchorBody();
+
+        // Holds the build's axis locks with a motion lock joint from the world anchor, framed at the body's spawn pose.
+        void LockBodyMotion(b3BodyId BodyId, const FRigidBodyBuildResult& Build);
 
     private:
 
@@ -370,6 +483,8 @@ namespace Lumina::Physics
             uint32 GroupID = 0;
             ECS::FEntity Owner = ECS::NullEntity;
             TVector<FRigidBodyBuildResult> Builds;
+            // The XZ rectangle of each height field, min x and z then max x and z.
+            TVector<FVector4> HeightFieldAreas;
         };
         TVector<FPendingStaticGroup> PendingStaticGroups;
 
@@ -542,6 +657,7 @@ namespace Lumina::Physics
         TVector<ECS::FEntity> PendingRigidBodies;
         TVector<ECS::FEntity> PendingCharacters;
         TVector<ECS::FEntity> PendingCharacterUpdates;
+        TVector<ECS::FEntity> PendingEnableChanges;
         TVector<SCharacterCrouchEvent> CrouchEvents;
 
         // A rebuilt body's motion, carried from the body it replaces so a runtime resize does not stop it dead.
@@ -601,6 +717,35 @@ namespace Lumina::Physics
 
         TVector<FCharacterWork>                 CharacterWorkScratch;
         TVector<FCharacterPushBucket>           CharacterPushScratch;
+        TVector<ECharacterPrep>                 CharacterPrepStates;
+        TVector<SCharacterMovementComponent*>   CharacterPrepMovements;
+        TVector<FCharacterPrepChunk>            CharacterPrepChunks;
+        // Set per work item whose sleeping proxy has to follow, woken in work order after the fan-out since that moves solver sets.
+        TVector<uint8>                          CharacterProxyWakes;
+        TVector<FCharacterContactBody>          CharacterContacts;
+        TVector<float>                          CharacterContactX;
+        TVector<float>                          CharacterContactZ;
+        Avoidance::FAvoidanceGrid               CharacterContactGrid;
+        float                                   CharacterContactMaxRadius = 0.0f;
+        float                                   CharacterContactMaxReach = 0.0f;
+
+        // The camera and last step's relevance sources, within CharacterLODRangeSq of which characters stay exact.
+        TVector<FVector3>                       CharacterRelevancePoints;
+        TVector<FVector3>                       CharacterRelevanceSources;
+        float                                   CharacterLODRangeSq = 0.0f;
+        uint32                                  CharacterLODInterval = 1;
+        // Bodies the last drain saw moving as center and reach, which keep characters near them exact.
+        TVector<FVector4>                       AwakeBodyReach;
+
+        FPhysicsUpdateTimings                   LastUpdateTimings;
+        // Per move event of the last drain, its body record and its staging slot.
+        TVector<FBodyRecord*>                   DrainRecords;
+        TVector<uint32>                         DrainSlots;
+        // Where physics last read transforms, moved past its own writes.
+        ECS::FChangeCursor                      BodySyncCursor;
+        TVector<ECS::FEntity>                   MovedBodyScratch;
+        // Smoothed wall time of one fixed step, which decides how many steps a frame can afford.
+        double                                  AverageStepSeconds = 0.0;
 
 
         TVector<FRigidBodyBuildResult>          BatchBuildScratch;
@@ -697,9 +842,14 @@ namespace Lumina::Physics
                 CurrQx.Emplace(); CurrQy.Emplace(); CurrQz.Emplace(); CurrQw.Emplace();
             }
 
-            void Resize(size_t Count)
+            // Every slot past the old count is written by the caller, so the pose arrays grow without zeroing.
+            void GrowForOverwrite(size_t Count)
             {
-                Truncate(Count);
+                const int32 N = IntCastChecked<int32>(Count);
+                Entities.SetNum(N); Flags.SetNumUninitialized(N);
+                PrevPos.SetNumUninitialized(N); CurrPos.SetNumUninitialized(N);
+                PrevQx.SetNumUninitialized(N); PrevQy.SetNumUninitialized(N); PrevQz.SetNumUninitialized(N); PrevQw.SetNumUninitialized(N);
+                CurrQx.SetNumUninitialized(N); CurrQy.SetNumUninitialized(N); CurrQz.SetNumUninitialized(N); CurrQw.SetNumUninitialized(N);
             }
 
             void EnsureLerpCapacity()

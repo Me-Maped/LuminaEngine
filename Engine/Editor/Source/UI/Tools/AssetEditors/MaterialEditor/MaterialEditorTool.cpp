@@ -4,6 +4,7 @@
 #include "MaterialEditorTool.h"
 #include "Assets/AssetTypes/Material/Material.h"
 #include "Assets/AssetTypes/Textures/Texture.h"
+#include "Config/Config.h"
 #include "Core/Engine/Engine.h"
 #include "Core/Object/Cast.h"
 #include "Core/Object/Class.h"
@@ -93,6 +94,7 @@ namespace Lumina
         };
         NodeGraph->Initialize();
         NodeGraph->SetTransactionManager(&GetTransactionManager());
+        ResetAutoCompileBaseline();
         NodeGraph->SetNodeSelectedCallback( [this] (CEdGraphNode* Node)
         {
             if (Node != SelectedNode)
@@ -175,7 +177,7 @@ namespace Lumina
         ParticleEntity = World->ConstructEntity("ParticlePreview");
         World->EmplaceComponent<SParticleSystemComponent>(ParticleEntity);
 
-        const STransformComponent& MeshTransform = World->GetComponent<STransformComponent>(MeshEntity);
+        const STransformComponent& MeshTransform = World->GetComponent<ECS::Read<STransformComponent>>(MeshEntity);
 
         LightFunctionSpotEntity = World->ConstructEntity("LightFunctionPreview");
         SSpotLightComponent& Spot = World->EmplaceComponent<SSpotLightComponent>(LightFunctionSpotEntity);
@@ -183,11 +185,11 @@ namespace Lumina
         Spot.Attenuation    = 10.0f;
         Spot.OuterConeAngle = 30.0f;
         Spot.InnerConeAngle = 28.0f;
-        const FVector3 SpotPosition = MeshTransform.GetLocalLocation() + FVector3(0.0f, 2.0f, 3.0f);
+        const FVector3 SpotPosition = MeshTransform.GetLocation() + FVector3(0.0f, 2.0f, 3.0f);
         STransformComponent& SpotTransform = World->GetComponent<STransformComponent>(LightFunctionSpotEntity);
-        SpotTransform.SetLocalLocation(SpotPosition);
-        SpotTransform.SetLocalRotation(Math::FindLookAtRotation(MeshTransform.GetLocalLocation(), SpotPosition));
-        SetOrbitTarget(MeshTransform.GetLocalLocation(), 2.0f);
+        SpotTransform.SetLocation(SpotPosition);
+        SpotTransform.SetRotation(Math::FindLookAtRotation(MeshTransform.GetLocation(), SpotPosition));
+        SetOrbitTarget(MeshTransform.GetLocation(), 2.0f);
         SetCameraMode(EEditorCameraMode::Orbit);
 
         ApplyMaterialToPreview();
@@ -457,6 +459,49 @@ namespace Lumina
         return NodeGraph != nullptr && NodeGraph->NeedsCompile();
     }
 
+    void FMaterialEditorTool::Update(const FUpdateContext& UpdateContext)
+    {
+        FAssetEditorTool::Update(UpdateContext);
+        UpdateAutoCompile(UpdateContext.GetDeltaTime());
+    }
+
+    void FMaterialEditorTool::UpdateAutoCompile(double DeltaTime)
+    {
+        const CMaterialEditorSettings* Settings = GetDefault<CMaterialEditorSettings>();
+        if (NodeGraph == nullptr || Settings == nullptr || !Settings->bAutoCompile)
+        {
+            return;
+        }
+
+        constexpr double kAutoCompileDelay = 0.35;
+        const uint64 GraphVersion = NodeGraph->GetTreeContentVersion();
+        if (GraphVersion != AutoCompileGraphVersion)
+        {
+            AutoCompileGraphVersion = GraphVersion;
+            AutoCompileDelay = kAutoCompileDelay;
+            return;
+        }
+
+        if (AutoCompileDelay > 0.0)
+        {
+            AutoCompileDelay -= DeltaTime;
+            if (AutoCompileDelay <= 0.0 && NodeGraph->GetOutputGraphHash() != AutoCompileOutputHash)
+            {
+                Compile(false);
+            }
+        }
+    }
+
+    void FMaterialEditorTool::ResetAutoCompileBaseline()
+    {
+        AutoCompileDelay = 0.0;
+        if (NodeGraph != nullptr)
+        {
+            AutoCompileGraphVersion = NodeGraph->GetTreeContentVersion();
+            AutoCompileOutputHash = NodeGraph->GetOutputGraphHash();
+        }
+    }
+
     void FMaterialEditorTool::DrawToolMenu(const FUpdateContext& UpdateContext)
     {
         const bool bPending = NeedsCompile();
@@ -476,6 +521,13 @@ namespace Lumina
             ImGui::PopStyleColor();
             ImGuiX::TextTooltip("{}", LOC("This material has changes that are not in its compiled shader yet."));
         }
+
+        CMaterialEditorSettings* Settings = GetMutableDefault<CMaterialEditorSettings>();
+        if (ImGui::MenuItem(LOC("Auto Compile"), nullptr, &Settings->bAutoCompile))
+        {
+            Global::GConfig->SaveSettings(CMaterialEditorSettings::StaticClass());
+        }
+        ImGuiX::TextTooltip("{}", LOC("Compile when an edit changes the graph feeding a material output."));
 
         if (ImGui::MenuItem(LOC_ICON_ID(LE_ICON_FIRE, "Cost"), nullptr, NodeGraph->bShowCostHeat))
         {
@@ -1269,6 +1321,7 @@ namespace Lumina
 
         // Shared with CompileMaterialGraph so the importer's procedural materials compile identically.
         const FMaterialGraphCompileResult CompileResult = CompileMaterialGraph(Material, NodeGraph.Get());
+        ResetAutoCompileBaseline();
 
         ShaderStats       = CompileResult.Stats;
         bGLSLPreviewDirty = true;

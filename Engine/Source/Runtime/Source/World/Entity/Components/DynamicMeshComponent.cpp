@@ -10,6 +10,7 @@
 #include "Core/Object/Package/Package.h"
 #include "Renderer/MeshData.h"
 #include "Renderer/Vertex.h"
+#include "Renderer/VertexOps.h"
 #include "Tools/Import/ImportHelpers.h"
 #include <cfloat>
 #include "TaskSystem/TaskSystem.h"
@@ -50,7 +51,7 @@ namespace Lumina
             
             TVector<FVector3> FaceNormals;
             FaceNormals.SetNum(TriangleCount);
-            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FRange& Range)
             {
                 for (uint32 Tri = Range.Start; Tri < Range.End; ++Tri)
                 {
@@ -69,7 +70,7 @@ namespace Lumina
 
             TVector<uint32> Offsets;
             Offsets.Init(0u, VertexCount + 1u);
-            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FRange& Range)
             {
                 for (uint32 Tri = Range.Start; Tri < Range.End; ++Tri)
                 {
@@ -95,7 +96,7 @@ namespace Lumina
             TVector<uint32> Cursor(Offsets.begin(), Offsets.begin() + VertexCount);
             TVector<uint32> Adjacency;
             Adjacency.SetNum(Running);
-            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(TriangleCount, [&](const Jobs::FRange& Range)
             {
                 for (uint32 Tri = Range.Start; Tri < Range.End; ++Tri)
                 {
@@ -111,7 +112,7 @@ namespace Lumina
                 }
             }, kCommitGrain);
 
-            Jobs::ParallelFor(VertexCount, [&](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor(VertexCount, [&](const Jobs::FRange& Range)
             {
                 for (uint32 Vertex = Range.Start; Vertex < Range.End; ++Vertex)
                 {
@@ -171,12 +172,12 @@ namespace Lumina
 
     FDynamicMeshRenderData::FDynamicMeshRenderData()
         : SharedResource(MakeShared<FMeshResource>())
-        , Resource(*SharedResource)
+        , Resource(SharedResource.Get())
     {}
 
     FDynamicMeshRenderData::FDynamicMeshRenderData(const FDynamicMeshRenderData& Other)
         : SharedResource(Other.SharedResource)
-        , Resource(*SharedResource)
+        , Resource(SharedResource.Get())
         , Surfaces(Other.Surfaces)
         , LocalMin(Other.LocalMin)
         , LocalMax(Other.LocalMax)
@@ -195,7 +196,6 @@ namespace Lumina
     void SDynamicMeshComponent::PublishRenderData(TSharedPtr<FDynamicMeshRenderData> NewData)
     {
         StoreRenderData(Move(NewData));
-        QueueRenderResolve();
     }
 
     SAABB SDynamicMeshComponent::GetAABB() const
@@ -212,7 +212,7 @@ namespace Lumina
     void SDynamicMeshComponent::ResolveMaterialsInto(FDynamicMeshRenderData& Data) const
     {
         bool bAllReady = true;
-        const TVector<FGeometrySurface>& Geometry = Data.Resource.GeometrySurfaces;
+        const TVector<FGeometrySurface>& Geometry = Data.Resource->GeometrySurfaces;
 
         for (int32 i = 0; i < Data.Surfaces.Num() && i < Geometry.Num(); ++i)
         {
@@ -249,18 +249,18 @@ namespace Lumina
         }
 
         const TSharedPtr<FDynamicMeshRenderData> Current = LoadRenderData();
-        if (!Current || Current->MeshletHeaderSlot != 0 || Current->Resource.MeshletData.IsEmpty())
+        if (!Current || Current->MeshletHeaderSlot != 0 || Current->Resource->MeshletData.IsEmpty())
         {
             return;
         }
 
         // A copy, so the sync waits on its batch instead of drawing the slot the moment it is written.
         TSharedPtr<FDynamicMeshRenderData> Shown = MakeShared<FDynamicMeshRenderData>(*Current);
-        MeshBuffers::CreateForResource(Shown->Resource);
-        Shown->MeshletHeaderSlot = Shown->Resource.MeshBuffers.MeshletHeaderSlot;
+        MeshBuffers::CreateForResource(*Shown->Resource);
+        Shown->MeshletHeaderSlot = Shown->Resource->MeshBuffers.MeshletHeaderSlot;
         if (!bKeepCPUMeshletData)
         {
-            Shown->Resource.MeshletData.ClearAndShrink();
+            Shown->Resource->MeshletData.ClearAndShrink();
         }
         StoreRenderData(Move(Shown));
     }
@@ -420,12 +420,9 @@ namespace Lumina
             uint32*         OutNormals = Resource->Normals.GetData();
             uint32*         OutUVs     = Resource->UVs.GetData();
 
-            Jobs::ParallelFor((uint32)VertexCount, [=](const Jobs::FParallelRange& Range)
+            Jobs::ParallelFor((uint32)VertexCount, [=](const Jobs::FRange& Range)
             {
-                for (uint32 i = Range.Start; i < Range.End; ++i)
-                {
-                    OutNormals[i] = PackNormal(InNormals[i]);
-                }
+                VertexOps::PackNormals(InNormals + Range.Start, OutNormals + Range.Start, Range.End - Range.Start);
 
                 if (InUVs != nullptr)
                 {
@@ -525,7 +522,7 @@ namespace Lumina
         NewData->LocalRadius = Math::Length(Max - NewData->LocalCenter);
 
         Import::Mesh::GenerateMeshlets(*Resource);
-        NewData->Resource = Move(*Resource);
+        *NewData->Resource = Move(*Resource);
         PublishBuilt(Move(NewData));
 
         // Staging is consumed; the next edit re-stages from scratch.
@@ -539,12 +536,12 @@ namespace Lumina
         const bool bUpload = RenderLayers.Bits != 0;
         if (bUpload)
         {
-            MeshBuffers::CreateForResource(NewData->Resource);
-            NewData->MeshletHeaderSlot = NewData->Resource.MeshBuffers.MeshletHeaderSlot;
+            MeshBuffers::CreateForResource(*NewData->Resource);
+            NewData->MeshletHeaderSlot = NewData->Resource->MeshBuffers.MeshletHeaderSlot;
         }
 
         // Geometry half of each surface, straight off the built resource; the material half follows.
-        const TVector<FGeometrySurface>& Geometry = NewData->Resource.GeometrySurfaces;
+        const TVector<FGeometrySurface>& Geometry = NewData->Resource->GeometrySurfaces;
         NewData->Surfaces.SetNum(Geometry.Num());
         for (int32 i = 0; i < Geometry.Num(); ++i)
         {
@@ -564,13 +561,13 @@ namespace Lumina
         
         ResolveMaterialsInto(*NewData);
 
-        NewData->Resource.ClearVertices();
-        NewData->Resource.Indices.Reset();
-        NewData->Resource.Indices.Shrink();
+        NewData->Resource->ClearVertices();
+        NewData->Resource->Indices.Reset();
+        NewData->Resource->Indices.Shrink();
 
         if (bUpload && !bKeepCPUMeshletData)
         {
-            NewData->Resource.MeshletData.ClearAndShrink();
+            NewData->Resource->MeshletData.ClearAndShrink();
         }
 
         // Single publish point. The extract later this tick already reads the new addresses

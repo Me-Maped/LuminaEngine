@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Containers/Name.h"
+#include "Core/Object/Class.h"
 #include "Core/Object/Object.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Core/Templates/Optional.h"
@@ -85,7 +86,7 @@ namespace Lumina
 
         void OnAttach() override      { ++AttachCount; Record('A'); }
         void OnReady() override       { ++ReadyCount; Record('R'); if (ReadyHook != nullptr) { ReadyHook(*this, HookContext); } }
-        void OnUpdate(float Dt) override      { ++UpdateCount; AccumulatedTime += Dt; }
+        void OnUpdate(float Dt) override      { ++UpdateCount; AccumulatedTime += Dt; if (UpdateHook != nullptr) { UpdateHook(*this, HookContext); } }
         void OnFixedUpdate(float Dt) override { ++FixedUpdateCount; }
         void OnDetach() override      { ++DetachCount; if (DetachHook != nullptr) { DetachHook(*this, HookContext); } }
 
@@ -104,8 +105,9 @@ namespace Lumina
             }
         }
 
-        // Lets a test make OnReady or OnDetach mutate the registry. Unreflected, so a clone never carries them over.
+        // Lets a test make OnReady, OnUpdate or OnDetach mutate the registry. Unreflected, so a clone never carries them over.
         void (*ReadyHook)(CEntityScriptTest&, void*) = nullptr;
+        void (*UpdateHook)(CEntityScriptTest&, void*) = nullptr;
         void (*DetachHook)(CEntityScriptTest&, void*) = nullptr;
         void* HookContext = nullptr;
 
@@ -113,7 +115,7 @@ namespace Lumina
         PROPERTY(Hidden)
         TVector<FName> Values;
 
-        PROPERTY(Hidden, Replicated)
+        PROPERTY(Hidden, Sync)
         int32 NetValue = 0;
 
         int32 AttachCount = 0;
@@ -551,6 +553,25 @@ namespace Lumina
 
         FUNCTION()
         void OnHealthChanged(int32 Old, int32 New) { Changes.Add(Lumina::Format("{} {}", Old, New)); }
+
+        TVector<FString> Changes;
+    };
+
+    // A field the owner writes and the host snaps and validates, so tests cover every Sync option on a C++ script.
+    REFLECT()
+    class RUNTIME_API CEntityScriptOwnerSyncTest : public CEntityScript
+    {
+        GENERATED_BODY()
+    public:
+
+        PROPERTY(Sync = FromOwner, Change = OnSpeedChanged, Validate = IsSpeedAllowed, Quantize = 0.5, Rate = 20)
+        float Speed = 0.0f;
+
+        FUNCTION()
+        bool IsSpeedAllowed(float Proposed) { return Proposed <= 10.0f; }
+
+        FUNCTION()
+        void OnSpeedChanged(float Old, float New) { Changes.Add(Lumina::Format("{} {}", Old, New)); }
 
         TVector<FString> Changes;
     };

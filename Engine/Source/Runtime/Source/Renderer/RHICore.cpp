@@ -55,12 +55,27 @@ namespace Lumina::RHI
         uint64     Fence[kNumQueues] = {};
     };
 
+    struct FUserQueueState
+    {
+        struct FInFlightList
+        {
+            FCmdListH List;
+            uint64    Value = 0;
+        };
+
+        FSemaphoreH            Timeline;
+        uint64                 Submitted = 0;
+        bool                   bAcquired = false;
+        bool                   bTookTransferWait = false;
+        TVector<FInFlightList> InFlight;
+    };
+
     struct FCoreState
     {
         FTextureHeapH       GlobalHeap;
 
         FSemaphoreH         QueueTimeline[kNumQueues];
-        // Written only under SubmitMutex; atomic so PushRetire can read it without taking that lock.
+        // Written only under SubmitMutex, and atomic so PushRetire can read it without that lock.
         TAtomic<uint64>     QueueCounter[kNumQueues] = {};
         // This slot's high-water mark on each queue, waited independently in BeginFrame.
         uint64              SlotWaitValue[kFramesInFlight][kNumQueues] = {};
@@ -68,6 +83,8 @@ namespace Lumina::RHI
         uint64              PendingTransferWait = 0;
         bool                bQueueTookTransferWait[kNumQueues] = {};
         TVector<FCmdListH>  SlotCommandLists[kFramesInFlight];
+        // Guarded by SubmitMutex, and outside every frame slot.
+        FUserQueueState     UserQueues[Internal::kMaxUserQueues];
         FTransientSlice     Slices[kFramesInFlight];
         uint64              LastTransientDemand = 0;
 
@@ -81,6 +98,15 @@ namespace Lumina::RHI
         bool                 bPresentPending = false;
         FMutex               PendingPresentMutex;
         TAtomic<bool>        bPresentRejected{false};
+
+#if !defined(LE_SHIPPING)
+        TAtomic<bool>       bCollectStats{false};
+        // Summed under SubmitMutex, and published by BeginFrame as the last frame's.
+        uint32              FrameDraws = 0;
+        uint32              FrameDispatches = 0;
+        uint32              LastFrameDraws = 0;
+        uint32              LastFrameDispatches = 0;
+#endif
 
         bool                bInitialized = false;
     };
@@ -100,6 +126,20 @@ namespace Lumina::RHI
 
     static void DestroyRetired(const FRetireItem& Item);
 
+    // Called with SubmitMutex held.
+    static void CountSubmitted(TSpan<const FCmdListH> CommandLists)
+    {
+#if !defined(LE_SHIPPING)
+        if (GCore.bCollectStats.load(std::memory_order_relaxed))
+        {
+            for (FCmdListH CommandList : CommandLists)
+            {
+                Internal::AddCommandCounts(CommandList, GCore.FrameDraws, GCore.FrameDispatches);
+            }
+        }
+#endif
+    }
+
     static void InitializeCore()
     {
         // Both at the device cap, since thumbnails fill the sampled half and every renderer's mip UAVs fill the storage half.
@@ -109,10 +149,14 @@ namespace Lumina::RHI
         {
             Timeline = CreateTimelineSemaphore(0);
         }
+        for (uint32 Slot = 0; Slot < Internal::GetUserQueueCount(); ++Slot)
+        {
+            GCore.UserQueues[Slot].Timeline = CreateTimelineSemaphore(0);
+        }
 
         Upload::Initialize();
 
-        GTransientSliceSize = ClampCPUWriteSlice("Transient", kTransientSliceRequest, kFramesInFlight);
+        GTransientSliceSize = Internal::ClampCPUWriteSlice("Transient", kTransientSliceRequest, kFramesInFlight);
         GTransientSliceCap  = GetCPUWriteSliceCap(kFramesInFlight);
 
         for (FTransientSlice& Slice : GCore.Slices)
@@ -212,7 +256,7 @@ namespace Lumina::RHI
         Upload::Shutdown();
         Textures::Shutdown();
 
-        // Device is idle; runs before the heap is freed below, so slot retirements still resolve.
+        // The device is idle, and this runs before the heap is freed below so slot retirements still resolve.
         {
             FScopeLock Lock(GCore.RetireMutex);
             for (TVector<FRetireItem>& Queue : GCore.RetireQueues)
@@ -240,6 +284,11 @@ namespace Lumina::RHI
         for (FSemaphoreH& Timeline : GCore.QueueTimeline)
         {
             Internal::DestroyNow(Timeline);
+        }
+        for (uint32 Slot = 0; Slot < Internal::GetUserQueueCount(); ++Slot)
+        {
+            Internal::DestroyNow(GCore.UserQueues[Slot].Timeline);
+            GCore.UserQueues[Slot] = {};
         }
         Internal::DestroyNow(GCore.GlobalHeap);
         GCore.bInitialized = false;
@@ -504,7 +553,7 @@ namespace Lumina::RHI
 
     void FreeDevice()
     {
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
         ShutdownCore();
         Internal::FreeDevice();
     }
@@ -538,8 +587,45 @@ namespace Lumina::RHI
         LUMINA_PROFILE_SECTION_COLORED("RHI::WaitForSlotGPU", tracy::Color::Crimson);
 
         // The async present submits the slot's last graphics value, so it must have run before that value is read.
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
         WaitSlotFence(SlotIndex % kFramesInFlight);
+    }
+
+    // Never waits, so work still running on a user queue keeps its lists until a later frame.
+    static void RecycleUserQueueLists()
+    {
+        TVector<FCmdListH> Finished;
+        {
+            FScopeLock Lock(GCore.SubmitMutex);
+            for (uint32 Slot = 0; Slot < Internal::GetUserQueueCount(); ++Slot)
+            {
+                FUserQueueState& State = GCore.UserQueues[Slot];
+                if (State.InFlight.IsEmpty())
+                {
+                    continue;
+                }
+
+                const uint64 Signaled = GetSemaphoreValue(State.Timeline);
+                int32 Write = 0;
+                for (const FUserQueueState::FInFlightList& Pending : State.InFlight)
+                {
+                    if (Pending.Value <= Signaled)
+                    {
+                        Finished.Add(Pending.List);
+                    }
+                    else
+                    {
+                        State.InFlight[Write++] = Pending;
+                    }
+                }
+                State.InFlight.SetNum(Write);
+            }
+        }
+
+        for (FCmdListH CommandList : Finished)
+        {
+            ResetCommandList(CommandList);
+        }
     }
 
     void BeginFrame(uint32 SlotIndex)
@@ -559,10 +645,10 @@ namespace Lumina::RHI
             WaitSlotFence(Slot);
         }
         
-        RHI::ApplyDeferredHeapWrites(Slot);
+        Internal::ApplyDeferredHeapWrites(Slot);
         DrainRetireQueue(Slot);
         GCore.LastTransientDemand = GCore.Slices[Slot].Cursor.load(std::memory_order_relaxed);
-        RHI::RetireSlot(Slot);
+        Internal::RetireSlot(Slot);
         RHI::TrimMemoryPages();
 
 #if defined(LUMINA_WITH_GPU_PROFILING)
@@ -578,6 +664,7 @@ namespace Lumina::RHI
             ResetCommandList(CommandList);
         }
         GCore.SlotCommandLists[Slot].Reset();
+        RecycleUserQueueLists();
 
         // Released after CurrentSlot advances, so they land on the slot gated by the upload's timeline.
         static thread_local TVector<FGPUAllocation> UploadStaging;
@@ -596,9 +683,20 @@ namespace Lumina::RHI
                 {
                     bTook = false;
                 }
+                for (FUserQueueState& UserQueue : GCore.UserQueues)
+                {
+                    UserQueue.bTookTransferWait = false;
+                }
+
+#if !defined(LE_SHIPPING)
+                GCore.LastFrameDraws      = GCore.FrameDraws;
+                GCore.LastFrameDispatches = GCore.FrameDispatches;
+                GCore.FrameDraws      = 0;
+                GCore.FrameDispatches = 0;
+#endif
             }
 
-            const bool bAsyncTransfer = SupportsAsyncTransfer();
+            const bool bAsyncTransfer = GetDeviceCaps().bAsyncTransfer;
             const bool bHasUploads    = Upload::HasQueuedOps();
 
             const FCmdListH ImageCL  = bHasUploads ? OpenCommandList(EQueueType::Graphics) : FCmdListH{};
@@ -714,6 +812,25 @@ namespace Lumina::RHI
         Textures::TickPendingSwaps();
     }
 
+    // Called with SubmitMutex held, so a queue's first submit after an upload waits for that upload to land.
+    static TSpan<const FSemaphoreInfo> WithTransferWait(TSpan<const FSemaphoreInfo> Waits, FSemaphoreInfo (&Storage)[8], bool& bTookTransferWait)
+    {
+        if (GCore.PendingTransferWait == 0 || bTookTransferWait || static_cast<size_t>(Waits.Num()) >= std::size(Storage))
+        {
+            return Waits;
+        }
+
+        SIZE_T Count = 0;
+        for (const FSemaphoreInfo& Wait : Waits)
+        {
+            Storage[Count++] = Wait;
+        }
+        Storage[Count++] = FSemaphoreInfo{ GCore.QueueTimeline[(uint32)EQueueType::Transfer], GCore.PendingTransferWait };
+
+        bTookTransferWait = true;
+        return TSpan<const FSemaphoreInfo>(Storage, IntCastChecked<int32>(Count));
+    }
+
     uint64 Submit(EQueueType Queue, TSpan<const FCmdListH> CommandLists, TSpan<const FSemaphoreInfo> Waits)
     {
         const uint32 QueueIndex = (uint32)Queue;
@@ -726,21 +843,9 @@ namespace Lumina::RHI
 
             Value = GCore.QueueCounter[QueueIndex].fetch_add(1, std::memory_order_release) + 1;
 
-            if (Queue != EQueueType::Transfer
-                && GCore.PendingTransferWait != 0
-                && !GCore.bQueueTookTransferWait[QueueIndex]
-                && static_cast<size_t>(Waits.Num()) < std::size(WaitStorage))
+            if (Queue != EQueueType::Transfer)
             {
-                SIZE_T Count = 0;
-                for (const FSemaphoreInfo& Wait : Waits)
-                {
-                    WaitStorage[Count++] = Wait;
-                }
-                WaitStorage[Count++] = FSemaphoreInfo{ GCore.QueueTimeline[(uint32)EQueueType::Transfer],
-                                                       GCore.PendingTransferWait };
-
-                EffectiveWaits = TSpan<const FSemaphoreInfo>(WaitStorage, IntCastChecked<int32>(Count));
-                GCore.bQueueTookTransferWait[QueueIndex] = true;
+                EffectiveWaits = WithTransferWait(Waits, WaitStorage, GCore.bQueueTookTransferWait[QueueIndex]);
             }
 
             // Relaxed, since only BeginFrame writes this and both run on the frame thread.
@@ -750,6 +855,7 @@ namespace Lumina::RHI
             {
                 GCore.SlotCommandLists[Slot].Add(CommandList);
             }
+            CountSubmitted(CommandLists);
 
             // Taken before the ordering lock drops, so values still reach each queue in the order they were handed out.
             Internal::LockQueue(Queue);
@@ -767,6 +873,108 @@ namespace Lumina::RHI
     {
         return GCore.QueueTimeline[(uint32)Queue];
     }
+
+    static uint32 UserQueueSlot(FQueueH Queue)
+    {
+        const uint32 Slot = static_cast<uint32>(Queue.Handle) - 1;
+        ASSERT(Queue && Slot < Internal::GetUserQueueCount() && GCore.UserQueues[Slot].bAcquired, "Not a queue AcquireQueue handed out.");
+        return Slot;
+    }
+
+    FQueueH AcquireQueue(EQueueType Type)
+    {
+        FScopeLock Lock(GCore.SubmitMutex);
+        for (uint32 Slot = 0; Slot < Internal::GetUserQueueCount(); ++Slot)
+        {
+            FUserQueueState& State = GCore.UserQueues[Slot];
+            if (!State.bAcquired && Internal::GetUserQueueType(Slot) == Type)
+            {
+                State.bAcquired = true;
+                return FQueueH{ Slot + 1ull };
+            }
+        }
+        return {};
+    }
+
+    void ReleaseQueue(FQueueH& Queue)
+    {
+        if (!Queue)
+        {
+            return;
+        }
+
+        FUserQueueState& State = GCore.UserQueues[UserQueueSlot(Queue)];
+        uint64 Submitted = 0;
+        {
+            FScopeLock Lock(GCore.SubmitMutex);
+            Submitted = State.Submitted;
+        }
+        WaitSemaphore(State.Timeline, Submitted);
+
+        TVector<FUserQueueState::FInFlightList> InFlight;
+        {
+            FScopeLock Lock(GCore.SubmitMutex);
+            swap(InFlight, State.InFlight);
+            State.bAcquired = false;
+        }
+        for (const FUserQueueState::FInFlightList& Pending : InFlight)
+        {
+            ResetCommandList(Pending.List);
+        }
+        Queue = {};
+    }
+
+    uint64 Submit(FQueueH Queue, TSpan<const FCmdListH> CommandLists, TSpan<const FSemaphoreInfo> Waits)
+    {
+        const uint32 Slot = UserQueueSlot(Queue);
+        FUserQueueState& State = GCore.UserQueues[Slot];
+
+        uint64 Value = 0;
+        FSemaphoreInfo WaitStorage[8];
+        TSpan<const FSemaphoreInfo> EffectiveWaits = Waits;
+        {
+            FScopeLock Lock(GCore.SubmitMutex);
+            Value = ++State.Submitted;
+            EffectiveWaits = WithTransferWait(Waits, WaitStorage, State.bTookTransferWait);
+            for (FCmdListH CommandList : CommandLists)
+            {
+                State.InFlight.Add({ CommandList, Value });
+            }
+
+            // Taken before the ordering lock drops, so values reach the queue in the order they were handed out.
+            Internal::LockUserQueue(Slot);
+        }
+
+        const FSemaphoreInfo Signal { State.Timeline, Value };
+        Internal::SubmitUserQueue(Slot, CommandLists, EffectiveWaits, TSpan<const FSemaphoreInfo>{&Signal, 1});
+        Internal::UnlockUserQueue(Slot);
+
+        return Value;
+    }
+
+    FSemaphoreH GetQueueTimeline(FQueueH Queue)
+    {
+        return GCore.UserQueues[UserQueueSlot(Queue)].Timeline;
+    }
+
+#if !defined(LE_SHIPPING)
+    void SetStatsCollection(bool bEnabled)
+    {
+        GCore.bCollectStats.store(bEnabled, std::memory_order_relaxed);
+    }
+
+    bool IsCollectingStats()
+    {
+        return GCore.bCollectStats.load(std::memory_order_relaxed);
+    }
+
+    void GetLastFrameCommandCounts(uint32& OutDraws, uint32& OutDispatches)
+    {
+        FScopeLock Lock(GCore.SubmitMutex);
+        OutDraws      = GCore.LastFrameDraws;
+        OutDispatches = GCore.LastFrameDispatches;
+    }
+#endif
 
     // Slot is the frame the list was recorded in, which an async present must not read back after BeginFrame moved on.
     static bool PresentOnSlot(FSwapchainH Swapchain, FCmdListH CommandList, uint32 Slot)
@@ -792,6 +1000,7 @@ namespace Lumina::RHI
 
             GCore.SlotWaitValue[Slot][GraphicsIndex] = Value;
             GCore.SlotCommandLists[Slot].Add(CommandList);
+            CountSubmitted(TSpan<const FCmdListH>{&CommandList, 1});
         }
 
         // Outside the submit lock, since the driver's present call is slow and orders nothing the timelines track.
@@ -800,13 +1009,13 @@ namespace Lumina::RHI
 
     bool Present(FSwapchainH Swapchain, FCmdListH CommandList)
     {
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
         return PresentOnSlot(Swapchain, CommandList, GCore.CurrentSlot.load(std::memory_order_relaxed));
     }
 
     void PresentAsync(FSwapchainH Swapchain, FCmdListH CommandList)
     {
-        WaitPendingPresent();
+        Internal::WaitPendingPresent();
 
         const uint32 Slot = GCore.CurrentSlot.load(std::memory_order_relaxed);
         FScopeLock Lock(GCore.PendingPresentMutex);
@@ -824,7 +1033,7 @@ namespace Lumina::RHI
     }
 
     // The wait helps the pool, so it must not hold the mutex while it runs other tasks.
-    void WaitPendingPresent()
+    void Internal::WaitPendingPresent()
     {
         {
             FScopeLock Lock(GCore.PendingPresentMutex);

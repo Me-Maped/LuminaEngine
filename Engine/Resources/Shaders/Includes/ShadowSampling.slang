@@ -83,6 +83,15 @@ float OrderedContactJitter(int2 Pixel)
     return (float(kContactBayer[(Pixel.y & 3) * 4 + (Pixel.x & 3)]) + 0.5) / 16.0;
 }
 
+// Light this close to the surface's own plane finds the neighboring facets of a faceted mesh, which read as thin false shadow lines.
+static const float kContactGrazingNdotL = 0.2;
+
+// The surface's own lighting is already dark at grazing angles, so the contact term fades out there rather than etching its facets.
+float ContactGrazingFade(float Contact, float NdotL)
+{
+    return lerp(1.0, Contact, smoothstep(0.0, kContactGrazingNdotL, NdotL));
+}
+
 // Depth an occluder in contact may extend behind its front face, as a fraction of view depth so precision loss far away is covered.
 static const float kContactThicknessPerMeter = 0.02;
 
@@ -106,12 +115,15 @@ float ContactShadow(float3 ViewPos, float3 ViewN, float3 ViewL, float Jitter, fl
     // A hit farther behind the ray than this is a separate surface, so a background pixel beside a silhouette stays lit.
     const float Thickness = clamp(abs(ViewPos.z) * kContactThicknessPerMeter, StepLength, Reach);
 
+    // Projection is linear in homogeneous space, so the clip position advances by a fixed step too.
+    float4       Clip     = mul(GetCameraProjection(), float4(RayPos, 1.0));
+    const float4 ClipStep = mul(GetCameraProjection(), float4(Step, 0.0));
+
     float Occlusion = 0.0;
     float PrevDelta = -StepLength;
     [loop]
     for (uint i = 0u; i < Steps; ++i)
     {
-        const float4 Clip = mul(GetCameraProjection(), float4(RayPos, 1.0));
         if (Clip.w <= 0.0)
         {
             break;
@@ -156,6 +168,7 @@ float ContactShadow(float3 ViewPos, float3 ViewN, float3 ViewL, float Jitter, fl
         }
 
         RayPos += Step;
+        Clip   += ClipStep;
     }
 
     return 1.0 - Occlusion;
@@ -170,7 +183,11 @@ float SunOccluderDepthWS(FLight Light, float3 WorldPos)
 
 // Point and spot RefDepth is NDC z from the face VP, which clusters near 1.0 and needs a tiny bias.
 static const float kLocalShadowConstantBias = 0.00005;
-static const float kShadowSlopeBias = 0.0003;
+
+// Point and spot receivers move toward the light and off the surface by these many texels of their own footprint.
+static const float kLocalShadowDepthBiasTexels  = 1.0;
+static const float kLocalShadowSlopeBiasTexels  = 1.0;
+static const float kLocalShadowNormalBiasTexels = 1.4;
 
 // tan(80 degrees). Past it the plane estimate is untrustworthy, and a normal-mapped shading normal can swing it.
 static const float kMaxReceiverSlope = 5.67;
@@ -351,12 +368,13 @@ bool SampleVirtualShadowPCF(uint Level, float3 WorldPos, float3 Normal, float3 T
             const int2  T    = Base + int2(i, j);
             const int2  Slot = (T >> int(VSM_PAGE_SHIFT)) - PageLo;
             const uint  S    = uint(Slot.y * 2 + Slot.x);
-            float Lit = 1.0;
-            if (bValid[S])
+            // A tap in a page no pixel asked for has no depth, and counting it lit drew a bright line along the page edge inside shadows.
+            if (!bValid[S])
             {
-                const float Occluder = LoadVirtualShadowDepth(Origins[S] + (uint2(T) & (VSM_PAGE_SIZE - 1u)));
-                Lit = Occluder >= RefDepth + dot(Slope, float2(T) + 0.5 - Texel) ? 1.0 : 0.0;
+                continue;
             }
+            const float Occluder = LoadVirtualShadowDepth(Origins[S] + (uint2(T) & (VSM_PAGE_SIZE - 1u)));
+            const float Lit      = Occluder >= RefDepth + dot(Slope, float2(T) + 0.5 - Texel) ? 1.0 : 0.0;
             Sum    += WX * WY * Lit;
             Weight += WX * WY;
         }

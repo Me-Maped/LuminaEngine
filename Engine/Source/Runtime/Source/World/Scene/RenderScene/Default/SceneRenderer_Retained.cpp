@@ -16,50 +16,32 @@ namespace Lumina
 
         ScenePrimitives.SetForegroundView(ExtractFrame->ViewVolume, ExtractFrame->ViewLayers);
 
-        ++TransformStreamSerial;
-        MovedTransformScratch.Reset();
         {
-            LUMINA_PROFILE_SECTION("Drain Moved Transforms");
-            ECS::Utils::DrainMovedTransforms(Registry, MovedTransformConsumer, MovedTransformScratch);
+            LUMINA_PROFILE_SECTION("Collect Changed Transforms");
+            const uint32 Since = TransformCursor.Advance();
+            MovedTransformScratch.Reset();
+            if (const ECS::FSparseSet* Transforms = Registry.FindStorage(ECS::GetComponentTypeID<SGlobalTransformComponent>()))
+            {
+                Transforms->CollectChangedSince(Since, MovedTransformScratch);
+            }
         }
-        // An armed stream already holds what the movers wrote, and takes the drained rest after it.
-        if (!ScenePrimitives.IsMoveStreamArmed())
-        {
-            ScenePrimitives.SetTransformStream(ReserveTransformStream(TransformStreamSerial, (uint32)MovedTransformScratch.Num()));
-        }
+        ScenePrimitives.SetTransformStream(ReserveTransformStream((uint32)MovedTransformScratch.Num()));
         ScenePrimitives.Sync(*World, TSpan<const ECS::FEntity>(MovedTransformScratch.GetData(), MovedTransformScratch.Num()));
 
         PublishRetainedUpload();
-        ArmTransformStream(Registry);
         LaunchInstanceBlockBounds();
     }
 
-    void FDefaultSceneRenderer::ArmTransformStream(ECS::FRegistry& Registry)
+    FTransformStreamTarget FDefaultSceneRenderer::ReserveTransformStream(uint32 NumMoved)
     {
-        // Below this many movers a frame, the drained list costs less than a slice of write-combined memory per renderer.
-        constexpr uint32 kMinArmedMoves = 1024;
-
-        const uint32 Moved = ScenePrimitives.GetMoveTimeRecords() + (uint32)MovedTransformScratch.Num();
-        const FTransformStreamTarget Target = Moved >= kMinArmedMoves
-            ? ReserveTransformStream(TransformStreamSerial + 1, Moved + Moved / 4u)
-            : FTransformStreamTarget{};
-        if (Target.Records == nullptr)
-        {
-            ScenePrimitives.SetTransformStream({});
-            return;
-        }
-        ScenePrimitives.ArmMoveStream(Registry, Target, MovedTransformConsumer);
-    }
-
-    FTransformStreamTarget FDefaultSceneRenderer::ReserveTransformStream(uint64 Serial, uint32 NumMoved)
-    {
-        if (NumMoved == 0u || TryRender() == nullptr)
+        const FRenderManager* RenderManager = TryRender();
+        if (NumMoved == 0u || RenderManager == nullptr)
         {
             return {};
         }
 
-        // Its last frame is at least kFramesInFlight extracts old, whose fence the loop already waited on.
-        TransformStreamSlot = (uint32)(Serial % kTransformStreamSlices);
+        // The slot this frame renders into, whose last GPU use the loop's frame fence already waited out.
+        TransformStreamSlot = RenderManager->GetCurrentFrameIndex();
         FSceneBuffer& Stream = TransformStreamRing[TransformStreamSlot];
 
         constexpr uint64 BytesPerMove = sizeof(FTransformStreamRecord) + sizeof(uint32);
@@ -68,7 +50,7 @@ namespace Lumina
         {
             const uint64 Bytes = Stream.SlackedBytes(Needed);
             // A small CPU-visible aperture without ReBAR cannot spare it, so those moves take the CPU path.
-            if (Bytes > RHI::GetCPUWriteSliceCap(kTransformStreamSlices))
+            if (Bytes > RHI::GetCPUWriteSliceCap(RHI::kFramesInFlight))
             {
                 return {};
             }

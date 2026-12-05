@@ -1,5 +1,7 @@
 #pragma once
 
+#include "World/Entity/Components/EntityTags.h"
+
 #include "EntitySystem.h"
 #include "Core/Object/ObjectMacros.h"
 #include "HierarchicalTags/HierarchicalTagComponent.h"
@@ -27,7 +29,7 @@ namespace Lumina
         ECS::TQuery<ECS::Write<SStateTreeComponent>> Trees;
 
         // A lookup only, declaring what the library tasks touch on their own entity and read on the entities they target.
-        ECS::TQuery<ECS::Write<SPathFollowComponent>, ECS::Write<SAnimationGraphComponent>, ECS::Read<STransformComponent>,
-            ECS::Read<SPerceptionComponent>, ECS::Read<SHierarchicalTagComponent>> NodeAccess;
+        ECS::TQuery<ECS::Write<SPathFollowComponent>, ECS::Write<SAnimationGraphComponent>, ECS::Read<SGlobalTransformComponent>,
+            ECS::Read<SPerceptionComponent>, ECS::Read<SHierarchicalTagComponent>, ECS::Allow<SDisabledTag>> NodeAccess;
     };
 }

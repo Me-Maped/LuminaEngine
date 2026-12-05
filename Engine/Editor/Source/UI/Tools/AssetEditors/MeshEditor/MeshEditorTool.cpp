@@ -51,7 +51,7 @@ namespace Lumina
             {
                 UVViewer.Draw(StaticMesh->GetMeshResource());
             }
-        }, ImVec2(-1, -1), true);
+        }, { .bDisableScrolling = true });
 
         CreateToolWindow(MeshPropertiesName, [&](bool bFocused)
         {
@@ -354,13 +354,13 @@ namespace Lumina
 
         MeshEntity = World->ConstructEntity("MeshEntity");
         World->EmplaceComponent<SStaticMeshComponent>(MeshEntity).SetStaticMesh(StaticMesh);
-        STransformComponent& MeshTransform = World->GetComponent<STransformComponent>(MeshEntity);
+        const STransformComponent& MeshTransform = World->GetComponent<ECS::Read<STransformComponent>>(MeshEntity);
 
-        float FloorY = MeshTransform.GetLocalLocation().y + StaticMesh->GetAABB().Min.y;
+        float FloorY = MeshTransform.GetLocation().y + StaticMesh->GetAABB().Min.y;
         CreateFloorPlane(FloorY);
 
         const SAABB Bounds = StaticMesh->GetAABB();
-        const FVector3 Center = MeshTransform.GetLocalLocation() + Bounds.GetCenter();
+        const FVector3 Center = MeshTransform.GetLocation() + Bounds.GetCenter();
         const float Radius = Math::Max(Math::Length(Bounds.GetSize() * 0.5f), 0.5f);
         SetOrbitTarget(Center, Radius * 3.0f);
         SetCameraMode(EEditorCameraMode::Orbit);
@@ -376,11 +376,10 @@ namespace Lumina
         }
 
         SStaticMeshComponent& StaticMeshComponent = World->GetComponent<SStaticMeshComponent>(MeshEntity);
-        STransformComponent&  Transform           = World->GetComponent<STransformComponent>(MeshEntity);
 
         if (bShowAABB && IsValid(StaticMeshComponent.StaticMesh.Get()))
         {
-            SAABB AABB = StaticMeshComponent.StaticMesh->GetAABB().ToWorld(Transform.GetWorldMatrix());
+            SAABB AABB = StaticMeshComponent.StaticMesh->GetAABB().ToWorld(World->GetEntityTransform(MeshEntity).GetMatrix());
             World->GetDebugInterface()->DrawBox(AABB.GetCenter(), AABB.GetSize() * 0.5f, FQuat(1, 0, 0, 0), FColor::Green);
         }
 
@@ -413,7 +412,7 @@ namespace Lumina
                     SAABB SurfaceAABB;
                     SurfaceAABB.Min = Lo;
                     SurfaceAABB.Max = Hi;
-                    SurfaceAABB     = SurfaceAABB.ToWorld(Transform.GetWorldMatrix());
+                    SurfaceAABB     = SurfaceAABB.ToWorld(World->GetEntityTransform(MeshEntity).GetMatrix());
                     World->GetDebugInterface()->DrawBox(SurfaceAABB.GetCenter(), SurfaceAABB.GetSize() * 0.5f, FQuat(1, 0, 0, 0), FColor::Yellow, 2.0f);
                 }
             }
@@ -423,7 +422,7 @@ namespace Lumina
 
         if (IsValid(StaticMeshComponent.StaticMesh.Get()) && !StaticMeshComponent.StaticMesh->Sockets.IsEmpty())
         {
-            const FMatrix4 EntityMatrix = Transform.GetWorldMatrix();
+            const FMatrix4 EntityMatrix = World->GetEntityTransform(MeshEntity).GetMatrix();
             constexpr float AxisLength = 0.18f;
 
             for (const SMeshSocket& Socket : StaticMeshComponent.StaticMesh->Sockets)
@@ -659,8 +658,8 @@ namespace Lumina
             {
                 static_cast<FEditorUI*>(Global::GEditorEngine->GetDevelopmentToolsUI())->GetImpostorBaker().Enqueue(Mesh);
             }
-            ImGuiX::TextTooltip("{}", Mesh->HasImpostor() ? LOC("Rebake the views far instances draw in place of their meshlets.")
-                                                          : LOC("Bake the views far instances draw in place of their meshlets."));
+            ImGuiX::TextTooltip("{}", Mesh->HasImpostor() ? LOC("Rebake the views far instances draw in place of their meshlets, from Mesh Properties > Impostor.")
+                                                          : LOC("Bake the views far instances draw in place of their meshlets, from Mesh Properties > Impostor."));
 
             ImGui::EndMenu();
         }

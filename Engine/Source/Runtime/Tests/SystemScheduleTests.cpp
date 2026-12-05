@@ -14,6 +14,10 @@
 #include "World/Entity/Components/StaticMeshComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Entity/Systems/EntitySystem.h"
+#include "World/Entity/Systems/AudioSystem.h"
+#include "World/Entity/Systems/KinematicsSystem.h"
+#include "World/Entity/Systems/MovementComponentSystem.h"
+#include "World/Entity/Systems/TransformPropagationSystem.h"
 #include "World/Entity/Systems/SystemContext.h"
 #include "World/World.h"
 #include "WorldTestAccess.h"
@@ -383,6 +387,37 @@ TEST(SystemSchedule, TheEngineTransformSystemsBeforePhysicsDeclareTheirOrder)
     EntitySystems::DestroyAll(SSystemContext(), World->Systems);
 }
 
+// A ragdoll writes its bones after physics, so attachments re-pose there or they trail the body by a frame.
+TEST(SystemSchedule, SocketAttachmentsFollowTheRagdollAfterPhysics)
+{
+    RegisterPendingTypes();
+
+    CWorld* World = NewObject<CWorld>(nullptr, NAME_None, FGuid::New(), OF_Transient);
+    EntitySystems::CreateMissing(*World, {}, World->Systems);
+
+    TVector<CEntitySystem*> InStage;
+    const CEntitySystem* Ragdoll = nullptr;
+    const CEntitySystem* Sockets = nullptr;
+    for (const TStrongObjectPtr<CEntitySystem>& System : World->Systems)
+    {
+        if (!System->RunsInStage(EUpdateStage::PostPhysics))
+        {
+            continue;
+        }
+        InStage.Add(System.Get());
+        const FName Name = System->GetClass()->GetName();
+        Ragdoll = Name == FName("CRagdollSystem") ? System.Get() : Ragdoll;
+        Sockets = Name == FName("CSocketAttachmentSystem") ? System.Get() : Sockets;
+    }
+    ASSERT_NE(Ragdoll, nullptr);
+    ASSERT_NE(Sockets, nullptr) << "the socket pass has to run after physics";
+
+    const CWorld::FStageSchedule Stage = SystemSchedule::OrderStage(InStage, EUpdateStage::PostPhysics);
+    EXPECT_LT(IndexOf(Stage, Ragdoll), IndexOf(Stage, Sockets));
+    EXPECT_TRUE(SystemSchedule::DeclaresOrder(Ragdoll, Sockets, {}));
+    EntitySystems::DestroyAll(SSystemContext(), World->Systems);
+}
+
 TEST(SystemSchedule, TheEngineSystemSetReportsEverySystemItSchedules)
 {
     RegisterPendingTypes();
@@ -474,4 +509,73 @@ TEST(SystemSchedule, LookupOnlyQueriesDoNotGiveASystemWork)
     EXPECT_TRUE(Rig->HasWork(Context)) << "a rig is what drives the system";
 
     EntitySystems::DestroyAll(SSystemContext(), World->Systems);
+}
+
+// Bevy's configure_sets, where a set's order reaches every system that joins it.
+TEST(SystemSchedule, AConfiguredSetOrdersEveryMember)
+{
+    FScheduleSystems S;
+    ASSERT_TRUE(S.AllCreated());
+
+    const CWorld::FStageSchedule Unset = SystemSchedule::OrderStage({ S.Last, S.Reader }, EUpdateStage::PrePhysics);
+    ASSERT_LT(IndexOf(Unset, S.Last), IndexOf(Unset, S.Reader)) << "the name breaks the tie when nothing orders them";
+
+    S.Reader->JoinSet(FName("EarlySet"));
+    S.Last->JoinSet(FName("LateSet"));
+    S.Writer->ConfigureSet(FName("LateSet")).After(FName("EarlySet"));
+    const FSystemSetConfig* Configs[] = { &S.Writer->GetSetConfigs()[0] };
+    const TSpan<const FSystemSetConfig* const> SetConfigs(Configs, 1);
+
+    EXPECT_TRUE(SystemSchedule::DeclaresOrder(S.Reader, S.Last, SetConfigs));
+    EXPECT_FALSE(SystemSchedule::DeclaresOrder(S.Last, S.Reader, SetConfigs));
+    const CWorld::FStageSchedule Stage = SystemSchedule::OrderStage({ S.Last, S.Reader }, EUpdateStage::PrePhysics, SetConfigs);
+    EXPECT_LT(IndexOf(Stage, S.Reader), IndexOf(Stage, S.Last)) << "the late set waits on the early one though neither system names the other";
+}
+
+TEST(SystemSchedule, ASetsConditionGatesEveryMember)
+{
+    RegisterPendingTypes();
+    CEntitySystemTest::bAllowCreation = true;
+    TStrongObjectPtr<CWorld> World(NewObject<CWorld>(nullptr, NAME_None, FGuid::New(), OF_Transient));
+    const FName Kept[] = { CEntitySystemTest::StaticClass()->GetName() };
+    FWorldTestAccess::KeepOnlySystems(*World, Kept);
+    CEntitySystemTest* System = Cast<CEntitySystemTest>(EntitySystems::Find(World->Systems, CEntitySystemTest::StaticClass()));
+    ASSERT_NE(System, nullptr);
+
+    bool bOpen = false;
+    System->JoinSet(FName("GatedSet"));
+    System->ConfigureSet(FName("GatedSet")).RunIf([&bOpen](const FRunConditionContext&) { return bOpen; });
+    FWorldTestAccess::RebuildSystemSchedule(*World);
+
+    const int32 Before = System->UpdateCount;
+    FWorldTestAccess::TickStage(*World, EUpdateStage::PrePhysics, 1.0 / 60.0);
+    EXPECT_EQ(System->UpdateCount, Before) << "a closed set skips its member";
+
+    bOpen = true;
+    FWorldTestAccess::TickStage(*World, EUpdateStage::PrePhysics, 1.0 / 60.0);
+    EXPECT_EQ(System->UpdateCount, Before + 1);
+    CEntitySystemTest::bAllowCreation = false;
+}
+
+// A writer of local transforms runs before the stage's propagation without naming it, while a reader runs after it only by asking.
+TEST(SystemSchedule, TransformWritersPrecedePropagationAndReadersFollowIt)
+{
+    RegisterPendingTypes();
+    CWorld* World = NewObject<CWorld>(nullptr, NAME_None, FGuid::New(), OF_Transient);
+    const auto Make = [&](CClass* Class)
+    {
+        CEntitySystem* System = NewObject<CEntitySystem>(Class);
+        System->SetOwningWorld(World);
+        System->ConfigureSystem();
+        return System;
+    };
+    CEntitySystem* Propagation = Make(CTransformPropagationSystem::StaticClass());
+    CEntitySystem* Writer      = Make(CMovementComponentSystem::StaticClass());
+    CEntitySystem* Reader      = Make(CKinematicsSystem::StaticClass());
+    CEntitySystem* Listener    = Make(CAudioSystem::StaticClass());
+
+    EXPECT_TRUE(SystemSchedule::DeclaresOrder(Writer, Propagation));
+    EXPECT_FALSE(SystemSchedule::DeclaresOrder(Propagation, Writer));
+    EXPECT_FALSE(SystemSchedule::DeclaresOrder(Propagation, Reader)) << "an unasked reader keeps its declared order, which a forced one could turn into a cycle";
+    EXPECT_TRUE(SystemSchedule::DeclaresOrder(Propagation, Listener));
 }

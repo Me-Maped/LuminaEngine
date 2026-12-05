@@ -1,8 +1,8 @@
 #include "TerrainEditMode.h"
 #include "Localization/Localization.h"
+#include "BrushModeUI.h"
 #include "World/ECS/Registry.h"
 
-#include <algorithm>
 #include <cmath>
 #include "Core/Math/Math.h"
 #include "Memory/Memcpy.h"
@@ -11,12 +11,13 @@
 #include "Renderer/Format.h"
 #include "Tools/Import/ImportHelpers.h"
 #include "Tools/UI/ImGui/ImGuiX.h"
-#include "World/Entity/Components/CameraComponent.h"
-#include "World/Entity/Components/NameComponent.h"
 #include "World/Entity/Components/TerrainComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
 #include "World/Scene/RenderScene/TerrainRenderTypes.h"
 #include "World/Subsystems/TerrainSculptSystem.h"
+#include "World/Terrain/TerrainStoreRegistry.h"
+#include "Core/Templates/NumericLimits.h"
+#include "Platform/Filesystem/PlatformFilesystem.h"
 #include "World/World.h"
 #include "Containers/StringFormat.h"
 
@@ -24,28 +25,38 @@ namespace Lumina
 {
     namespace
     {
-        void TerrainBuildRayFromScreen(const SCameraComponent& Camera, ImVec2 PixelWithinViewport, ImVec2 ViewportSize, FVector3& OutOrigin, FVector3& OutDir)
+        // In ETerrainBrushMode order, so a mode indexes its own entry.
+        constexpr BrushUI::FTool kTerrainTools[] =
         {
-            const float W = Math::Max(ViewportSize.x, 1.0f);
-            const float H = Math::Max(ViewportSize.y, 1.0f);
+            { LE_ICON_ELEVATION_RISE,      "Sculpt",  "Raise the ground, or lower it while Alt is held.",                                   IM_COL32(235, 175,  70, 255) },
+            { LE_ICON_BLUR,                "Smooth",  "Relax bumps and creases, over a wider area with a wider brush. Shift smooths from any sculpt tool.", IM_COL32( 95, 200, 120, 255) },
+            { LE_ICON_FORMAT_ALIGN_MIDDLE, "Flatten", "Level the ground to the height where the stroke starts, or to a fixed height.",       IM_COL32( 80, 200, 230, 255) },
+            { LE_ICON_SLOPE_UPHILL,        "Ramp",    "Drag from A to B for a straight slope between the heights there.",                    IM_COL32( 95, 150, 240, 255) },
+            { LE_ICON_GRAIN,               "Noise",   "Add fractal bumps, or carve them in while Alt is held.",                              IM_COL32(185, 130, 230, 255) },
+            { LE_ICON_LANDSLIDE,           "Erode",   "Slump slopes steeper than the talus angle into scree, the way loose rock settles.",   IM_COL32(215, 120,  80, 255) },
+            { LE_ICON_STAIRS,              "Terrace", "Step the ground into flat treads, sharper the longer the brush is held.",             IM_COL32(210, 205, 100, 255) },
+            { LE_ICON_FORMAT_PAINT,        "Paint",   "Paint the selected layer, or erase it while Alt is held.",                            IM_COL32(230, 100, 150, 255) },
+        };
+        static_assert(IM_ARRAYSIZE(kTerrainTools) == size_t(ETerrainBrushMode::Num));
 
-            const float Sx = (PixelWithinViewport.x / W) * 2.0f - 1.0f;
-            // ImGui Y=0 is top of viewport; negate so the ray tilts up in world space (camera-basis fix in 5827d9d9).
-            const float Sy = 1.0f - (PixelWithinViewport.y / H) * 2.0f;
+        constexpr const char* kFlattenSideNames[] = { "Raise and lower", "Raise only", "Lower only" };
+        static_assert(IM_ARRAYSIZE(kFlattenSideNames) == size_t(ETerrainFlattenSide::Num));
 
-            const FViewVolume& View    = Camera.GetViewVolume();
-            const FVector3    Forward = View.GetForwardVector();
-            const FVector3    Up      = View.GetUpVector();
+        // Capped at the shader's four-layer maximum, so the editor cannot paint a slot nothing reads.
+        constexpr ImU32 kLayerSwatchColors[GTerrainMaxLayers] =
+        {
+            IM_COL32(220,  80,  80, 255),
+            IM_COL32( 80, 200, 110, 255),
+            IM_COL32( 80, 140, 230, 255),
+            IM_COL32(220, 200,  80, 255),
+        };
 
-            const FVector3    Right   = Math::Normalize(Math::Cross(Up, Forward));
+        constexpr ImU32 kLowerColor = IM_COL32(90, 150, 255, 255);
+        constexpr float kMaxRadius  = 8192.0f;
 
-            const float AspectRatio = W / H;
-            const float TanHalfFov  = std::tan(Math::Radians(View.GetFOV()) * 0.5f);
-
-            OutOrigin = Camera.GetPosition();
-            OutDir    = Math::Normalize(Forward
-                                       + Right * (Sx * TanHalfFov * AspectRatio)
-                                       + Up    * (Sy * TanHalfFov));
+        const BrushUI::FTool& GetTerrainTool(ETerrainBrushMode Mode)
+        {
+            return kTerrainTools[Math::Min(int32(Mode), int32(IM_ARRAYSIZE(kTerrainTools)) - 1)];
         }
     }
 
@@ -73,13 +84,8 @@ namespace Lumina
         ECS::FEntity Entity = World->ConstructEntity("Terrain");
         STerrainComponent& Terrain = World->EmplaceComponent<STerrainComponent>(Entity);
         Terrain.Resolution      = 513;
-        Terrain.ChunkResolution = 64;
         Terrain.TileWorldSize   = 4096.0f;
         Terrain.MaxHeight       = 256.0f;
-
-        const int32 Res = Terrain.Resolution;
-        // Start dead flat; the user sculpts from a clean slate.
-        Terrain.Heightmap.Init(0.0f, Res * Res);
 
         // Weights start at zero, painting raises them, and the shader normalizes at sample time.
         static const char* LayerNames[4] = { "Layer0", "Layer1", "Layer2", "Layer3" };
@@ -90,9 +96,7 @@ namespace Lumina
             L.UVScale = 1.0f / 16.0f;
         }
 
-        Terrain.LayerWeights.Init(uint8(0), Res * Res * Terrain.Layers.Num());
-        Terrain.CPUState.bFullHeightmapDirty = true;
-        Terrain.CPUState.bFullWeightsDirty   = true;
+        Terrain.SetStore(FTerrainStore::CreateFlat(Terrain.Resolution, 0.0f));
         return Entity;
     }
 
@@ -110,6 +114,38 @@ namespace Lumina
         return Entity;
     }
 
+    namespace
+    {
+        // Edits in place up to this size so undo keeps the old tiles, and past it streams into a new data file.
+        constexpr int32 kLargestInPlaceImport = 8193;
+
+        bool IsRawHeightmap(FStringView Path)
+        {
+            return Path.EndsWith(".r16") || Path.EndsWith(".raw");
+        }
+
+        // Square little-endian 16-bit samples, whose side becomes the terrain's resolution.
+        bool OpenRawHeightmap(const char* FilePath, int32& OutSide, Filesystem::FFileHandle& OutFile, FString& OutError)
+        {
+            const int64 Bytes = Filesystem::FileSize(FilePath);
+            const int64 Side  = (int64)std::llround(std::sqrt((double)Math::Max<int64>(Bytes, 0) / 2.0));
+            if (Side < 2 || Side * Side * 2 != Bytes || Side > TNumericLimits<int32>::Max())
+            {
+                OutError = "A raw heightmap must be a square of 16-bit samples.";
+                return false;
+            }
+            OutFile = Filesystem::Open(FilePath, Filesystem::EAccess::Read, Filesystem::ECreateMode::OpenExisting,
+                                       Filesystem::EShare::Read, Filesystem::EHint::Sequential);
+            if (!OutFile.IsValid())
+            {
+                OutError = "Could not open the raw heightmap.";
+                return false;
+            }
+            OutSide = (int32)Side;
+            return true;
+        }
+    }
+
     bool FTerrainEditMode::ImportHeightmap(STerrainComponent& Terrain, const char* FilePath, FString& OutError, int32& OutSrcW, int32& OutSrcH)
     {
         OutSrcW = 0;
@@ -121,69 +157,115 @@ namespace Lumina
             return false;
         }
 
-        // Read as-is with no flip and no sRGB curve, so the stored sample maps directly to height.
-        TOptional<Import::Textures::FTextureImportResult> Decoded = Import::Textures::ImportTexture(FStringView(FilePath), /*bFlipVertical*/ false);
-        if (!Decoded.IsSet() || Decoded->Pixels.IsEmpty())
+        FTerrainStore::FRowSource Rows;
+        TOptional<Import::Textures::FTextureImportResult> Decoded;
+        Filesystem::FFileHandle RawFile;
+        TVector<uint16> RawRow;
+        bool bReadFailed = false;
+        if (IsRawHeightmap(FilePath))
         {
-            OutError = LOC("Could not decode image (unsupported, corrupt, or empty file).");
-            return false;
-        }
-
-        const Import::Textures::FTextureImportResult& Img = *Decoded;
-        const int32 W = (int32)Img.Dimensions.x;
-        const int32 H = (int32)Img.Dimensions.y;
-        OutSrcW = W;
-        OutSrcH = H;
-
-        if (W < 2 || H < 2)
-        {
-            OutError = LOC("Image is too small to be a heightmap (needs at least 2x2).");
-            return false;
-        }
-
-        // Classify the decoded format into (element kind, channel count); the height is the red channel.
-        enum class EKind { U8, U16, F32 };
-        EKind Kind     = EKind::U8;
-        int32 Channels = 1;
-        switch (Img.Format)
-        {
-            case EFormat::R8_UNORM:                          Kind = EKind::U8;  Channels = 1; break;
-            case EFormat::RG8_UNORM:                         Kind = EKind::U8;  Channels = 2; break;
-            case EFormat::RGBA8_UNORM: case EFormat::SRGBA8_UNORM: Kind = EKind::U8;  Channels = 4; break;
-            case EFormat::R16_UNORM:                         Kind = EKind::U16; Channels = 1; break;
-            case EFormat::RG16_UNORM:                        Kind = EKind::U16; Channels = 2; break;
-            case EFormat::RGBA16_UNORM:                      Kind = EKind::U16; Channels = 4; break;
-            case EFormat::R32_FLOAT:                         Kind = EKind::F32; Channels = 1; break;
-            case EFormat::RG32_FLOAT:                        Kind = EKind::F32; Channels = 2; break;
-            case EFormat::RGB32_FLOAT:                       Kind = EKind::F32; Channels = 3; break;
-            case EFormat::RGBA32_FLOAT:                      Kind = EKind::F32; Channels = 4; break;
-            default:
-                OutError = LOC("Unsupported pixel format for a heightmap.");
-                return false;
-        }
-
-        const int64 ElemSize  = (Kind == EKind::U8) ? 1 : (Kind == EKind::U16 ? 2 : 4);
-        const int64 Stride    = static_cast<int64>(W) * Channels * ElemSize;
-        if (Img.Pixels.Num() < Stride * H)
-        {
-            OutError = LOC("Decoded pixel buffer is smaller than its reported dimensions.");
-            return false;
-        }
-
-        const uint8* Base = Img.Pixels.GetData();
-        auto ReadHeight = [&](int32 px, int32 py) -> float
-        {
-            const int64 Sample = (static_cast<int64>(py) * W + px) * Channels;
-            switch (Kind)
+            int32 Side = 0;
+            if (!OpenRawHeightmap(FilePath, Side, RawFile, OutError))
             {
-                case EKind::U8:  return (float)Base[Sample] / 255.0f;
-                case EKind::U16: return (float)reinterpret_cast<const uint16*>(Base)[Sample] / 65535.0f;
-                case EKind::F32: return Math::Clamp(reinterpret_cast<const float*>(Base)[Sample], 0.0f, 1.0f);
+                return false;
             }
-            return 0.0f;
-        };
+            OutSrcW = Side;
+            OutSrcH = Side;
+            Terrain.Resolution = Side;
+            RawRow.SetNum(Side);
+            Rows = [&](int32, float* Out)
+            {
+                const int64 RowBytes = int64(RawRow.Num()) * sizeof(uint16);
+                bReadFailed = bReadFailed || RawFile.Read(RawRow.GetData(), RowBytes) != RowBytes;
+                for (int32 X = 0; X < RawRow.Num(); ++X)
+                {
+                    Out[X] = (float)RawRow[X] / 65535.0f;
+                }
+            };
+        }
+        else
+        {
+            // Read as-is with no flip and no sRGB curve, so the stored sample maps directly to height.
+            Decoded = Import::Textures::ImportTexture(FStringView(FilePath), /*bFlipVertical*/ false);
+            if (!Decoded.IsSet() || Decoded->Pixels.IsEmpty())
+            {
+                OutError = "Could not decode image (unsupported, corrupt, or empty file).";
+                return false;
+            }
 
-        // Bilinear resampling means any image size works without disturbing the chunking invariant.
+            const Import::Textures::FTextureImportResult& Img = *Decoded;
+            const int32 W = (int32)Img.Dimensions.x;
+            const int32 H = (int32)Img.Dimensions.y;
+            OutSrcW = W;
+            OutSrcH = H;
+
+            if (W < 2 || H < 2)
+            {
+                OutError = "Image is too small to be a heightmap (needs at least 2x2).";
+                return false;
+            }
+
+            // The height is the red channel.
+            enum class EKind { U8, U16, F32 };
+            EKind Kind     = EKind::U8;
+            int32 Channels = 1;
+            switch (Img.Format)
+            {
+                case EFormat::R8_UNORM:                          Kind = EKind::U8;  Channels = 1; break;
+                case EFormat::RG8_UNORM:                         Kind = EKind::U8;  Channels = 2; break;
+                case EFormat::RGBA8_UNORM: case EFormat::SRGBA8_UNORM: Kind = EKind::U8;  Channels = 4; break;
+                case EFormat::R16_UNORM:                         Kind = EKind::U16; Channels = 1; break;
+                case EFormat::RG16_UNORM:                        Kind = EKind::U16; Channels = 2; break;
+                case EFormat::RGBA16_UNORM:                      Kind = EKind::U16; Channels = 4; break;
+                case EFormat::R32_FLOAT:                         Kind = EKind::F32; Channels = 1; break;
+                case EFormat::RG32_FLOAT:                        Kind = EKind::F32; Channels = 2; break;
+                case EFormat::RGB32_FLOAT:                       Kind = EKind::F32; Channels = 3; break;
+                case EFormat::RGBA32_FLOAT:                      Kind = EKind::F32; Channels = 4; break;
+                default:
+                    OutError = "Unsupported pixel format for a heightmap.";
+                    return false;
+            }
+
+            const int64 ElemSize = (Kind == EKind::U8) ? 1 : (Kind == EKind::U16 ? 2 : 4);
+            if (Img.Pixels.Num() < static_cast<int64>(W) * Channels * ElemSize * H)
+            {
+                OutError = "Decoded pixel buffer is smaller than its reported dimensions.";
+                return false;
+            }
+
+            const uint8* Base = Img.Pixels.GetData();
+            auto ReadHeight = [=](int32 px, int32 py) -> float
+            {
+                const int64 Sample = (static_cast<int64>(py) * W + px) * Channels;
+                switch (Kind)
+                {
+                    case EKind::U8:  return (float)Base[Sample] / 255.0f;
+                    case EKind::U16: return (float)reinterpret_cast<const uint16*>(Base)[Sample] / 65535.0f;
+                    case EKind::F32: return Math::Clamp(reinterpret_cast<const float*>(Base)[Sample], 0.0f, 1.0f);
+                }
+                return 0.0f;
+            };
+
+            // Bilinear resampling means any image size works.
+            const int32 Res = Terrain.Resolution;
+            Rows = [=](int32 ty, float* Out)
+            {
+                const float Fy = (float)ty / (float)(Res - 1) * (float)(H - 1);
+                const int32 Y0 = (int32)Fy;
+                const int32 Y1 = Math::Min(Y0 + 1, H - 1);
+                const float Dy = Fy - (float)Y0;
+                for (int32 tx = 0; tx < Res; ++tx)
+                {
+                    const float Fx = (float)tx / (float)(Res - 1) * (float)(W - 1);
+                    const int32 X0 = (int32)Fx;
+                    const int32 X1 = Math::Min(X0 + 1, W - 1);
+                    const float Dx = Fx - (float)X0;
+                    const float Height = Math::Mix(Math::Mix(ReadHeight(X0, Y0), ReadHeight(X1, Y0), Dx), Math::Mix(ReadHeight(X0, Y1), ReadHeight(X1, Y1), Dx), Dy);
+                    Out[tx] = Math::Clamp(Height, 0.0f, 1.0f);
+                }
+            };
+        }
+
         const int32 Res = Terrain.Resolution;
         if (Res < 2)
         {
@@ -191,32 +273,38 @@ namespace Lumina
             return false;
         }
 
-        Terrain.Heightmap.Init(0.0f, Res * Res);
-
-        for (int32 ty = 0; ty < Res; ++ty)
+        const FTerrainStore* Current = Terrain.GetStore();
+        if (Current != nullptr && Current->GetResolution() == Res && Res <= kLargestInPlaceImport)
         {
-            const float V  = (float)ty / (float)(Res - 1);
-            const float Fy = V * (float)(H - 1);
-            const int32 Y0 = (int32)Fy;
-            const int32 Y1 = Math::Min(Y0 + 1, H - 1);
-            const float Dy = Fy - (float)Y0;
-
-            for (int32 tx = 0; tx < Res; ++tx)
+            FTerrainStore* Store = Terrain.EnsureStore();
+            TVector<float> Strip(GTerrainTileSamples * Res);
+            for (int32 Row = 0; Row < Res; ++Row)
             {
-                const float U  = (float)tx / (float)(Res - 1);
-                const float Fx = U * (float)(W - 1);
-                const int32 X0 = (int32)Fx;
-                const int32 X1 = Math::Min(X0 + 1, W - 1);
-                const float Dx = Fx - (float)X0;
-
-                const float H00 = ReadHeight(X0, Y0);
-                const float H10 = ReadHeight(X1, Y0);
-                const float H01 = ReadHeight(X0, Y1);
-                const float H11 = ReadHeight(X1, Y1);
-                const float Height = Math::Mix(Math::Mix(H00, H10, Dx), Math::Mix(H01, H11, Dx), Dy);
-
-                Terrain.Heightmap[ty * Res + tx] = Math::Clamp(Height, 0.0f, 1.0f);
+                const int32 StripRow = Row % GTerrainTileSamples;
+                Rows(Row, &Strip[StripRow * Res]);
+                if (StripRow == GTerrainTileSamples - 1 || Row == Res - 1)
+                {
+                    Store->WriteHeights(FIntVector2(0, Row - StripRow), FIntVector2(Res, StripRow + 1), Strip.GetData());
+                }
             }
+        }
+        else
+        {
+            // A new data file, so undo hands the component its old one back.
+            const FString DataFile = FTerrainStoreRegistry::MakeDataFile();
+            const FString DiskPath = FTerrainStoreRegistry::ResolveDiskPath(DataFile);
+            TSharedPtr<FTerrainStore> Imported = DiskPath.IsEmpty() ? nullptr : FTerrainStore::Import(DiskPath, Res, Rows);
+            if (Imported == nullptr || bReadFailed)
+            {
+                OutError = "Could not write the imported terrain data.";
+                return false;
+            }
+            Terrain.SetStore(Imported, DataFile);
+        }
+        if (bReadFailed)
+        {
+            OutError = "The raw heightmap ended early.";
+            return false;
         }
 
         Terrain.MarkHeightmapReplaced();
@@ -235,14 +323,52 @@ namespace Lumina
     void FTerrainEditMode::OnExit(CWorld* World)
     {
         // Leaving mid-stroke must still commit the in-flight transaction so undo stays balanced.
-        if (bTransactionOpen && Context)
+        if (bTransactionOpen)
         {
-            Context->EndModeTransaction("Terrain Edit");
+            EndStoreEdit("Terrain Edit");
         }
         bTransactionOpen = false;
         bHasStrokeHit    = false;
         bRampStarted     = false;
         CloseLayerEditTransaction();
+    }
+
+    void FTerrainEditMode::BeginStoreEdit(STerrainComponent& Terrain)
+    {
+        Terrain.EnsureStore();
+        EditingStore = Terrain.Store;
+        EditingStore->BeginEdit();
+    }
+
+    void FTerrainEditMode::EndStoreEdit(const char* Name)
+    {
+        if (EditingStore != nullptr)
+        {
+            TSharedPtr<FTerrainStore::FEdit> Edit = MakeShared<FTerrainStore::FEdit>(EditingStore->EndEdit());
+            if (Context && !Edit->Nodes.IsEmpty())
+            {
+                TSharedPtr<FTerrainStore> Store = EditingStore;
+                Context->RecordModeCommand(MakeUnique<FCustomCommand>(FName(Name),
+                    [Store, Edit] { Store->ApplyEdit(*Edit, true); },
+                    [Store, Edit] { Store->ApplyEdit(*Edit, false); }));
+            }
+            EditingStore = nullptr;
+        }
+        if (Context)
+        {
+            Context->EndModeTransaction(Name);
+        }
+    }
+
+    void FTerrainEditMode::RunStoreTransaction(const char* Name, STerrainComponent& Terrain, const TFunction<void()>& Edit)
+    {
+        if (Context)
+        {
+            Context->BeginModeTransaction();
+        }
+        BeginStoreEdit(Terrain);
+        Edit();
+        EndStoreEdit(Name);
     }
 
     void FTerrainEditMode::TrackLayerEditTransaction(const char* Name)
@@ -292,7 +418,7 @@ namespace Lumina
 
             FFixedString File;
             const char* Filter =
-                "Heightmap (*.png;*.tga;*.hdr;*.jpg)\0*.png;*.tga;*.hdr;*.jpg\0"
+                "Heightmap (*.png;*.tga;*.hdr;*.jpg;*.r16;*.raw)\0*.png;*.tga;*.hdr;*.jpg;*.r16;*.raw\0"
                 "PNG (*.png)\0*.png\0"
                 "All Files (*.*)\0*.*\0";
             if (TerrainEntity != ECS::NullEntity && Platform::OpenFileDialogue(File, LOC("Select Heightmap Image"), Filter))
@@ -303,7 +429,7 @@ namespace Lumina
                 int32 SrcW = 0;
                 int32 SrcH = 0;
                 bool bOk = false;
-                RunModeTransaction("Import Heightmap", [&] { bOk = ImportHeightmap(Terrain, *File, Error, SrcW, SrcH); });
+                RunStoreTransaction("Import Heightmap", Terrain, [&] { bOk = ImportHeightmap(Terrain, *File, Error, SrcW, SrcH); });
 
                 if (bOk)
                 {
@@ -327,95 +453,106 @@ namespace Lumina
             return;
         }
 
-        ImVec2 AnchorPos = ImGui::GetWindowPos();
-        AnchorPos.y += ImGui::GetWindowSize().y + 4.0f;
-        ImGui::SetNextWindowPos(AnchorPos);
-        ImGui::SetNextWindowBgAlpha(0.85f);
-        ImGui::Begin("##TerrainBrushSettings", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize);
+        // Four tool buttons a row with their labels set the width.
+        BrushUI::BeginPanel("##TerrainBrushSettings", 400.0f);
 
-        const char* ModeNames[] = { LOC("Sculpt"), LOC("Flatten"), LOC("Smooth"), LOC("Noise"), LOC("Ramp"), LOC("Paint") };
-        int ModeIndex = (int)Mode;
-        ImGui::SetNextItemWidth(140.0f);
-        if (ImGui::Combo(LOC("Mode"), &ModeIndex, ModeNames, IM_ARRAYSIZE(ModeNames)))
+        int32 Tool = int32(Brush.Mode);
+        if (BrushUI::ToolPalette(kTerrainTools, IM_ARRAYSIZE(kTerrainTools), Tool))
         {
-            Mode = (ETerrainBrushMode)ModeIndex;
+            Brush.Mode    = ETerrainBrushMode(Tool);
             bRampStarted  = false;
             bHasStrokeHit = false;
         }
+        BrushUI::BrushSection(Brush.Radius, kMaxRadius, Brush.Strength, Brush.Falloff, Brush.FalloffShape, GetTerrainTool(Brush.Mode).Color);
 
-        ImGui::SetNextItemWidth(140.0f);
-        ImGui::SliderFloat(LOC("Radius"),   &Radius,   8.0f,  4096.0f, "%.0f");
-        ImGui::SetNextItemWidth(140.0f);
-        ImGui::SliderFloat(LOC("Strength"), &Strength, 0.0f,  1024.0f, "%.0f");
-        if (ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip(LOC("Height change rate at the brush center, in world units per second."));
-        }
-        ImGui::SetNextItemWidth(140.0f);
-        ImGui::SliderFloat(LOC("Falloff"),  &Falloff,  0.0f,  1.0f,    "%.2f");
+        DrawToolSettings(World);
 
-        if (Mode == ETerrainBrushMode::Sculpt || Mode == ETerrainBrushMode::Noise)
-        {
-            ImGui::Checkbox(LOC("Invert (LAlt momentary)"), &bInvertSculpt);
-        }
+        ImGui::Separator();
+        BrushUI::Hint(LOC("[ ] size   Shift+[ ] strength   Shift smooths   Alt inverts"));
 
-        if (Mode == ETerrainBrushMode::Flatten)
-        {
-            ImGui::SetNextItemWidth(140.0f);
-            ImGui::SliderFloat(LOC("Height"), &FlattenHeight, 0.0f, 1024.0f, "%.0f");
-            ImGui::TextDisabled(LOC("Ctrl+Click: sample height under cursor"));
-        }
+        ImGui::End();
+    }
 
-        if (Mode == ETerrainBrushMode::Noise)
+    void FTerrainEditMode::DrawToolSettings(CWorld* World)
+    {
+        const BrushUI::FTool& Tool = GetTerrainTool(Brush.Mode);
+        ImGui::SeparatorText(Tool.Label);
+        BrushUI::Hint(LOC(Tool.Tip));
+
+        const ECS::FEntity TerrainEntity = FindPreferredTerrain(World);
+        STerrainComponent* Terrain = TerrainEntity != ECS::NullEntity ? World->TryGetComponent<STerrainComponent>(TerrainEntity) : nullptr;
+        const float MaxHeight = Terrain != nullptr ? Terrain->MaxHeight : 1024.0f;
+
+        switch (Brush.Mode)
         {
-            float FreqDisplay = NoiseFrequency * 1000.0f;
-            ImGui::SetNextItemWidth(140.0f);
-            if (ImGui::SliderFloat(LOC("Freq (per 1km)"), &FreqDisplay, 0.1f, 100.0f, "%.2f"))
+        case ETerrainBrushMode::Sculpt:
+            ImGui::Checkbox(LOC("Lower instead of raise"), &bInvertSculpt);
+            break;
+
+        case ETerrainBrushMode::Noise:
+        {
+            float FeatureSize = 1.0f / Math::Max(Brush.NoiseFrequency, 1e-6f);
+            if (BrushUI::Slider(LOC("Feature"), &FeatureSize, 4.0f, 4096.0f, LOC("%.0f m"), Tool.Color, true))
             {
-                NoiseFrequency = Math::Max(FreqDisplay * 0.001f, 1e-6f);
+                Brush.NoiseFrequency = 1.0f / Math::Max(FeatureSize, 1.0f);
             }
-            ImGui::SetNextItemWidth(140.0f);
-            ImGui::SliderInt(LOC("Octaves"), &NoiseOctaves, 1, 8);
+            BrushUI::SliderInt(LOC("Octaves"), &Brush.NoiseOctaves, 1, 8, "%d", Tool.Color);
+            ImGui::Checkbox(LOC("Carve instead of add"), &bInvertSculpt);
+            break;
         }
 
-        if (Mode == ETerrainBrushMode::Ramp)
+        case ETerrainBrushMode::Flatten:
         {
-            ImGui::SetNextItemWidth(140.0f);
-            ImGui::SliderFloat(LOC("Width"), &RampHalfWidth, 8.0f, 4096.0f, "%.0f");
-
-            ImGui::Checkbox(LOC("Explicit heights"), &bRampExplicitHeights);
-            if (ImGui::IsItemHovered())
+            ImGui::Checkbox(LOC("Fixed height"), &bFixedFlattenHeight);
+            if (bFixedFlattenHeight)
             {
-                ImGui::SetTooltip(LOC("Use fixed start/end heights instead of sampling the terrain under A and B."));
+                BrushUI::Slider(LOC("Height"), &Brush.FlattenHeight, 0.0f, MaxHeight, LOC("%.1f m"), Tool.Color);
+                ImGui::TextDisabled(LOC("Ctrl+Click samples the ground under the cursor."));
             }
-            if (bRampExplicitHeights)
+            else
             {
-                ImGui::SetNextItemWidth(140.0f);
-                ImGui::SliderFloat(LOC("Start H"), &RampStartHeight, 0.0f, 1024.0f, "%.0f");
-                ImGui::SetNextItemWidth(140.0f);
-                ImGui::SliderFloat(LOC("End H"),   &RampEndHeight,   0.0f, 1024.0f, "%.0f");
+                ImGui::TextDisabled(LOC("Levels to %.1f m, where the last stroke started."), Brush.FlattenHeight);
             }
-            ImGui::TextDisabled(LOC("Drag from A to B; release to commit."));
+            int32 Side = int32(Brush.FlattenSide);
+            const char* SideNames[] = { LOC("Raise and lower"), LOC("Raise only"), LOC("Lower only") };
+            if (BrushUI::Combo(LOC("Direction"), &Side, SideNames, IM_ARRAYSIZE(SideNames)))
+            {
+                Brush.FlattenSide = ETerrainFlattenSide(Side);
+            }
+            break;
         }
 
-        if (Mode == ETerrainBrushMode::Paint)
-        {
-            ECS::FEntity TerrainEntity = FindPreferredTerrain(World);
-            STerrainComponent* Terrain = (TerrainEntity != ECS::NullEntity)
-                ? &World->GetComponent<STerrainComponent>(TerrainEntity)
-                : nullptr;
-            if (Terrain)
+        case ETerrainBrushMode::Ramp:
+            BrushUI::Slider(LOC("Half width"), &Brush.RampHalfWidth, 1.0f, 4096.0f, LOC("%.0f m"), Tool.Color, true);
+            ImGui::Checkbox(LOC("Fixed end heights"), &Brush.RampUseExplicitHeights);
+            ImGui::SetItemTooltip(LOC("Use fixed start and end heights instead of the ground under A and B."));
+            if (Brush.RampUseExplicitHeights)
+            {
+                BrushUI::Slider(LOC("Start"), &Brush.RampStartHeight, 0.0f, MaxHeight, LOC("%.1f m"), Tool.Color);
+                BrushUI::Slider(LOC("End"), &Brush.RampEndHeight, 0.0f, MaxHeight, LOC("%.1f m"), Tool.Color);
+            }
+            break;
+
+        case ETerrainBrushMode::Erode:
+            BrushUI::Slider(LOC("Talus"), &Brush.TalusAngle, 5.0f, 80.0f, LOC("%.0f°"), Tool.Color);
+            ImGui::SetItemTooltip(LOC("The steepest slope that stays standing."));
+            break;
+
+        case ETerrainBrushMode::Terrace:
+            BrushUI::Slider(LOC("Step"), &Brush.TerraceStep, 0.5f, Math::Max(MaxHeight * 0.5f, 1.0f), LOC("%.1f m"), Tool.Color, true);
+            break;
+
+        case ETerrainBrushMode::Paint:
+            if (Terrain != nullptr)
             {
                 DrawLayerPanel(*Terrain);
             }
+            break;
+
+        default:
+            break;
         }
 
-        ImGui::TextDisabled(LOC("[ / ] resize brush"));
-
-        ImGui::End();
     }
 
     void FTerrainEditMode::DrawLayerPanel(STerrainComponent& Terrain)
@@ -425,27 +562,19 @@ namespace Lumina
         ImGui::Separator();
         ImGui::TextUnformatted(LOC("Layers"));
 
-        // Capped at the shader's four-layer maximum, so the editor cannot paint a slot nothing reads.
-        constexpr ImU32 SwatchColors[GTerrainMaxLayers] = {
-            IM_COL32(220,  80,  80, 255),
-            IM_COL32( 80, 200, 110, 255),
-            IM_COL32( 80, 140, 230, 255),
-            IM_COL32(220, 200,  80, 255),
-        };
-
         const ImVec2 SwatchSize(28, 28);
         for (int32 i = 0; i < LayerCount; ++i)
         {
             ImGui::PushID(i);
-            const bool bSelected = (ActiveLayer == i);
+            const bool bSelected = (Brush.ActiveLayer == i);
             const ImU32 Border  = bSelected ? IM_COL32(255, 255, 255, 255) : IM_COL32(80, 80, 80, 255);
-            const ImU32 Fill    = SwatchColors[i % GTerrainMaxLayers];
+            const ImU32 Fill    = kLayerSwatchColors[i % GTerrainMaxLayers];
 
             ImVec2 Pos = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton("##Swatch", SwatchSize);
             if (ImGui::IsItemClicked())
             {
-                ActiveLayer = i;
+                Brush.ActiveLayer = i;
             }
             ImDrawList* Dl = ImGui::GetWindowDrawList();
             Dl->AddRectFilled(Pos, ImVec2(Pos.x + SwatchSize.x, Pos.y + SwatchSize.y), Fill, 4.0f);
@@ -472,7 +601,6 @@ namespace Lumina
                     STerrainLayer& L = Terrain.Layers.EmplaceGetRef();
                     L.Name = Format("Layer{}", LayerCount);
                     L.UVScale = 1.0f / 16.0f;
-                    EnsureLayerWeightStorage(Terrain);
                     Terrain.CPUState.bFullWeightsDirty = true;
                 });
             }
@@ -483,29 +611,28 @@ namespace Lumina
             ImGui::TextDisabled(LOC("(max %d)"), GTerrainMaxLayers);
         }
 
-        ActiveLayer = Math::Clamp(ActiveLayer, 0, Math::Max(LayerCount - 1, 0));
+        Brush.ActiveLayer = Math::Clamp(Brush.ActiveLayer, 0, Math::Max(LayerCount - 1, 0));
 
-        // Reorder also mutates LayerWeights, so weights follow the layer rather than swapping under it.
-        if (ActiveLayer >= 0 && ActiveLayer < LayerCount)
+        // Reorder also remaps the weight channels, so weights follow the layer rather than swapping under it.
+        if (Brush.ActiveLayer >= 0 && Brush.ActiveLayer < LayerCount)
         {
-            STerrainLayer& L = Terrain.Layers[ActiveLayer];
+            STerrainLayer& L = Terrain.Layers[Brush.ActiveLayer];
 
-            ImGui::SetNextItemWidth(140.0f);
-            ImGuiX::InputText("Name", L.Name, ImGuiInputTextFlags_AutoSelectAll);
+            BrushUI::RowLabel(LOC("Name"));
+            ImGuiX::InputText("##LayerName", L.Name, ImGuiInputTextFlags_AutoSelectAll);
             TrackLayerEditTransaction("Rename Terrain Layer");
 
-            ImGui::SetNextItemWidth(140.0f);
-            ImGui::SliderFloat("UV Scale", &L.UVScale, 1.0f / 1024.0f, 1.0f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            BrushUI::Slider(LOC("UV scale"), &L.UVScale, 1.0f / 1024.0f, 1.0f, "%.4f", kLayerSwatchColors[Brush.ActiveLayer % GTerrainMaxLayers], true);
             TrackLayerEditTransaction("Edit Terrain Layer UV Scale");
 
-            const bool bCanUp   = ActiveLayer > 0;
-            const bool bCanDown = ActiveLayer + 1 < LayerCount;
+            const bool bCanUp   = Brush.ActiveLayer > 0;
+            const bool bCanDown = Brush.ActiveLayer + 1 < LayerCount;
 
             ImGui::BeginDisabled(!bCanUp);
             if (ImGui::Button(LOC("Up")))
             {
-                RunModeTransaction("Move Terrain Layer Up", [&] { SwapLayers(Terrain, ActiveLayer, ActiveLayer - 1); });
-                --ActiveLayer;
+                RunStoreTransaction("Move Terrain Layer Up", Terrain, [&] { SwapLayers(Terrain, Brush.ActiveLayer, Brush.ActiveLayer - 1); });
+                --Brush.ActiveLayer;
             }
             ImGui::EndDisabled();
 
@@ -513,8 +640,8 @@ namespace Lumina
             ImGui::BeginDisabled(!bCanDown);
             if (ImGui::Button(LOC("Down")))
             {
-                RunModeTransaction("Move Terrain Layer Down", [&] { SwapLayers(Terrain, ActiveLayer, ActiveLayer + 1); });
-                ++ActiveLayer;
+                RunStoreTransaction("Move Terrain Layer Down", Terrain, [&] { SwapLayers(Terrain, Brush.ActiveLayer, Brush.ActiveLayer + 1); });
+                ++Brush.ActiveLayer;
             }
             ImGui::EndDisabled();
 
@@ -522,74 +649,54 @@ namespace Lumina
             ImGui::BeginDisabled(LayerCount <= 1);
             if (ImGui::Button(LOC("Remove")))
             {
-                RunModeTransaction("Remove Terrain Layer", [&] { RemoveLayer(Terrain, ActiveLayer); });
-                ActiveLayer = Math::Min(ActiveLayer, Terrain.Layers.Num() - 1);
+                RunStoreTransaction("Remove Terrain Layer", Terrain, [&] { RemoveLayer(Terrain, Brush.ActiveLayer); });
+                Brush.ActiveLayer = Math::Min(Brush.ActiveLayer, Terrain.Layers.Num() - 1);
             }
             ImGui::EndDisabled();
         }
     }
 
-    void FTerrainEditMode::EnsureLayerWeightStorage(STerrainComponent& Terrain)
-    {
-        const int32 LayerStride = Terrain.Resolution * Terrain.Resolution;
-        const int32 Need = LayerStride * Math::Max(Terrain.Layers.Num(), 1);
-        if (Terrain.LayerWeights.Num() != Need)
-        {
-            Terrain.LayerWeights.SetNum(Need, uint8(0));
-        }
-    }
-
     void FTerrainEditMode::SwapLayers(STerrainComponent& Terrain, int32 A, int32 B)
     {
-        if (A == B) return;
         const int32 LayerCount = Terrain.Layers.Num();
-        if (A < 0 || B < 0 || A >= LayerCount || B >= LayerCount) return;
-
-        EnsureLayerWeightStorage(Terrain);
+        if (A == B || A < 0 || B < 0 || A >= LayerCount || B >= LayerCount)
+        {
+            return;
+        }
         Terrain.Layers.Swap(A, B);
-
-        const int32 LayerStride = Terrain.Resolution * Terrain.Resolution;
-        TVector<uint8> Tmp(LayerStride);
-        uint8* PA = &Terrain.LayerWeights[A * LayerStride];
-        uint8* PB = &Terrain.LayerWeights[B * LayerStride];
-        Memory::Memcpy(Tmp.GetData(), PA, LayerStride);
-        Memory::Memcpy(PA,         PB, LayerStride);
-        Memory::Memcpy(PB, Tmp.GetData(), LayerStride);
-
+        int32 Source[GTerrainMaxLayers] = { 0, 1, 2, 3 };
+        Source[A] = B;
+        Source[B] = A;
+        Terrain.EnsureStore()->RemapLayers(Source);
         Terrain.CPUState.bFullWeightsDirty = true;
     }
 
     void FTerrainEditMode::RemoveLayer(STerrainComponent& Terrain, int32 Index)
     {
         const int32 LayerCount = Terrain.Layers.Num();
-        if (Index < 0 || Index >= LayerCount || LayerCount <= 1) return;
-
-        EnsureLayerWeightStorage(Terrain);
-        const int32 LayerStride = Terrain.Resolution * Terrain.Resolution;
-
-        // Pack remaining layers down, then resize the trailing slot away.
-        for (int32 i = Index; i + 1 < LayerCount; ++i)
+        if (Index < 0 || Index >= LayerCount || LayerCount <= 1)
         {
-            uint8* Dst = &Terrain.LayerWeights[i     * LayerStride];
-            uint8* Src = &Terrain.LayerWeights[(i + 1) * LayerStride];
-            Memory::Memcpy(Dst, Src, LayerStride);
+            return;
         }
-        Terrain.LayerWeights.SetNum((LayerCount - 1) * LayerStride);
+        int32 Source[GTerrainMaxLayers];
+        for (int32 Channel = 0; Channel < (int32)GTerrainMaxLayers; ++Channel)
+        {
+            Source[Channel] = Channel < Index ? Channel : (Channel + 1 < (int32)GTerrainMaxLayers ? Channel + 1 : -1);
+        }
+        Terrain.EnsureStore()->RemapLayers(Source);
         Terrain.Layers.RemoveAt(Index);
         Terrain.CPUState.bFullWeightsDirty = true;
     }
 
     void FTerrainEditMode::Tick(CWorld* World, const SCameraComponent& Camera, bool bViewportHovered, ImVec2 ViewportScreenOrigin, ImVec2 ViewportSize)
     {
-        bHitValid = false;
+        bHitValid      = false;
+        ReadoutSeconds = Math::Max(ReadoutSeconds - ImGui::GetIO().DeltaTime, 0.0f);
 
         // The moment the button is released anywhere, commit the stroke's undo transaction.
         if (bTransactionOpen && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
         {
-            if (Context)
-            {
-                Context->EndModeTransaction("Terrain Edit");
-            }
+            EndStoreEdit("Terrain Edit");
             bTransactionOpen = false;
         }
 
@@ -612,17 +719,11 @@ namespace Lumina
         }
 
         // The renderer centers on the entity transform, so sculpting needs that origin to match.
-        const STransformComponent& TerrainTransform = World->GetComponent<STransformComponent>(TerrainEntity);
-        const FVector3 TerrainOrigin = TerrainTransform.GetWorldLocation();
+        const FVector3 TerrainOrigin = World->GetEntityTransform(TerrainEntity).GetLocation();
 
-        // Wired to ImGui's repeat, so holding a bracket key still scrubs the size.
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, true))
+        if (BrushUI::HandleBrushKeys(Brush.Radius, kMaxRadius, Brush.Strength))
         {
-            Radius = Math::Max(8.0f, Radius / 1.1f);
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, true))
-        {
-            Radius = Math::Min(8192.0f, Radius * 1.1f);
+            ReadoutSeconds = 1.5f;
         }
 
         if (!bViewportHovered)
@@ -632,7 +733,6 @@ namespace Lumina
             return;
         }
 
-        // Mouse position relative to the viewport image.
         const ImVec2 MousePos = ImGui::GetMousePos();
         const ImVec2 Local    = ImVec2(MousePos.x - ViewportScreenOrigin.x, MousePos.y - ViewportScreenOrigin.y);
         if (Local.x < 0.0f || Local.y < 0.0f || Local.x > ViewportSize.x || Local.y > ViewportSize.y)
@@ -640,8 +740,10 @@ namespace Lumina
             return;
         }
 
+        FVisualizerView View;
+        View.SetFromCamera(Camera, ViewportScreenOrigin, ViewportSize);
         FVector3 RayOrigin, RayDir;
-        TerrainBuildRayFromScreen(Camera, Local, ViewportSize, RayOrigin, RayDir);
+        View.ScreenToRay(MousePos, RayOrigin, RayDir);
 
         FVector3 Hit;
         if (!FTerrainSculptSystem::Raycast(Terrain, TerrainOrigin, RayOrigin, RayDir, Hit))
@@ -658,12 +760,13 @@ namespace Lumina
         LastHit   = Hit;
         bHitValid = true;
 
+        const ImGuiIO& IO = ImGui::GetIO();
+
         // On click rather than down, so a held stroke cannot accidentally retarget itself.
-        if (Mode == ETerrainBrushMode::Flatten
-            && ImGui::GetIO().KeyCtrl
-            && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        if (Brush.Mode == ETerrainBrushMode::Flatten && IO.KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
         {
-            FlattenHeight = Hit.y - TerrainOrigin.y;
+            Brush.FlattenHeight = Hit.y - TerrainOrigin.y;
+            bFixedFlattenHeight = true;
             return;
         }
 
@@ -676,55 +779,43 @@ namespace Lumina
 
         // The host suppresses gizmo manipulation entirely here, so ImGuizmo state is stale.
 
-        // Wall-clock delta, since the simulated tick is zero in edit mode and every dab a no-op.
-        const float RealDelta = Math::Max(ImGui::GetIO().DeltaTime, 0.0f);
-
-        // Applied every frame while held, including a stationary cursor, which is how you dig in place.
+        if (Brush.Mode == ETerrainBrushMode::Flatten && !bFixedFlattenHeight && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        {
+            Brush.FlattenHeight = Hit.y - TerrainOrigin.y;
+        }
 
         // Ramp captures the start of the stroke once, then drags the end while held.
-        if (Mode == ETerrainBrushMode::Ramp)
+        if (Brush.Mode == ETerrainBrushMode::Ramp)
         {
             if (!bRampStarted)
             {
-                RampStart    = Hit;
-                bRampStarted = true;
+                Brush.RampStart = Hit;
+                bRampStarted    = true;
             }
-            RampEnd = Hit;
+            Brush.RampEnd = Hit;
         }
 
-        FTerrainSculptDab Dab;
-        Dab.Mode          = Mode;
+        // Wall-clock delta, since the simulated tick is zero in edit mode and every dab a no-op.
+        const float RealDelta = Math::Max(IO.DeltaTime, 0.0f);
+
+        // Applied every frame while held, including a stationary cursor, which is how you dig in place.
+        FTerrainSculptDab Dab = Brush;
+        Dab.Mode          = IsMomentarySmooth() ? ETerrainBrushMode::Smooth : Brush.Mode;
         Dab.WorldPosition = Hit;
         Dab.TerrainOrigin = TerrainOrigin;
-        Dab.Radius        = Radius;
-        Dab.Strength      = Strength;
-        Dab.Falloff       = Falloff;
-        Dab.FlattenHeight = FlattenHeight;
         Dab.DeltaSeconds  = RealDelta;
-        Dab.ActiveLayer   = ActiveLayer;
-
-        // Shift was the old modifier but is now reserved for constraint and slow-drag shortcuts.
-        const bool bInvertNow = bInvertSculpt != ImGui::GetIO().KeyAlt;
-        Dab.SculptSign = bInvertNow ? int8(-1) : int8(1);
-
-        Dab.NoiseFrequency = NoiseFrequency;
-        Dab.NoiseOctaves   = NoiseOctaves;
-        Dab.RampStart      = RampStart;
-        Dab.RampEnd        = RampEnd;
-        Dab.RampHalfWidth  = Math::Max(RampHalfWidth, 1.0f);
-        Dab.RampUseExplicitHeights = bRampExplicitHeights;
-        Dab.RampStartHeight        = RampStartHeight;
-        Dab.RampEndHeight          = RampEndHeight;
+        Dab.SculptSign    = (bInvertSculpt != IO.KeyAlt) ? int8(-1) : int8(1);
 
         // Opened before the first edit so the snapshot captures the pre-stroke heightmap.
         if (!bTransactionOpen && Context)
         {
             Context->BeginModeTransaction();
+            BeginStoreEdit(Terrain);
             bTransactionOpen = true;
         }
 
         // Ramp re-applies the whole line each frame, while footprint brushes interpolate dabs along travel.
-        if (Mode == ETerrainBrushMode::Ramp || !bHasStrokeHit)
+        if (Dab.Mode == ETerrainBrushMode::Ramp || !bHasStrokeHit)
         {
             FTerrainSculptSystem::ApplyDab(Terrain, Dab);
         }
@@ -732,7 +823,7 @@ namespace Lumina
         {
             const FVector3 Delta = Hit - LastStrokeHit;
             const float Dist    = Math::Length(FVector2(Delta.x, Delta.z));
-            const float Spacing = Math::Max(Radius * 0.25f, 1.0f);
+            const float Spacing = Math::Max(Brush.Radius * 0.25f, 1.0f);
             const int   Steps   = Math::Clamp((int)std::ceil(Dist / Spacing), 1, 32);
             const float StepDt  = RealDelta / float(Steps);
             for (int i = 1; i <= Steps; ++i)
@@ -747,6 +838,12 @@ namespace Lumina
         bHasStrokeHit = true;
     }
 
+    bool FTerrainEditMode::IsMomentarySmooth() const
+    {
+        // Paint and Ramp keep Shift, since smoothing in their place would surprise rather than help.
+        return ImGui::GetIO().KeyShift && Brush.Mode != ETerrainBrushMode::Paint && Brush.Mode != ETerrainBrushMode::Ramp;
+    }
+
     void FTerrainEditMode::DrawOverlay(CWorld* World, ImVec2 ViewportScreenOrigin, ImVec2 ViewportSize, const SCameraComponent& Camera)
     {
         if (!bHitValid || !World)
@@ -754,23 +851,11 @@ namespace Lumina
             return;
         }
 
-        // A world-space disk projects to an ellipse at oblique angles, so ring samples project individually.
-        const FMatrix4 ViewProj = Camera.GetProjectionMatrix() * Camera.GetViewMatrix();
-        auto ProjectToScreen = [&](const FVector3& W, ImVec2& Out) -> bool
-        {
-            FVector4 Clip = ViewProj * FVector4(W, 1.0f);
-            if (Clip.w <= 0.0f)
-            {
-                return false;
-            }
-            FVector3 Ndc = FVector3(Clip) / Clip.w;
-            Out.x = ViewportScreenOrigin.x + (Ndc.x * 0.5f + 0.5f) * ViewportSize.x;
-            Out.y = ViewportScreenOrigin.y + (Ndc.y * 0.5f + 0.5f) * ViewportSize.y;
-            return true;
-        };
+        FVisualizerView View;
+        View.SetFromCamera(Camera, ViewportScreenOrigin, ViewportSize);
 
         ImVec2 Center;
-        if (!ProjectToScreen(LastHit, Center))
+        if (!View.WorldToScreen(LastHit, Center))
         {
             return;
         }
@@ -779,61 +864,82 @@ namespace Lumina
 
         const ECS::FEntity TerrainEntity = FindPreferredTerrain(World);
         const STerrainComponent* Terrain = TerrainEntity != ECS::NullEntity ? World->TryGetComponent<STerrainComponent>(TerrainEntity) : nullptr;
-        const FVector3 TerrainOrigin     = Terrain != nullptr ? World->GetComponent<STransformComponent>(TerrainEntity).GetWorldLocation() : FVector3(0.0f);
-
-        auto AddWorldRing = [&](float WorldRadius, ImU32 Color, float Thickness)
+        const FVector3 TerrainOrigin     = Terrain != nullptr ? World->GetEntityTransform(TerrainEntity).GetLocation() : FVector3(0.0f);
+        auto OnGround = [&](FVector3& P)
         {
-            constexpr int Segments = 64;
-            ImVec2 Points[Segments];
-            int Count = 0;
-            for (int i = 0; i < Segments; ++i)
+            if (Terrain != nullptr)
             {
-                const float A = (static_cast<float>(i) / static_cast<float>(Segments)) * Math::TwoPi<float>();
-                FVector3 P = LastHit + FVector3(std::cos(A) * WorldRadius, 0.0f, std::sin(A) * WorldRadius);
-                // Laid on the ground, since a flat ring at the hit height sinks into slopes and floats over hollows.
-                if (Terrain != nullptr)
-                {
-                    FTerrainSculptSystem::SampleHeight(*Terrain, TerrainOrigin, P.x, P.z, P.y);
-                }
-                ImVec2 S;
-                if (ProjectToScreen(P, S))
-                {
-                    Points[Count++] = S;
-                }
-            }
-            if (Count >= 2)
-            {
-                Draw->AddPolyline(Points, Count, Color, Thickness, ImDrawFlags_Closed);
+                FTerrainSculptSystem::SampleHeight(*Terrain, TerrainOrigin, P.x, P.z, P.y);
             }
         };
 
-        AddWorldRing(Radius, IM_COL32(255, 220,  80, 220), 2.0f);
-        AddWorldRing(Radius * Math::Max(0.0f, 1.0f - Falloff * 0.5f),  IM_COL32(255, 220,  80, 120), 1.0f);
+        const ETerrainBrushMode StrokeMode = IsMomentarySmooth() ? ETerrainBrushMode::Smooth : Brush.Mode;
+        const bool bInverted = bInvertSculpt != ImGui::GetIO().KeyAlt;
+        ImU32 Color = GetTerrainTool(StrokeMode).Color;
+        if (bInverted && (StrokeMode == ETerrainBrushMode::Sculpt || StrokeMode == ETerrainBrushMode::Noise))
+        {
+            Color = kLowerColor;
+        }
+        else if (StrokeMode == ETerrainBrushMode::Paint)
+        {
+            Color = kLayerSwatchColors[Math::Clamp(Brush.ActiveLayer, 0, int32(GTerrainMaxLayers) - 1)];
+        }
+
+        BrushUI::DrawRing(Draw, View, LastHit, Brush.Radius, BrushUI::ScaleColor(Color, 1.0f, 0.9f), 2.0f, OnGround);
+        // The core, inside which the brush works at full strength.
+        if (Brush.Falloff > 0.02f)
+        {
+            BrushUI::DrawRing(Draw, View, LastHit, Brush.Radius * (1.0f - Brush.Falloff), BrushUI::ScaleColor(Color, 1.0f, 0.45f), 1.0f, OnGround);
+        }
+        if (StrokeMode == ETerrainBrushMode::Flatten)
+        {
+            const float TargetY = TerrainOrigin.y + Brush.FlattenHeight;
+            BrushUI::DrawRing(Draw, View, LastHit, Brush.Radius, BrushUI::ScaleColor(Color, 1.0f, 0.6f), 1.0f, [TargetY](FVector3& P) { P.y = TargetY; });
+        }
         Draw->AddCircleFilled(Center, 3.0f, IM_COL32(255, 255, 255, 220));
 
+        // What the brush will do and how strongly, shown when a modifier changes it or a shortcut just did.
+        char Readout[96] = {};
+        if (ReadoutSeconds > 0.0f)
+        {
+            ImFormatString(Readout, sizeof(Readout), "%.0f m  %.0f%%", Brush.Radius, Brush.Strength * 100.0f);
+        }
+        else if (StrokeMode != Brush.Mode)
+        {
+            ImFormatString(Readout, sizeof(Readout), "%s", GetTerrainTool(StrokeMode).Label);
+        }
+        else if (bInverted && (StrokeMode == ETerrainBrushMode::Sculpt || StrokeMode == ETerrainBrushMode::Noise || StrokeMode == ETerrainBrushMode::Paint))
+        {
+            ImFormatString(Readout, sizeof(Readout), "%s", StrokeMode == ETerrainBrushMode::Paint ? "Erase" : "Lower");
+        }
+        if (Readout[0] != '\0')
+        {
+            BrushUI::CursorLabel(Draw, Center, Readout, Color);
+        }
+
         // Anchor, live cursor and a thin perpendicular pair showing the half-width corridor.
-        if (Mode == ETerrainBrushMode::Ramp && bRampStarted)
+        if (Brush.Mode == ETerrainBrushMode::Ramp && bRampStarted)
         {
             ImVec2 Anchor;
-            if (ProjectToScreen(RampStart, Anchor))
+            if (View.WorldToScreen(Brush.RampStart, Anchor))
             {
                 Draw->AddCircleFilled(Anchor, 4.0f, IM_COL32( 80, 220, 255, 220));
                 Draw->AddLine(Anchor, Center, IM_COL32( 80, 220, 255, 220), 2.0f);
             }
 
-            const FVector2 AB2 = FVector2(RampEnd.x - RampStart.x, RampEnd.z - RampStart.z);
+            const FVector2 AB2 = FVector2(Brush.RampEnd.x - Brush.RampStart.x, Brush.RampEnd.z - Brush.RampStart.z);
             const float Len = Math::Length(AB2);
             if (Len > 1e-3f)
             {
                 const FVector2 N = FVector2(-AB2.y, AB2.x) / Len;
-                const FVector3 N3 = FVector3(N.x, 0.0f, N.y) * RampHalfWidth;
+                const FVector3 N3 = FVector3(N.x, 0.0f, N.y) * Brush.RampHalfWidth;
 
                 ImVec2 P0, P1;
-                if (ProjectToScreen(RampStart + N3, P0) && ProjectToScreen(RampEnd + N3, P1))
+                if (View.WorldToScreen(Brush.RampStart + N3, P0) && View.WorldToScreen(Brush.RampEnd + N3, P1))
                 {
                     Draw->AddLine(P0, P1, IM_COL32( 80, 220, 255, 160), 1.0f);
                 }
-                if (ProjectToScreen(RampStart - N3, P0) && ProjectToScreen(RampEnd - N3, P1))
+                if (View.WorldToScreen(Brush.RampStart - N3, P0) && View.WorldToScreen(Brush.RampEnd - N3, P1))
                 {
                     Draw->AddLine(P0, P1, IM_COL32( 80, 220, 255, 160), 1.0f);
                 }

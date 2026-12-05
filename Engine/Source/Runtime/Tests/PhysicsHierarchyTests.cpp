@@ -8,18 +8,12 @@
 #include "World/Entity/EntityUtils.h"
 #include "World/Entity/Components/PhysicsComponent.h"
 #include "World/Entity/Components/TransformComponent.h"
+#include "World/Entity/TransformUtils.h"
 
 using namespace Lumina;
 
 namespace
 {
-    void BindHierarchyTransform(ECS::FRegistry& Registry, ECS::FEntity Entity)
-    {
-        STransformComponent& Transform = Registry.Get<STransformComponent>(Entity);
-        Transform.Bind(Registry, Entity);
-        Transform.ResetDirtyState();
-    }
-
     // A bare world with a physics scene, for bodies that sit under a parent.
     struct FPhysicsHierarchyWorld
     {
@@ -38,7 +32,6 @@ namespace
             WorldOwner = World;
             ECS::FRegistry& R = Registry();
             R.Ctx().Emplace<CWorld*>(World);
-            R.GetSignals<STransformComponent>().OnConstruct.Connect<&BindHierarchyTransform>();
 
             // The engine starts physics at boot, and the test harness does not.
             if (Physics::GetPhysicsContext() == nullptr)
@@ -57,7 +50,7 @@ namespace
         {
             ECS::FRegistry& R = Registry();
             const ECS::FEntity Entity = R.Create();
-            R.Emplace<STransformComponent>(Entity).SetLocalLocation(Location);
+            R.Emplace<STransformComponent>(Entity).SetLocation(Location);
             if (!Parent.IsNull())
             {
                 ECS::Utils::ReparentEntity(R, Entity, Parent, false);
@@ -75,10 +68,10 @@ namespace
         {
             for (int32 i = 0; i < Frames; ++i)
             {
-                ECS::Utils::ResolveAllDirtyTransforms(Registry());
+                ECS::Utils::PropagateTransforms(Registry());
                 Scene().Update(1.0 / 60.0);
                 Scene().DispatchPendingEvents();
-                ECS::Utils::ResolveAllDirtyTransforms(Registry());
+                ECS::Utils::PropagateTransforms(Registry());
             }
         }
 
@@ -111,7 +104,7 @@ TEST(PhysicsHierarchy, AChildColliderFollowsItsParent)
     W.AddBox(Child, EBodyType::Static);
     W.Step();
 
-    W.Registry().Get<STransformComponent>(Parent).SetLocalLocation(FVector3(20.0f, 0.0f, 0.0f));
+    W.Registry().Get<STransformComponent>(Parent).SetLocation(FVector3(20.0f, 0.0f, 0.0f));
     W.Step();
 
     EXPECT_TRUE(W.HitsAt(Child, 22.0f));

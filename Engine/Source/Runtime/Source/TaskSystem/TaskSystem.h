@@ -1,6 +1,8 @@
 #pragma once
 
 #include "TaskSystem/Fork/ForkRuntime.h"
+#include "Core/Math/SIMD/ArrayOps.h"
+#include "Memory/Memcpy.h"
 
 #include <iterator>
 #include <type_traits>
@@ -11,7 +13,7 @@ namespace Lumina::Jobs
     RUNTIME_API void Initialize();
     RUNTIME_API void Shutdown();
 
-    struct FParallelRange
+    struct FRange
     {
         uint32 Start;
         uint32 End;
@@ -30,9 +32,9 @@ namespace Lumina::Jobs
         template<typename TFunc>
         FORCEINLINE void InvokeRange(TFunc& Func, uint32 Start, uint32 End, uint32 Thread)
         {
-            if constexpr (std::is_invocable_v<TFunc&, const FParallelRange&>)
+            if constexpr (std::is_invocable_v<TFunc&, const FRange&>)
             {
-                Func(FParallelRange{ Start, End, Thread });
+                Func(FRange{ Start, End, Thread });
             }
             else
             {
@@ -75,7 +77,7 @@ namespace Lumina::Jobs
         }
     }
 
-    // Blocks until Func has run over [0, Num). Func takes (Index), (Index, Thread) or (const FParallelRange&).
+    // Blocks until Func has run over [0, Num). Func takes (Index), (Index, Thread) or (const FRange&).
     template<typename TFunc>
     void ParallelFor(uint32 Num, TFunc&& Func, uint32 MinRange = 0, EJobPriority Band = EJobPriority::Normal)
     {
@@ -97,6 +99,45 @@ namespace Lumina::Jobs
             return;
         }
         ParallelDetail::InvokeRange(Func, 0, Num, GetThreadSlot());
+    }
+
+    // Copies the items Keep accepts into Out in their original order, deciding in parallel so Keep may only read, with Mask as scratch the caller keeps.
+    template<typename TItems, typename TOut, typename TMask, typename TPred>
+    void ParallelFilter(const TItems& Items, TOut& Out, TMask& Mask, TPred&& Keep, uint32 MinNumToSplit = 4096)
+    {
+        Out.Reset();
+        const uint32 Num = static_cast<uint32>(Items.Num());
+        if (Num < MinNumToSplit)
+        {
+            for (uint32 Index = 0; Index < Num; ++Index)
+            {
+                if (Keep(Items[Index]))
+                {
+                    Out.Add(Items[Index]);
+                }
+            }
+            return;
+        }
+        Mask.SetNum(Num);
+        ParallelFor(Num, [&](uint32 Index) { Mask[Index] = Keep(Items[Index]) ? 1 : 0; }, 1024);
+
+        // A branchy pack mispredicts on an unpatterned mask, so 4-byte items copy whole and compact by lane permutes.
+        using FItem = std::remove_cvref_t<decltype(Items[0])>;
+        using FMaskByte = std::remove_cvref_t<decltype(Mask[0])>;
+        if constexpr (sizeof(FItem) == 4 && std::is_trivially_copyable_v<FItem> && sizeof(FMaskByte) == 1)
+        {
+            Out.SetNumUninitialized(Num);
+            Memory::Memcpy(Out.GetData(), Items.GetData(), (size_t)Num * sizeof(FItem));
+            Out.SetNum(SIMD::CompactKept32(Out.GetData(), reinterpret_cast<const uint8*>(Mask.GetData()), (int32)Num));
+            return;
+        }
+        for (uint32 Index = 0; Index < Num; ++Index)
+        {
+            if (Mask[Index] != 0)
+            {
+                Out.Add(Items[Index]);
+            }
+        }
     }
 
     template<typename TIterator, typename TFunc>

@@ -16,6 +16,12 @@
 #include "UI/Properties/NamePicker.h"
 #include "UI/Properties/Customizations/AssetPickerFilter.h"
 #include "Tools/UI/ImGui/ImGuiXNumeric.h"
+#include "World/ECS/Entity.h"
+
+namespace Lumina::ECS
+{
+    class FRegistry;
+}
 
 namespace Lumina
 {
@@ -311,7 +317,8 @@ namespace Lumina
 
         bool TryAssign(const FPropertyHandle& Property, CObject* Candidate);
 
-        TWeakObjectPtr<CObject> Object;
+        // Strong, since a freshly loaded pick has no other owner until UpdatePropertyValue writes it.
+        TStrongObjectPtr<CObject> Object;
 
         // Why the last pick was refused, kept until a pick is accepted so the user sees what went wrong.
         FString RefusedMessage;
@@ -616,7 +623,7 @@ namespace Lumina
         bool bFinishPending = false;
     };
 
-    class FTransformPropertyCustomization : public IPropertyTypeCustomization
+    class EDITOR_API FTransformPropertyCustomization : public IPropertyTypeCustomization
     {
     public:
 
@@ -641,6 +648,12 @@ namespace Lumina
 
         // Scale-row lock: edits carry to the other two axes by ratio. Session-only, per widget.
         bool bUniformScale = false;
+
+        // Set while DisplayValue holds an entity's world pose, so the write back converts it to the local the property stores.
+        bool bDisplayIsGlobal = false;
+        FTransform ShownWorld{};
+        const ECS::FRegistry* GlobalRegistry = nullptr;
+        ECS::FEntity GlobalEntity = ECS::NullEntity;
     };
 
 }

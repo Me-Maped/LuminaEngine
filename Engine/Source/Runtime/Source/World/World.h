@@ -1,6 +1,9 @@
 ﻿#pragma once
 
+#include <atomic>
+
 #include "Containers/BoundedQueue.h"
+#include "Containers/Deque.h"
 #include "Containers/Tuple.h"
 #include "Containers/FunctionRef.h"
 #include "Containers/Span.h"
@@ -16,10 +19,12 @@
 #include "World/ECS/Registry.h"
 #include "World/ExternalEntities/ExternalEntities.h"
 #include "World/Entity/Components/CameraComponent.h"
+#include "World/Entity/Components/VisibilityComponent.h"
 #include "World/Entity/Systems/EntitySystem.h"
 #include "World/Entity/Systems/SystemContext.h"
 #include "World/Scene/RenderScene/RenderScene.h"
 #include "World/Scene/RenderScene/TexturePaintTypes.h"
+#include "World/Scene/RenderScene/VirtualTextureTypes.h"
 #include "World/Subsystems/WorldSubsystem.h"
 #include "World/WorldContext.h"
 #include "World/WorldDebugInterface.h"
@@ -58,6 +63,7 @@ namespace Lumina
     class CSpawnSubsystem;
     class CEnvironmentSubsystem;
     class CSaveGameSubsystem;
+    class CSplineSubsystem;
     class CTexture;
     class CTextureRenderTarget;
     class FImmediateLineRenderer;
@@ -65,13 +71,19 @@ namespace Lumina
     struct FResolvedSceneView;
     struct FTriangleBatcherComponent;
     struct SDefaultWorldSettings;
+    struct SDestructibleComponent;
     struct SSceneFolderComponent;
+    class CGeometryCollection;
+    class CStaticMesh;
 
-    // One screen-space debug text line, drained by the render scene each frame.
+    // One debug text line, drained by the render scene each frame; stacked in the corner unless it has a Location.
     struct FDebugTextLine
     {
-        FString  Text;
-        FVector4 Color = FVector4(1.0f);
+        FString              Text;
+        FVector4             Color = FVector4(1.0f);
+        TOptional<FVector3>  Location;
+        // Multiplies a located line's distance-scaled size.
+        float                Scale = 1.0f;
     };
 
     // One system as scheduled in a stage, as the Gameplay Insights tool shows it. Reads and Writes are component type ids.
@@ -166,6 +178,7 @@ namespace Lumina
 
         void PreLoad() override;
         void PostLoad() override;
+        void PreSave() override;
 
         bool IsAsset() const override { return true; }
 
@@ -213,6 +226,9 @@ namespace Lumina
 
         FUNCTION()
         NODISCARD bool IsGameWorld() const { return WorldType == EWorldType::Game; }
+
+        // Tags the voices and listener moves this world makes, so the audio device can silence it while another world's window has focus.
+        NODISCARD uint64 GetAudioOwner() const { return reinterpret_cast<uint64>(this); }
 
         // Present in a game world while the project enables deterministic simulation, null otherwise.
         NODISCARD FSimulation* GetSimulation() const { return Simulation.get(); }
@@ -353,23 +369,23 @@ namespace Lumina
         FUNCTION()
         void SetEntityTag(ECS::FEntity Entity, const FName& Tag);
 
-        //~ Transforms, read and written in world space like the component's World accessors.
+        //~ Transforms, read and written in world space.
 
         FUNCTION()
-        FTransform GetEntityTransform(ECS::FEntity Entity);
+        FTransform GetEntityTransform(ECS::FEntity Entity) const;
 
         // Gives the entity a transform component when it has none.
         FUNCTION()
         void SetEntityTransform(ECS::FEntity Entity, const FTransform& NewTransform);
 
         FUNCTION()
-        FVector3 GetEntityLocation(ECS::FEntity Entity);
+        FVector3 GetEntityLocation(ECS::FEntity Entity) const;
 
         FUNCTION()
-        FQuat GetEntityRotation(ECS::FEntity Entity);
+        FQuat GetEntityRotation(ECS::FEntity Entity) const;
 
         FUNCTION()
-        FVector3 GetEntityScale(ECS::FEntity Entity);
+        FVector3 GetEntityScale(ECS::FEntity Entity) const;
 
         FUNCTION()
         void SetEntityLocation(ECS::FEntity Entity, FVector3 Location);
@@ -391,14 +407,21 @@ namespace Lumina
         FUNCTION()
         void SetEntityTransforms(const ECS::FEntity* Entities, int32 EntityCount, const FTransform* Transforms, int32 TransformCount);
 
+        //~ Visibility, inherited down the hierarchy.
+
+        // Gives the entity an SVisibilityComponent when it has none.
+        FUNCTION()
+        void SetEntityVisibility(ECS::FEntity Entity, EVisibility Visibility);
+
+        // Exact between propagations, resolved from the nearest ancestor that does not inherit.
+        FUNCTION()
+        bool IsEntityVisible(ECS::FEntity Entity);
+
         //~ Hierarchy.
 
-        // A null Parent detaches to the world root. The world transform is kept.
+        // A null Parent detaches to the world root. Without bKeepWorldTransform the local is kept, so the child lands relative to its new parent.
         FUNCTION()
-        void SetParent(ECS::FEntity Child, ECS::FEntity Parent);
-
-        FUNCTION()
-        void DetachFromParent(ECS::FEntity Entity);
+        void SetParent(ECS::FEntity Child, ECS::FEntity Parent, bool bKeepWorldTransform = true);
 
         FUNCTION()
         ECS::FEntity GetParent(ECS::FEntity Entity);
@@ -460,7 +483,7 @@ namespace Lumina
         template<typename T, typename TFunc>
         T& PatchComponent(ECS::FEntity Entity, TFunc&& Func);
 
-        template<typename T> requires (!std::is_empty_v<T>)
+        template<typename T> requires (!std::is_empty_v<ECS::TBareComponent<T>>)
         NODISCARD auto& GetComponent(this auto& Self, ECS::FEntity Entity);
 
         template<typename T>
@@ -540,6 +563,18 @@ namespace Lumina
 
         NODISCARD auto& GetCommandBus(this auto& Self);
 
+        // Edit takes FRegistry&, and runs now on the main thread or at the next flush from a parallel system or worker.
+        template<typename TFunc>
+        void EditStructure(TFunc&& Edit)
+        {
+            if (ECS::FCommandBus::ShouldDefer())
+            {
+                CommandBus.Enqueue(Forward<TFunc>(Edit));
+                return;
+            }
+            Edit(EntityRegistry);
+        }
+
         // Every event queue the world owns, sent to from anywhere and read by systems and scripts.
         NODISCARD auto& GetEvents(this auto& Self);
 
@@ -590,6 +625,9 @@ namespace Lumina
         // Persists at once and rebuilds the live system list at the start of the next frame, so it is safe mid-frame.
         FUNCTION()
         void SetSystemEnabled(TSubclassOf<CEntitySystem> System, bool bEnabled);
+
+        // Reconfigures the systems whose members learned of new access, then reschedules, at the top of the next update stage. Any thread.
+        void RequestSystemRedeclare() { bSystemRedeclareRequested.store(true, std::memory_order_release); }
 
         // The last frame's per-stage batches with declared access, then with bIncludeIdle every system that had no work. Main thread.
         void GetSystemSchedule(TVector<FSystemScheduleEntry>& Out, bool bIncludeIdle = false) const;
@@ -665,6 +703,9 @@ namespace Lumina
         FUNCTION(ScriptProperty)
         CSaveGameSubsystem* GetSaveGames();
 
+        FUNCTION(ScriptProperty)
+        CSplineSubsystem* GetSplines();
+
         //~ Physics.
 
         Physics::IPhysicsScene* GetPhysicsScene() const { return PhysicsScene.get(); }
@@ -716,6 +757,15 @@ namespace Lumina
         // The render scene's Extract moves the queued paints into its frame snapshot.
         void DrainRenderTargetPaints(TVector<FTexturePaintOp>& OutOps);
 
+        //~ Runtime virtual texture writes, queued here and run during the next render.
+
+        // A soft round brush swept from From to To over the texture's world plane, where Opacity scales the write and Hardness is the share of Radius at full strength.
+        FUNCTION()
+        void StampVirtualTexture(CRuntimeVirtualTexture* Texture, FVector3 From, FVector3 To, float Radius, FVector4 Value,
+                                 EVirtualTextureBlend Blend = EVirtualTextureBlend::Max, float Hardness = 0.5f, float Opacity = 1.0f);
+
+        void DrainVirtualTextureStamps(TVector<FVirtualTextureStamp>& OutStamps);
+
         //~ Debug drawing, where the drawing calls themselves live on GetDebug.
 
         NODISCARD FWorldDebugInterface* GetDebugInterface() { return &DebugInterface; }
@@ -760,7 +810,7 @@ namespace Lumina
         using FEngineSubsystems = TTuple<CPhysicsSubsystem*, CInputSubsystem*, CTweenSubsystem*, CTimerSubsystem*,
             CMessageSubsystem*, CAnimationSubsystem*, CCameraSubsystem*, CNavigationSubsystem*, CPerceptionSubsystem*,
             CSequenceSubsystem*, CNetSubsystem*, CUISubsystem*, CDebugSubsystem*, CSpawnSubsystem*,
-            CEnvironmentSubsystem*, CSaveGameSubsystem*>;
+            CEnvironmentSubsystem*, CSaveGameSubsystem*, CSplineSubsystem*>;
 
         template<typename T>
         T* GetCachedSubsystem();
@@ -774,6 +824,7 @@ namespace Lumina
         // Runs the FixedUpdate stage 0..MaxPhysicsSteps times at 1/PhysicsHz, from this world's own accumulator.
         void TickFixedUpdate(double FrameDeltaSeconds);
 
+        static bool IsSegmentCheaperInline(const FStageSchedule& Stage, const FSystemSegment& Segment);
         void RunScheduledSystem(const FStageSchedule& Stage, uint16 Index, SSystemContext& Context);
         void RunSegment(const FStageSchedule& Stage, const FSystemSegment& Segment, SSystemContext& Context);
 
@@ -798,13 +849,9 @@ namespace Lumina
 
         //~ Registry signal handlers, connected in InitializeWorld.
 
-        void OnTransformComponentConstruct(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnDecalComponentConstruct(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnCSharpScriptComponentDestroyed(ECS::FRegistry& Registry, ECS::FEntity Entity);
         void OnWidgetComponentDestroyed(ECS::FRegistry& Registry, ECS::FEntity Entity);
-
-        // Logs Caller when Entity has no transform, for the script-facing transform setters.
-        STransformComponent* FindScriptTransform(ECS::FEntity Entity, const char* Caller);
 
         // A world serialized before InitializeWorld still holds its entities in RegistryPending.
         ECS::FRegistry& GetAuthoredRegistry() { return EntityRegistry.NumEntities() != 0 ? EntityRegistry : RegistryPending; }
@@ -831,6 +878,24 @@ namespace Lumina
         TUniquePtr<IRenderScene>            RenderScene;
         FRenderCallbackList                 RenderCallbacks;
         TUniquePtr<Physics::IPhysicsScene>  PhysicsScene;
+
+        //~ Destruction.
+
+        // Pieces generated for a destructible with no collection, shared by every break of the same mesh, count, variant and impact cell.
+        struct FFractureCacheEntry
+        {
+            const CStaticMesh*                       Mesh = nullptr;
+            uint32                                   GeometryVersion = 0;
+            uint64                                   Key = 0;
+            TStrongObjectPtr<CGeometryCollection>    Collection;
+        };
+        TVector<FFractureCacheEntry>        FractureCache;
+
+        // Oldest first, so a world over its fragment budget removes what has been lying around longest.
+        TDeque<ECS::FEntity>                LiveFragments;
+
+        CGeometryCollection* FindOrGenerateFracture(CStaticMesh* Mesh, const SDestructibleComponent& Destructible, ECS::FEntity Entity, const FVector3& LocalImpact);
+        void TrackFragment(ECS::FEntity Fragment);
         TUniquePtr<FWorldUIContext>         UIContext;
         TUniquePtr<FSimulation>             Simulation;
 
@@ -838,6 +903,10 @@ namespace Lumina
 
         // Per stage, the dependency-ordered systems TickSystems runs.
         FStageSchedule          StageSchedules[(int32)EUpdateStage::Max];
+
+        // Every system's set configs, gathered when the schedule is built; each points into the system that declared it.
+        TVector<const FSystemSetConfig*> SetConfigs;
+        NODISCARD bool PassesSetConditions(const CEntitySystem& System) const;
 
         // Hashes of the stage, system pair and component of every ambiguity already warned about, so rebuilds only report new ones.
         THashSet<uint64>        ReportedAmbiguities;
@@ -864,6 +933,7 @@ namespace Lumina
         THashSet<FName>         DisabledSystems;
         THashSet<FName>         PendingDisabledSystems;
         bool                    bSystemsDirty = false;
+        std::atomic<bool>       bSystemRedeclareRequested{ false };
 
         //~ Debug drawing and render target painting.
 
@@ -871,6 +941,7 @@ namespace Lumina
         FTriangleBatcherComponent*          TriangleBatcherComponent;
         TVector<FDebugTextLine>             DebugTextLines;
         TBoundedMPSCQueue<FTexturePaintOp>  RenderTargetPaintQueue;
+        TBoundedMPSCQueue<FVirtualTextureStamp> VirtualTextureStampQueue;
 
         // Bound under World.Debug, with its World pointing back here.
         FWorldDebugInterface                DebugInterface;
@@ -909,11 +980,11 @@ namespace Lumina
     // The scheduling CWorld::TickSystems runs, as free functions so it can be tested without a world.
     namespace SystemSchedule
     {
-        // True when First's or Second's own declarations put First ahead of Second.
-        RUNTIME_API bool DeclaresOrder(const CEntitySystem* First, const CEntitySystem* Second);
+        // True when First's or Second's own declarations, or a set either joins, put First ahead of Second.
+        RUNTIME_API bool DeclaresOrder(const CEntitySystem* First, const CEntitySystem* Second, TSpan<const FSystemSetConfig* const> SetConfigs = {});
 
         // Declared dependencies first, then the earliest batch, the longest declared chain, shared over exclusive and the class name, so the order never depends on discovery.
-        RUNTIME_API CWorld::FStageSchedule OrderStage(const TVector<CEntitySystem*>& Systems, EUpdateStage Stage);
+        RUNTIME_API CWorld::FStageSchedule OrderStage(const TVector<CEntitySystem*>& Systems, EUpdateStage Stage, TSpan<const FSystemSetConfig* const> SetConfigs = {});
 
         // Whether Later must wait for a flush after Earlier rather than only for Earlier to finish: a declared order, an event it sends Later, or an exclusive side.
         RUNTIME_API bool NeedsFlushBetween(const FSystemAccess& Earlier, const FSystemAccess& Later, bool bDeclaredOrder);

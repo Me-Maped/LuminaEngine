@@ -73,9 +73,14 @@ namespace Lumina::SessionOps
 
     EDITOR_API bool StartPlay(FString& OutError);
 
-    // Applies to the next StartPlay. NetMode is standalone, listen or dedicated.
+    // Applies to the next StartPlay. NetMode is standalone, listen or client.
     EDITOR_API bool SetPlayNetwork(int32 NumPlayers, FStringView NetMode, FString& OutError);
     EDITOR_API bool StopPlay(FString& OutError);
+
+    //~ Viewport modes, such as Select, Terrain and Foliage.
+
+    EDITOR_API bool GetEditorModes(TVector<FString>& OutModes, FString& OutActive, FString& OutError);
+    EDITOR_API bool SetEditorMode(FStringView Name, FString& OutError);
     EDITOR_API bool SetPaused(bool bPaused, FString& OutError);
     NODISCARD EDITOR_API bool IsPaused(FString& OutError);
 
@@ -188,6 +193,12 @@ namespace Lumina::SessionOps
     // Lays the canvas out by its links on the next draw, inputs left of what they feed, as one undo step.
     EDITOR_API bool ArrangeGraph(FStringView Tab, FString& OutError);
 
+    // Ctrl+C on these nodes, or on the selection when empty, on the canvas GraphPath leads to, returning the clipboard text.
+    EDITOR_API bool CopyGraphNodes(FStringView Tab, const TVector<int64>& GraphPath, const TVector<int64>& Nodes, FString& OutText, FString& OutError);
+
+    // Ctrl+V of Text, or of the system clipboard when empty, at a point on the canvas GraphPath leads to, as one undo step.
+    EDITOR_API bool PasteGraphNodes(FStringView Tab, const TVector<int64>& GraphPath, FStringView Text, float X, float Y, TVector<int64>& OutNodes, FString& OutError);
+
     // Hands a canvas of Asset to the editor that has Asset open, so a scripted edit there joins that editor's history.
     EDITOR_API void AdoptNodeGraph(CObject* Asset, CEdNodeGraph* Graph);
     EDITOR_API bool CloseTab(FStringView Name, bool bDiscardUnsaved, FString& OutError);
@@ -196,8 +207,8 @@ namespace Lumina::SessionOps
 
     // Undocks a tab onto a screen rect over the next two frames, outside the main window as its own OS window.
     EDITOR_API bool FloatTab(FStringView Name, const FVector2& ScreenPosition, const FVector2& Size, FString& OutError);
-    // Opens the asset or focuses its existing tab, reporting which tab it landed in.
-    EDITOR_API bool OpenAsset(const FGuid& AssetGUID, FString& OutTabId, FString& OutError);
+    // Opens the asset or focuses its existing tab, reporting which tab it landed in. A world replacing an unsaved one needs bDiscardUnsaved.
+    EDITOR_API bool OpenAsset(const FGuid& AssetGUID, FString& OutTabId, FString& OutError, bool bDiscardUnsaved = false);
 
     // Shows a content folder in the content browser, with Search in its search box (empty clears it).
     EDITOR_API bool BrowseContentFolder(FStringView Folder, FStringView Search, FString& OutError);

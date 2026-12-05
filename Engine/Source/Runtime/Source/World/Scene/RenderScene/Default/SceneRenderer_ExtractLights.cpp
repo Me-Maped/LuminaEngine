@@ -1,13 +1,41 @@
 ﻿#include "RuntimePCH.h"
 #include "SceneRendererInternal.h"
+#include "World/Scene/RenderScene/SkyAtmosphere.h"
 #include "World/Scene/RenderScene/SunShadowMath.h"
 
 #include <bit>
+#include "World/Entity/Components/VisibilityComponent.h"
 
 namespace Lumina
 {
     namespace SceneRendererExtractLightsInternal
     {
+        // A cube face spans 54.7 degrees from its axis to a corner, so it sees only directions behind the panel once its axis is past 144.7.
+        uint32 EmittingCubeFaces(const FVector3& Forward)
+        {
+            constexpr float kBehindPanelCos = -0.8165f;
+            const FVector3 Axes[6] = { FVector3(1, 0, 0), FVector3(-1, 0, 0), FVector3(0, 1, 0), FVector3(0, -1, 0), FVector3(0, 0, 1), FVector3(0, 0, -1) };
+            uint32 Mask = 0u;
+            for (uint32 Face = 0; Face < 6u; ++Face)
+            {
+                Mask |= Math::Dot(Axes[Face], Forward) > kBehindPanelCos ? (1u << Face) : 0u;
+            }
+            return Mask;
+        }
+
+        // The haze a storm adds tints the sunlight too, so the light agrees with the sky ExtractEnvironment draws.
+        float WeatheredAerosol(ECS::FRegistry& Registry, const SEnvironmentComponent& Env)
+        {
+            const SWeatherState* Weather = Registry.Ctx().Find<SWeatherState>();
+            if (Weather == nullptr || !Weather->bActive || Weather->Params.Environment.Weight <= 0.0f)
+            {
+                return Env.AerosolDensity;
+            }
+            SEnvironmentComponent Weathered = Env;
+            Weather->Params.Environment.ApplyTo(Weathered);
+            return Weathered.AerosolDensity;
+        }
+
         FVector3 ColorTemperatureToRGB(float Kelvin)
         {
             const float Temp = Math::Clamp(Kelvin, 1000.0f, 40000.0f) / 100.0f;
@@ -56,11 +84,11 @@ namespace Lumina
         LUMINA_PROFILE_SCOPE();
         using namespace SceneRendererExtractLightsInternal;
 
-        auto Transforms      = Registry.GetStorage<STransformComponent>();
-        auto DirectionalView = Registry.View<ECS::Read<SDirectionalLightComponent>, ECS::Without<SDisabledTag>>();
-        auto PointView       = Registry.View<ECS::Read<SPointLightComponent>, ECS::Without<SDisabledTag>>();
-        auto SpotView        = Registry.View<ECS::Read<SSpotLightComponent>, ECS::Without<SDisabledTag>>();
-        auto AreaView        = Registry.View<ECS::Read<SAreaLightComponent>, ECS::Without<SDisabledTag>>();
+        auto Transforms      = Registry.GetStorage<SGlobalTransformComponent>();
+        auto Points          = Registry.GetStorage<SPointLightComponent>();
+        auto Spots           = Registry.GetStorage<SSpotLightComponent>();
+        auto Areas           = Registry.GetStorage<SAreaLightComponent>();
+        auto DirectionalView = Registry.View<ECS::Read<SDirectionalLightComponent>, ECS::Without<SDisabledTag>, ECS::Without<SInheritedHiddenTag>>();
 
         #if USING(WITH_EDITOR)
         bRecordLightIcons = !World->IsGameWorld();
@@ -69,41 +97,52 @@ namespace Lumina
         #endif
 
         const SDirectionalLightComponent* Sun = SelectActiveSun(DirectionalView, Transforms);
+        const FSkyLightInputs SkyInputs = GatherSkyLightInputs(Registry, Sun);
 
-        BuildSceneCullContext(Sun);
+        BuildSceneCullContext(Sun, SkyInputs);
 
         // Needs the captures and the baking probe, both already extracted.
         BuildLightRelevanceVolumes();
 
-        NumPointLightChunks = ChunksFor(PointView.NumDenseSlots(), FLightBatch::Capacity);
-        NumSpotLightChunks  = ChunksFor(SpotView.NumDenseSlots(), FLightBatch::Capacity);
-        NumAreaLightChunks  = ChunksFor(AreaView.NumDenseSlots(), FLightBatch::Capacity);
-        const uint32 NumChunks = NumPointLightChunks + NumSpotLightChunks + NumAreaLightChunks;
-        if ((uint32)LightBatches.Num() < NumChunks)
+        // Only what changed since the last frame reaches the retained set, and only its shadow casters come back through the CPU below.
+        LightSet.Sync();
+        GatherLightIcons(Registry);
+
+        NumLightChunks = ChunksFor((int32)LightSet.GetCPULights().Num(), FLightBatch::Capacity);
+        if ((uint32)LightBatches.Num() < NumLightChunks)
         {
-            LightBatches.SetNum(NumChunks);
+            LightBatches.SetNum(NumLightChunks);
         }
 
-        // Fixed chunk of dense slots per batch keeps light order stable; ten passes read Lights[0] as the sun, so a local light must never win it.
+        // Ten passes read Lights[0] as the sun, so a local light must never win it, and the sun's job writes it alongside the chunks.
         const uint32 FirstLocalLight = Sun != nullptr ? 1u : 0u;
-        Jobs::Spawn(Jobs::EJobPriority::High, ExtractLatch,
-            [this, PointView, SpotView, AreaView, Transforms, Sun, NumChunks, FirstLocalLight]() -> Jobs::TTask<void>
+        FFrameData::FLighting& Lighting = ExtractFrame->Lighting;
+        Lighting.Lights.SetNum(FirstLocalLight);
+        Lighting.LightLayers.SetNum(FirstLocalLight);
+        Lighting.LightSlots.SetNum(FirstLocalLight);
+        if (FirstLocalLight != 0u)
         {
-            co_await Jobs::Fork(Jobs::ForEach(NumChunks, [this, PointView, SpotView, AreaView, Transforms](const Jobs::FParallelRange& Range)
+            Lighting.LightSlots[0] = Constants::kIndexNoneU32;
+        }
+
+        Jobs::Spawn(Jobs::EJobPriority::High, ExtractLatch,
+            [this, Transforms, Points, Spots, Areas, Sun, SkyInputs, FirstLocalLight]() -> Jobs::TTask<void>
+        {
+            co_await Jobs::Fork(Jobs::ForEach(NumLightChunks, [this, Transforms, Points, Spots, Areas](const Jobs::FRange& Range)
             {
-                LUMINA_PROFILE_SECTION("Process Local Lights");
+                LUMINA_PROFILE_SECTION("Process CPU Lights");
                 for (uint32 Chunk = Range.Start; Chunk < Range.End; ++Chunk)
                 {
-                    ProcessLightChunk(Chunk, PointView, SpotView, AreaView, Transforms);
+                    ProcessLightChunk(Chunk, Transforms, Points, Spots, Areas);
                 }
             }, 1));
 
             if (Sun != nullptr)
             {
-                co_await Jobs::Call([this, Sun]
+                co_await Jobs::Call([this, Sun, SkyInputs]
                 {
                     LUMINA_PROFILE_SECTION("Process Directional Light");
-                    ProcessDirectionalLight(*Sun);
+                    ProcessDirectionalLight(*Sun, SkyInputs);
                 });
             }
 
@@ -123,7 +162,7 @@ namespace Lumina
         {
             if (bRecordLightIcons)
             {
-                DirectionalLightIcons.Emplace(Entity, Transforms.Get(Entity).GetWorldLocationCached(), Light.Color);
+                DirectionalLightIcons.Emplace(Entity, Transforms.Read(Entity).GetLocation(), Light.Color);
             }
             if (Sun == nullptr && Math::Dot(Light.Direction, Light.Direction) > 0.0001f)
             {
@@ -133,42 +172,76 @@ namespace Lumina
         return Sun;
     }
 
-    void FDefaultSceneRenderer::ProcessLightChunk(uint32 Chunk, const auto& PointView, const auto& SpotView, const auto& AreaView, const auto& Transforms)
+    // Editor icons cover every light, which the retained set no longer walks each frame.
+    void FDefaultSceneRenderer::GatherLightIcons(ECS::FRegistry& Registry)
+    {
+        for (TVector<FLightIcon>& Icons : LocalLightIcons)
+        {
+            Icons.Reset();
+        }
+        if (!bRecordLightIcons)
+        {
+            return;
+        }
+
+        auto Transforms = Registry.GetStorage<SGlobalTransformComponent>();
+        auto Gather = [&]<typename T>(ESceneLightKind Kind, T*)
+        {
+            Registry.View<ECS::Read<T>, ECS::Without<SDisabledTag>>().ForEach([&](ECS::FEntity Entity, const T& Light)
+            {
+                if (const SGlobalTransformComponent* Transform = Transforms.TryGetUntracked(Entity))
+                {
+                    LocalLightIcons[(uint32)Kind].Emplace(Entity, Transform->GetLocation(), Light.LightColor);
+                }
+            });
+        };
+        Gather(ESceneLightKind::Point, (SPointLightComponent*)nullptr);
+        Gather(ESceneLightKind::Spot,  (SSpotLightComponent*)nullptr);
+        Gather(ESceneLightKind::Area,  (SAreaLightComponent*)nullptr);
+    }
+
+    void FDefaultSceneRenderer::ProcessLightChunk(uint32 Chunk, const auto& Transforms, const auto& Points, const auto& Spots, const auto& Areas)
     {
         FLightBatch& Batch = LightBatches[Chunk];
         Batch.NumLights         = 0;
         Batch.NumShadows        = 0;
         Batch.NumLightFunctions = 0;
         Batch.NumShadowLights   = 0;
-        Batch.NumIcons          = 0;
 
-        constexpr int32 ChunkSize = (int32)FLightBatch::Capacity;
-        if (Chunk < NumPointLightChunks)
+        const TSpan<const FSceneLightSet::FCPULight> CPULights = LightSet.GetCPULights();
+        const uint32 Begin = Chunk * FLightBatch::Capacity;
+        const uint32 End   = Math::Min(Begin + FLightBatch::Capacity, (uint32)CPULights.Num());
+        for (uint32 Index = Begin; Index < End; ++Index)
         {
-            const int32 Begin = (int32)Chunk * ChunkSize;
-            PointView.ForEachInRange(Begin, Begin + ChunkSize, [&](ECS::FEntity Entity, const SPointLightComponent& Light)
+            const FSceneLightSet::FCPULight& Light = CPULights[Index];
+            const SGlobalTransformComponent* Transform = Transforms.TryGetUntracked(Light.Entity);
+            if (Transform == nullptr)
             {
-                ProcessPointLight(Entity, Light, Transforms.Get(Entity), Batch);
-            });
-            return;
-        }
+                continue;
+            }
 
-        Chunk -= NumPointLightChunks;
-        if (Chunk < NumSpotLightChunks)
-        {
-            const int32 Begin = (int32)Chunk * ChunkSize;
-            SpotView.ForEachInRange(Begin, Begin + ChunkSize, [&](ECS::FEntity Entity, const SSpotLightComponent& Light)
+            switch (Light.Kind)
             {
-                ProcessSpotLight(Entity, Light, Transforms.Get(Entity), Batch);
-            });
-            return;
+            case ESceneLightKind::Point:
+                if (const SPointLightComponent* Point = Points.TryGetUntracked(Light.Entity))
+                {
+                    ProcessPointLight(Light.Slot, *Point, *Transform, Batch);
+                }
+                break;
+            case ESceneLightKind::Spot:
+                if (const SSpotLightComponent* Spot = Spots.TryGetUntracked(Light.Entity))
+                {
+                    ProcessSpotLight(Light.Slot, *Spot, *Transform, Batch);
+                }
+                break;
+            default:
+                if (const SAreaLightComponent* Area = Areas.TryGetUntracked(Light.Entity))
+                {
+                    ProcessAreaLight(Light.Slot, *Area, *Transform, Batch);
+                }
+                break;
+            }
         }
-
-        const int32 Begin = (int32)(Chunk - NumSpotLightChunks) * ChunkSize;
-        AreaView.ForEachInRange(Begin, Begin + ChunkSize, [&](ECS::FEntity Entity, const SAreaLightComponent& Light)
-        {
-            ProcessAreaLight(Entity, Light, Transforms.Get(Entity), Batch);
-        });
     }
 
     void FDefaultSceneRenderer::CommitLightBatches(uint32 FirstLocalLight)
@@ -179,10 +252,17 @@ namespace Lumina
         auto&       Lighting  = Frame.Lighting;
         FSceneCullContext& SceneCull = Frame.Geometry.SceneCullContext;
 
-        const uint32 NumChunks = NumPointLightChunks + NumSpotLightChunks + NumAreaLightChunks;
-        uint32 Count     = FirstLocalLight;
-        bool   bOverflow = false;
-        for (uint32 Chunk = 0; Chunk < NumChunks; ++Chunk)
+        uint32 Count = FirstLocalLight;
+        for (uint32 Chunk = 0; Chunk < NumLightChunks; ++Chunk)
+        {
+            Count += LightBatches[Chunk].NumLights;
+        }
+        Lighting.Lights.SetNum(Count);
+        Lighting.LightLayers.SetNum(Count);
+        Lighting.LightSlots.SetNum(Count);
+
+        uint32 Base = FirstLocalLight;
+        for (uint32 Chunk = 0; Chunk < NumLightChunks; ++Chunk)
         {
             const FLightBatch& Batch = LightBatches[Chunk];
 
@@ -191,38 +271,24 @@ namespace Lumina
                 SceneCull.ShadowLights.Append(Batch.ShadowLights, (int32)Batch.NumShadowLights);
             }
 
-            const uint32 Base = Count;
-            const uint32 Fits = Base >= (uint32)MAX_LIGHTS ? 0u : Math::Min(Batch.NumLights, (uint32)MAX_LIGHTS - Base);
-            bOverflow |= Fits < Batch.NumLights;
-            Count     += Batch.NumLights;
-
-            for (uint32 Slot = 0; Slot < Fits; ++Slot)
+            for (uint32 Slot = 0; Slot < Batch.NumLights; ++Slot)
             {
-                Lighting.Lights[Base + Slot] = Batch.Lights[Slot];
+                Lighting.Lights[Base + Slot]      = Batch.Lights[Slot];
+                Lighting.LightLayers[Base + Slot] = Batch.LightLayers[Slot];
+                Lighting.LightSlots[Base + Slot]  = Batch.Slots[Slot];
             }
-
             for (uint32 Index = 0; Index < Batch.NumShadows; ++Index)
             {
-                if (Batch.Shadows[Index].LightIndex < Fits)
-                {
-                    Lighting.ShadowRequests.AddGetRef(Batch.Shadows[Index]).LightIndex += Base;
-                }
+                Lighting.ShadowRequests.AddGetRef(Batch.Shadows[Index]).LightIndex += Base;
             }
-
             for (uint32 Index = 0; Index < Batch.NumLightFunctions; ++Index)
             {
-                if (Batch.LightFunctions[Index].LightIndex < Fits)
-                {
-                    Lighting.LightFunctionRequests.AddGetRef(Batch.LightFunctions[Index]).LightIndex += Base;
-                }
+                Lighting.LightFunctionRequests.AddGetRef(Batch.LightFunctions[Index]).LightIndex += Base;
             }
+            Base += Batch.NumLights;
         }
 
-        NumLiveLights = Math::Min(Count, (uint32)MAX_LIGHTS);
-        if (bOverflow)
-        {
-            NotifyMaxLightsHit();
-        }
+        NumLiveLights = Count;
     }
 
     uint32 FDefaultSceneRenderer::VisibleCubeFaces(const FVector3& Position, float Radius) const
@@ -337,7 +403,43 @@ namespace Lumina
         return false;
     }
 
-    void FDefaultSceneRenderer::BuildSceneCullContext(const SDirectionalLightComponent* Sun)
+    FDefaultSceneRenderer::FSkyLightInputs FDefaultSceneRenderer::GatherSkyLightInputs(ECS::FRegistry& Registry, const SDirectionalLightComponent* Sun)
+    {
+        FSkyLightInputs Inputs;
+        FFrameData& Frame = *ExtractFrame;
+        Frame.Volumetrics.MoonlitSkyRatio = 0.0f;
+        if (Sun == nullptr)
+        {
+            return Inputs;
+        }
+
+        // The last one, as ExtractEnvironment takes it.
+        const SEnvironmentComponent* Env = nullptr;
+        Registry.View<ECS::Read<SEnvironmentComponent>, ECS::Without<SDisabledTag>>().ForEach([&Env](const SEnvironmentComponent& Candidate)
+        {
+            Env = &Candidate;
+        });
+
+        const FVector3 SunDirection = Math::Normalize(Sun->Direction);
+        Inputs.MoonDirection = -SunDirection;
+        Inputs.Altitude      = Frame.ViewVolume.GetViewPosition().y;
+        if (Env != nullptr)
+        {
+            Inputs.MoonDirection       = SkyAtmosphere::MoonDirection(*Env, SunDirection);
+            Inputs.MoonPhaseBrightness = SkyAtmosphere::MoonPhaseBrightness(*Env);
+            Inputs.Aerosol             = Math::Max(SceneRendererExtractLightsInternal::WeatheredAerosol(Registry, *Env), 0.0f);
+            Inputs.bThroughAtmosphere  = Env->bSunlightThroughAtmosphere && Env->SkyMode == ESkyMode::Dynamic;
+        }
+
+        // Without moonlight on the ground the sky stays unlit too, so the two never disagree.
+        if (Sun->bMoonlight && Sun->Intensity > 0.0f)
+        {
+            Frame.Volumetrics.MoonlitSkyRatio = Sun->MoonIntensity / Sun->Intensity * Inputs.MoonPhaseBrightness;
+        }
+        return Inputs;
+    }
+
+    void FDefaultSceneRenderer::BuildSceneCullContext(const SDirectionalLightComponent* Sun, const FSkyLightInputs& Sky)
     {
         LUMINA_PROFILE_SCOPE();
 
@@ -369,22 +471,18 @@ namespace Lumina
         if (Sun != nullptr)
         {
             constexpr float ShadowSweepDistance = 2000.0f;
-            SceneCullContext.SunDirection     = Sun->GetLightingDirection();
+            SceneCullContext.SunDirection     = Sun->GetLightingDirection(Sky.MoonDirection);
             SceneCullContext.bHasSun          = true;
             SceneCullContext.SunShadowFrustum = SceneCullContext.Frustum.Extruded(SceneCullContext.SunDirection, ShadowSweepDistance);
         }
     }
 
-    void FDefaultSceneRenderer::ProcessPointLight(ECS::FEntity Entity, const SPointLightComponent& PointLight, const STransformComponent& TransformComponent, FLightBatch& Batch)
+    void FDefaultSceneRenderer::ProcessPointLight(uint32 Slot, const SPointLightComponent& PointLight, const SGlobalTransformComponent& TransformComponent, FLightBatch& Batch)
     {
-        const FVector3 Position = TransformComponent.GetWorldLocationCached();
-        if (bRecordLightIcons)
-        {
-            Batch.Icons[Batch.NumIcons++] = FLightIcon{ Entity, Position, PointLight.LightColor };
-        }
+        const FVector3 Position = TransformComponent.GetLocation();
 
         // A switched-off light adds nothing to the image, so it should not take a slot or a cluster test either.
-        if (PointLight.Intensity <= 0.0f || !ExtractFrame->ViewLayers.Draws(PointLight.RenderLayers))
+        if (PointLight.Intensity <= 0.0f || !IsLightOnDrawnLayer(PointLight.RenderLayers))
         {
             return;
         }
@@ -405,23 +503,7 @@ namespace Lumina
         }
 
         const uint32 Lights = Batch.NumLights;
-
-        FLight Light                = {};
-        Light.Flags                 = ELightFlags::Point;
-        Light.Falloff               = PointLight.Falloff;
-        Light.Color                 = PackColor(FVector4(PointLight.LightColor, 1.0));
-        Light.Intensity             = PointLight.Intensity;
-        Light.Radius                = Radius;
-        Light.Position              = Position;
-        Light.ShadowDataIndex       = Constants::kIndexNone;
-        if (PointLight.bVolumetric)
-        {
-            Light.Flags             |= ELightFlags::Volumetric;
-            Light.VolumetricIntensity = PointLight.VolumetricIntensity;
-            Light.VolumetricScatteringRadius = PointLight.VolumetricScatteringRadius;
-        }
-        Light.Flags = PackLightContactShadow(Light.Flags, PointLight.bContactShadows, PointLight.ContactShadowLength);
-        Light.Flags = PackLightMinRoughness(Light.Flags, PointLight.MinRoughness);
+        const FLight Light  = FSceneLightSet::MakePointLight(PointLight, TransformComponent);
 
         if (PointLight.LightFunctionMaterial.Get() != nullptr)
         {
@@ -455,18 +537,16 @@ namespace Lumina
             }
         }
 
+        Batch.Slots[Batch.NumLights]       = Slot;
+        Batch.LightLayers[Batch.NumLights] = PointLight.RenderLayers.Bits;
         Batch.Lights[Batch.NumLights++] = Light;
     }
 
-    void FDefaultSceneRenderer::ProcessSpotLight(ECS::FEntity Entity, const SSpotLightComponent& SpotLight, const STransformComponent& TransformComponent, FLightBatch& Batch)
+    void FDefaultSceneRenderer::ProcessSpotLight(uint32 Slot, const SSpotLightComponent& SpotLight, const SGlobalTransformComponent& TransformComponent, FLightBatch& Batch)
     {
-        const FVector3 Position = TransformComponent.GetWorldLocationCached();
-        if (bRecordLightIcons)
-        {
-            Batch.Icons[Batch.NumIcons++] = FLightIcon{ Entity, Position, SpotLight.LightColor };
-        }
+        const FVector3 Position = TransformComponent.GetLocation();
 
-        if (SpotLight.Intensity <= 0.0f || !ExtractFrame->ViewLayers.Draws(SpotLight.RenderLayers))
+        if (SpotLight.Intensity <= 0.0f || !IsLightOnDrawnLayer(SpotLight.RenderLayers))
         {
             return;
         }
@@ -487,34 +567,12 @@ namespace Lumina
 
         const uint32 Lights = Batch.NumLights;
 
-        const FQuat WorldRotation = TransformComponent.GetWorldRotation();
-        FVector3 UpdatedForward    = WorldRotation * FViewVolume::ForwardAxis;
-        FVector3 UpdatedUp         = WorldRotation * FViewVolume::UpAxis;
+        const FTransform LightWorld = TransformComponent.Transform;
+        FVector3 UpdatedForward    = LightWorld.TransformDirection(FViewVolume::ForwardAxis);
+        FVector3 UpdatedUp         = LightWorld.TransformDirection(FViewVolume::UpAxis);
 
-        float InnerDegrees = SpotLight.InnerConeAngle;
-        float OuterDegrees = SpotLight.OuterConeAngle;
-
-        float InnerCos = Math::Cos(Math::Radians(InnerDegrees));
-        float OuterCos = Math::Cos(Math::Radians(OuterDegrees));
-
-        FLight Light                = {};
-        Light.Flags                 = ELightFlags::Spot;
-        Light.Position              = Position;
-        Light.Direction             = Math::Normalize(-UpdatedForward);
-        Light.Falloff               = SpotLight.Falloff;
-        Light.Color                 = PackColor(FVector4(SpotLight.LightColor, 1.0));
-        Light.Intensity             = SpotLight.Intensity;
-        Light.Radius                = Radius;
-        Light.Angles                = FVector2(InnerCos, OuterCos);
-        Light.ShadowDataIndex       = Constants::kIndexNone;
-        if (SpotLight.bVolumetric)
-        {
-            Light.Flags             |= ELightFlags::Volumetric;
-            Light.VolumetricIntensity = SpotLight.VolumetricIntensity;
-            Light.VolumetricScatteringRadius = SpotLight.VolumetricScatteringRadius;
-        }
-        Light.Flags = PackLightContactShadow(Light.Flags, SpotLight.bContactShadows, SpotLight.ContactShadowLength);
-        Light.Flags = PackLightMinRoughness(Light.Flags, SpotLight.MinRoughness);
+        const float  OuterDegrees = SpotLight.OuterConeAngle;
+        const FLight Light        = FSceneLightSet::MakeSpotLight(SpotLight, TransformComponent);
 
         if (SpotLight.LightFunctionMaterial.Get() != nullptr)
         {
@@ -552,52 +610,62 @@ namespace Lumina
             Req.OuterFOVDegrees  = OuterDegrees;
         }
 
+        Batch.Slots[Batch.NumLights]       = Slot;
+        Batch.LightLayers[Batch.NumLights] = SpotLight.RenderLayers.Bits;
         Batch.Lights[Batch.NumLights++] = Light;
     }
 
-    void FDefaultSceneRenderer::ProcessAreaLight(ECS::FEntity Entity, const SAreaLightComponent& AreaLight, const STransformComponent& TransformComponent, FLightBatch& Batch)
+    void FDefaultSceneRenderer::ProcessAreaLight(uint32 Slot, const SAreaLightComponent& AreaLight, const SGlobalTransformComponent& TransformComponent, FLightBatch& Batch)
     {
-        const FVector3 Position = TransformComponent.GetWorldLocationCached();
-        if (bRecordLightIcons)
-        {
-            Batch.Icons[Batch.NumIcons++] = FLightIcon{ Entity, Position, AreaLight.LightColor };
-        }
+        const FVector3 Position = TransformComponent.GetLocation();
 
-        if (AreaLight.Intensity <= 0.0f || !ExtractFrame->ViewLayers.Draws(AreaLight.RenderLayers))
+        if (AreaLight.Intensity <= 0.0f || !IsLightOnDrawnLayer(AreaLight.RenderLayers))
         {
             return;
         }
 
         const FVector2 HalfSize = FVector2(Math::Max(AreaLight.Width, 0.01f), Math::Max(AreaLight.Height, 0.01f)) * 0.5f;
         // Padded by the half diagonal, so the cluster sphere still covers the reach past the rectangle's corners.
-        const float    Radius   = Math::Max(AreaLight.Attenuation, 0.01f) + Math::Length(HalfSize);
-        if (!IsLightRelevant(Position, Radius, ExtractFrame->CameraFrustum.IntersectsSphere(Position, Radius)))
+        const float    Radius    = Math::Max(AreaLight.Attenuation, 0.01f) + Math::Length(HalfSize);
+        const bool     bInCamera = ExtractFrame->CameraFrustum.IntersectsSphere(Position, Radius);
+
+        // The skinned cull keeps casters this sphere reaches, whether or not the light wins a slot.
+        if (AreaLight.bCastShadows && bInCamera)
+        {
+            Batch.ShadowLights[Batch.NumShadowLights++] = FSceneCullContext::FLightSphere{ Position, Radius };
+        }
+
+        if (!IsLightRelevant(Position, Radius, bInCamera))
         {
             return;
         }
 
-        const FQuat    WorldRotation = TransformComponent.GetWorldRotation();
-        const FVector3 Forward       = Math::Normalize(WorldRotation * FViewVolume::ForwardAxis);
-        const FVector3 Right         = Math::Normalize(WorldRotation * FViewVolume::RightAxis);
+        const uint32   Lights        = Batch.NumLights;
+        const FVector3 Forward       = Math::Normalize(TransformComponent.Transform.TransformDirection(FViewVolume::ForwardAxis));
+        const FLight   Light         = FSceneLightSet::MakeAreaLight(AreaLight, TransformComponent);
 
-        FLight Light                = {};
-        Light.Flags                 = ELightFlags::Area;
-        Light.Position              = Position;
-        Light.Direction             = -Forward;
-        Light.Falloff               = AreaLight.Falloff;
-        Light.Color                 = PackColor(FVector4(AreaLight.LightColor, 1.0));
-        Light.Intensity             = AreaLight.Intensity;
-        Light.Radius                = Radius;
-        Light.Angles                = HalfSize;
-        Light.ShadowDataIndex       = Constants::kIndexNone;
-        Light.VolumetricScatteringRadius = std::bit_cast<float>(PackNormal(Right));
-        if (AreaLight.bVolumetric)
+        if (AreaLight.bCastShadows && bInCamera)
         {
-            Light.Flags              |= ELightFlags::Volumetric;
-            Light.VolumetricIntensity = AreaLight.VolumetricIntensity;
-        }
-        Light.Flags = PackLightMinRoughness(Light.Flags, AreaLight.MinRoughness);
+            const uint32 FaceMask = VisibleCubeFaces(Position, Radius) & SceneRendererExtractLightsInternal::EmittingCubeFaces(Forward);
+            if (FaceMask != 0u)
+            {
+                const float Dist = Math::Distance(ExtractFrame->ViewVolume.GetViewPosition(), Position);
+                constexpr float ResolutionScale = 2048.0f;
 
+                FShadowRequest& Req  = Batch.Shadows[Batch.NumShadows++];
+                Req                  = FShadowRequest{};
+                Req.FaceMask         = FaceMask;
+                Req.LightIndex       = Lights;
+                Req.Type             = ELightType::Point;
+                Req.DesiredPixels    = (uint32)((Radius / Math::Max(Dist, 0.01f)) * ResolutionScale);
+                Req.DistanceToCamera = Dist;
+                Req.Position         = Position;
+                Req.Attenuation      = Radius;
+            }
+        }
+
+        Batch.Slots[Batch.NumLights]       = Slot;
+        Batch.LightLayers[Batch.NumLights] = AreaLight.RenderLayers.Bits;
         Batch.Lights[Batch.NumLights++] = Light;
     }
 
@@ -667,9 +735,11 @@ namespace Lumina
         Virtual.LODTexels      = Math::Max(DirectionalLight.ShadowLODTexels, 0.25f);
 
         SunShadowCache.SetEnabled(DirectionalLight.bCacheStaticShadows && ShadowData != nullptr);
+        const CRendererSettings* Renderer = GetDefault<CRendererSettings>();
+        SunShadowCache.SetSwayDistance(Renderer != nullptr ? Math::Max(Renderer->ShadowSwayDistance, 0.0f) : 0.0f);
     }
 
-    void FDefaultSceneRenderer::ProcessDirectionalLight(const SDirectionalLightComponent& DirectionalLight)
+    void FDefaultSceneRenderer::ProcessDirectionalLight(const SDirectionalLightComponent& DirectionalLight, const FSkyLightInputs& Sky)
     {
         using namespace SceneRendererExtractLightsInternal;
 
@@ -690,16 +760,52 @@ namespace Lumina
         {
             LightColor *= ColorTemperatureToRGB(DirectionalLight.Temperature);
         }
+
+        // A 4 km cloud still sees the sun about 2 degrees after ground sunset, so the moon takes the clouds only once none can.
+        constexpr float CloudSunCutoffY = -0.08f;
+        const FVector3 SunDirection = Math::Normalize(DirectionalLight.Direction);
+        Frame.Lighting.SkyMoonDirection = Math::Normalize(Sky.MoonDirection);
+        if (!DirectionalLight.bMoonlight || SunDirection.y > CloudSunCutoffY)
+        {
+            Frame.Lighting.CloudLightDirection = SunDirection;
+            Frame.Lighting.CloudLightColor     = LightColor * DirectionalLight.Intensity;
+        }
+        else
+        {
+            Frame.Lighting.CloudLightDirection = Math::Normalize(Sky.MoonDirection);
+            Frame.Lighting.CloudLightColor     = DirectionalLight.MoonColor * (DirectionalLight.MoonIntensity * Sky.MoonPhaseBrightness);
+        }
+
         if (DirectionalLight.IsMoonLit())
         {
             LightColor = DirectionalLight.MoonColor;
         }
 
+        const FVector3 LightingDirection = DirectionalLight.GetLightingDirection(Sky.MoonDirection);
+        float LightIntensity = DirectionalLight.GetLightingIntensity(Sky.MoonDirection, Sky.MoonPhaseBrightness);
+        if (Sky.bThroughAtmosphere)
+        {
+            // Full hue but the square root of the dimming, since under a fixed exposure the true falloff blacks out a golden hour scene.
+            const FVector3 Tint      = SkyAtmosphere::SunlightTint(LightingDirection.y, Sky.Altitude, Sky.Aerosol);
+            const float    MaxTint   = Math::Max(Tint.x, Math::Max(Tint.y, Tint.z));
+            const float    Luminance = Tint.x * 0.2126f + Tint.y * 0.7152f + Tint.z * 0.0722f;
+            if (MaxTint > 1e-6f && Luminance > 1e-8f)
+            {
+                // The packed color is 8 bits a channel, so the brightness rides on the intensity and only the hue on the color.
+                LightColor     *= Tint / MaxTint;
+                LightIntensity *= MaxTint / std::sqrt(Luminance);
+            }
+            else
+            {
+                LightIntensity = 0.0f;
+            }
+        }
+
         FLight Light            = {};
         Light.Flags             = ELightFlags::Directional;
         Light.Color             = PackColor(FVector4(LightColor, 1.0));
-        Light.Intensity         = DirectionalLight.GetLightingIntensity();
-        Light.Direction         = DirectionalLight.GetLightingDirection();
+        Light.Intensity         = LightIntensity;
+        Light.Direction         = LightingDirection;
         Light.ShadowDataIndex   = Constants::kIndexNone;
         LightData.SunDirection  = Light.Direction;
         LightData.SkySunDirection = Math::Normalize(DirectionalLight.Direction);
@@ -742,7 +848,7 @@ namespace Lumina
         ShadowMinTexels       = Math::Max(DirectionalLight.ShadowMinTexels, 0.0f);
 
         // A hard edge needs only the center tap, so a blur of zero drops the rest.
-        const FSunShadowFilter Filter = GetSunShadowFilter();
+        const FShadowFilter Filter = GetShadowFilter();
         SunFarShadow.ContactSteps  = DirectionalLight.bCastShadows && DirectionalLight.bContactShadows ? Filter.ContactSteps : 0u;
         SunFarShadow.ContactLength = Math::Clamp(DirectionalLight.ContactShadowLength, 0.01f, 2.0f);
 
@@ -754,6 +860,7 @@ namespace Lumina
             .DistanceFade       = DirectionalLight.ShadowDistanceFade,
             .TanSunRadius       = SunFarShadow.TanHalfAngle,
             .ShadowFar          = ShadowFar,
+            .LocalFilterRadiusTexels = Filter.LocalRadiusTexels,
         };
 
         // LookAt degenerates when the light runs along the up axis, as a noon sun overhead does.
@@ -781,7 +888,8 @@ namespace Lumina
         }
 
         // Slot 0 is reserved for the sun by ScheduleLightExtract, which is why no index is taken here.
-        Frame.Lighting.Lights[0] = Light;
+        Frame.Lighting.Lights[0]      = Light;
+        Frame.Lighting.LightLayers[0] = DirectionalLight.RenderLayers.Bits;
     }
 
     void FDefaultSceneRenderer::ResolveLightFunctions()
@@ -843,6 +951,9 @@ namespace Lumina
         auto& ShadowRequests  = Frame.Lighting.ShadowRequests;
         auto& ShadowDataCount = Frame.Lighting.ShadowDataCount;
         auto& PackedShadows   = Frame.Lighting.PackedShadows;
+
+        // Set here as well as with the sun, since a scene lit only by spot and point lights never writes the sun's params.
+        LightData.SunShadow.LocalFilterRadiusTexels = GetShadowFilter().LocalRadiusTexels;
 
         LUMINA_PROFILE_VALUE("Shadows/Requested", ShadowRequests.Num());
         if (ShadowRequests.IsEmpty())
@@ -1008,8 +1119,4 @@ namespace Lumina
         }
     }
 
-    void FDefaultSceneRenderer::NotifyMaxLightsHit()
-    {
-        LOG_WARN_ONCE("[Rendering] More than {} lights reach the view, so the rest are left out.", MAX_LIGHTS);
-    }
 }

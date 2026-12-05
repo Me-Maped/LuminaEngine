@@ -1,5 +1,7 @@
 #pragma once
 
+#include "World/Entity/Components/EntityTags.h"
+
 #include "World/ECS/Registry.h"
 
 #include "AI/Avoidance/CrowdSolver.h"
@@ -49,8 +51,8 @@ namespace Lumina
 
     private:
 
-        ECS::TQuery<ECS::Write<SRVOAgentComponent>, ECS::Read<STransformComponent>, ECS::Optional<ECS::Read<SCharacterPhysicsComponent>>, ECS::Optional<ECS::Read<SCharacterMovementComponent>>, ECS::Optional<ECS::Write<SCharacterControllerComponent>>> Avoiders;
-        ECS::TQuery<ECS::Read<SNavMeshComponent>> NavMeshes;
+        ECS::TQuery<ECS::Write<SRVOAgentComponent>, ECS::Read<SGlobalTransformComponent>, ECS::Optional<ECS::Read<SCharacterPhysicsComponent>>, ECS::Optional<ECS::Read<SCharacterMovementComponent>>, ECS::Optional<ECS::Write<SCharacterControllerComponent>>> Avoiders;
+        ECS::TQuery<ECS::Read<SNavMeshComponent>, ECS::Allow<SDisabledTag>> NavMeshes;
         TRes<FSignificanceState> SignificanceState;
 
         FAvoidanceState State;

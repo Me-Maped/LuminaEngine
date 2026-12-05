@@ -80,6 +80,7 @@
 #include "Core/Object/Object.h"
 #include "Core/Object/ObjectIterator.h"
 #include "Core/Object/Package/Package.h"
+#include "Core/Progress/SlowTask.h"
 #include "Core/Profiler/Profile.h"
 #include "Core/Reflection/PropertyCustomization/PropertyCustomization.h"
 #include "Input/InputViewport.h"
@@ -126,7 +127,6 @@
 #include "Tools/Terminal/TerminalEditorTool.h"
 #include "Tools/EditorToolModal.h"
 #include "Tools/GamePreviewTool.h"
-#include "Tools/ToolFlags.h"
 #include "Tools/WorldEditorTool.h"
 #include "World/WorldManager.h"
 #include "Tools/Debug/AboutEditorTool.h"
@@ -205,6 +205,14 @@ namespace Lumina
             }
         }
 
+        void BakeSceneImpostorsCommand()
+        {
+            if (Global::GEditorEngine != nullptr)
+            {
+                static_cast<FEditorUI*>(Global::GEditorEngine->GetDevelopmentToolsUI())->BakeSceneImpostors();
+            }
+        }
+
         // Leaves every changed package dirty rather than saving, like the impostor bake, so the user decides what to keep.
         void BuildMeshDistanceFieldsCommand()
         {
@@ -237,6 +245,14 @@ namespace Lumina
                 ++Built;
             }
             LOG_INFO("Built distance fields for {} of {} static meshes in /Game, {} failed. Save them to keep the fields.", Built, Meshes.Num(), Failed);
+        }
+
+        void ResaveAllAssetsCommand()
+        {
+            if (Global::GEditorEngine != nullptr)
+            {
+                static_cast<FEditorUI*>(Global::GEditorEngine->GetDevelopmentToolsUI())->ResaveAllAssets();
+            }
         }
 
         /** A button's three states. Hover lightens and press darkens, unlike ImGuiX::ButtonEx. */
@@ -557,8 +573,12 @@ namespace Lumina
 
         FConsoleRegistry::Get().RegisterCommand(FConsoleCommand("Impostor.BakeFoliage",
             "Bakes an impostor for every mesh the open world's forests and painted foliage scatter, leaving their packages dirty.", &BakeFoliageImpostorsCommand));
+        FConsoleRegistry::Get().RegisterCommand(FConsoleCommand("Impostor.BakeScene",
+            "Bakes an impostor for every foliage mesh and every project static mesh a component in the open world draws, unless the component disallows it, leaving their packages dirty.", &BakeSceneImpostorsCommand));
         FConsoleRegistry::Get().RegisterCommand(FConsoleCommand("Mesh.BuildDistanceFields",
             "Turns on and builds the distance field of every static mesh in /Game that lacks one, leaving their packages dirty.", &BuildMeshDistanceFieldsCommand));
+        FConsoleRegistry::Get().RegisterCommand(FConsoleCommand("Asset.ResaveAll",
+            "Saves every package an older engine wrote back in the current format, skipping those already current.", &ResaveAllAssetsCommand));
 
         // Content-browser tiles that draw their own body (curves, etc) instead of a rendered thumbnail.
         AssetTilePainters::RegisterBuiltin();
@@ -809,6 +829,11 @@ namespace Lumina
         LUMINA_PROFILE_SCOPE();
         ImGuizmo::BeginFrame();
 
+        if (bImGuiTakesNextEscape)
+        {
+            ImGuiX::ConsumeKeyPress(ImGuiKey_Escape);
+        }
+
         SyncImGuiInputFlags();
 
         auto TitleBarMenuContents = [this, &UpdateContext] ()
@@ -1006,6 +1031,9 @@ namespace Lumina
 
         for (FEditorTool* Tool : EditorTools)
         {
+            // Cleared up front, so a tool that skips DrawToolContents this frame never keeps last frame's focus.
+            Tool->bIsActiveTool = false;
+
             // An undocked drawer tool renders in the footer, but still ticks so its per-frame logic runs.
             if (FFooterDrawer* Drawer = FindDrawerForTool(Tool); Drawer != nullptr && !Drawer->bDocked)
             {
@@ -1131,6 +1159,15 @@ namespace Lumina
         }
     }
 
+    void FEditorUI::BakeSceneImpostors()
+    {
+        if (WorldEditorTool != nullptr && WorldEditorTool->GetWorld() != nullptr)
+        {
+            ImpostorBaker.EnqueueFoliage(*WorldEditorTool->GetWorld());
+            ImpostorBaker.EnqueueStaticMeshes(*WorldEditorTool->GetWorld());
+        }
+    }
+
     void FEditorUI::OnEndFrame(const FUpdateContext& UpdateContext)
     {
         LUMINA_PROFILE_SCOPE();
@@ -1141,6 +1178,8 @@ namespace Lumina
         {
             Tool->EndFrame();
         }
+
+        bImGuiTakesNextEscape = ImGuiX::WillImGuiTakeEscape();
     }
     
     double FEditorUI::GetToolWorldUpdateInterval(const CWorld* ToolWorld, bool bFocused) const
@@ -1942,10 +1981,14 @@ namespace Lumina
             return false;
         }
 
-        if (Tool->IsUnsavedDocument() && !bDiscardUnsaved)
+        if (Tool->IsUnsavedDocument())
         {
-            OutError = Lumina::Format(LOCF("'{}' has unsaved changes. Save it, or pass bDiscardUnsaved."), Name);
-            return false;
+            if (!bDiscardUnsaved)
+            {
+                OutError = Lumina::Format(LOCF("'{}' has unsaved changes. Save it, or pass bDiscardUnsaved."), Name);
+                return false;
+            }
+            Tool->DiscardUnsavedEdits();
         }
 
         RequestCloseTool(Tool);
@@ -2146,7 +2189,13 @@ namespace Lumina
                 return;
             }
 
-            WorldEditorTool->SetWorld(Cast<CWorld>(Asset));
+            if (WorldEditorTool->IsUnsavedDocument())
+            {
+                PromptSaveBeforeOpeningWorld(AssetGUID, Asset->GetName().ToString());
+                return;
+            }
+
+            WorldEditorTool->OpenWorld(Cast<CWorld>(Asset));
             return;
         }
 
@@ -2221,26 +2270,79 @@ namespace Lumina
 
             if (SchemeButton(LOC_ICON(LE_ICON_STOP, "Stop && Open"), ImVec2(BtnW, BtnH), kButtonDanger))
             {
-                // Stopping play can destroy tools, and tearing them down inside BeginPopupModal frees live windows.
-                MainThread::Enqueue([this, AssetGUID]()
-                {
-                    CWorld* NewWorld = Cast<CWorld>(CPackage::LoadAssetGraph(AssetGUID));
-                    if (NewWorld == nullptr)
-                    {
-                        ImGuiX::Notifications::NotifyError(LOCF("Failed to load world."));
-                        return;
-                    }
-
-                    WorldEditorTool->StopAllSimulations();
-                    WorldEditorTool->SetWorld(NewWorld);
-                });
-
+                OpenWorldDeferred(AssetGUID);
                 bShouldClose = true;
             }
 
             ImGui::PopStyleVar();
 
             return bShouldClose;
+        });
+    }
+
+    void FEditorUI::PromptSaveBeforeOpeningWorld(const FGuid& AssetGUID, const FString& WorldName)
+    {
+        const FString CurrentName = WorldEditorTool->GetWorld()->GetName().ToString();
+
+        ModalManager.CreateDialogue("Save Changes?", ImVec2(480, 170), [this, AssetGUID, WorldName, CurrentName]() -> bool
+        {
+            ImGui::TextWrapped(LOC("'%s' has unsaved changes. Save them before opening '%s'?"), *CurrentName, *WorldName);
+
+            const char* SaveLabel    = "Save";
+            const char* DiscardLabel = "Don't Save";
+            const char* CancelLabel  = "Cancel";
+
+            constexpr float MinButtonWidth = 96.0f;
+            const float Gap      = ImGui::GetStyle().ItemSpacing.x;
+            const float SaveW    = ImGuiX::ButtonWidth(SaveLabel, MinButtonWidth);
+            const float DiscardW = ImGuiX::ButtonWidth(DiscardLabel, MinButtonWidth);
+            const float CancelW  = ImGuiX::ButtonWidth(CancelLabel, MinButtonWidth);
+
+            const float Remaining = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing();
+            if (Remaining > 0.0f)
+            {
+                ImGui::Dummy(ImVec2(0.0f, Remaining));
+            }
+            ImGuiX::AlignRight(SaveW + DiscardW + CancelW + Gap * 2.0f);
+
+            if (ImGuiX::ToneButton(SaveLabel, ImGuiX::EButtonTone::Primary, ImVec2(SaveW, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Enter, false))
+            {
+                if (SaveToolBeforeClose(WorldEditorTool))
+                {
+                    OpenWorldDeferred(AssetGUID);
+                }
+                else
+                {
+                    ImGuiX::Notifications::NotifyError("'{0}' could not be saved, so it stays open.", *CurrentName);
+                }
+                return true;
+            }
+
+            ImGui::SameLine(0.0f, Gap);
+            if (ImGuiX::ToneButton(DiscardLabel, ImGuiX::EButtonTone::Danger, ImVec2(DiscardW, 0.0f)))
+            {
+                OpenWorldDeferred(AssetGUID);
+                return true;
+            }
+
+            ImGui::SameLine(0.0f, Gap);
+            return ImGui::Button(CancelLabel, ImVec2(CancelW, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        });
+    }
+
+    void FEditorUI::OpenWorldDeferred(const FGuid& AssetGUID)
+    {
+        MainThread::Enqueue([this, AssetGUID]()
+        {
+            CWorld* NewWorld = Cast<CWorld>(CPackage::LoadAssetGraph(AssetGUID));
+            if (NewWorld == nullptr)
+            {
+                ImGuiX::Notifications::NotifyError("Failed to load world.");
+                return;
+            }
+
+            WorldEditorTool->StopAllSimulations();
+            WorldEditorTool->OpenWorld(NewWorld);
         });
     }
 
@@ -2957,9 +3059,9 @@ namespace Lumina
         ImVec4 NotVisibleColor = ImVec4(0.4f, 0.4f, 0.4f, 1.0f);
 
         ImGui::PushStyleColor(ImGuiCol_Text, bVisible ? VisibleColor : NotVisibleColor);
-        // Read when the window begins, so the toolbar sits flat on the window with only a hairline beneath it.
+        // Read when the window begins, so the toolbar sits flat with a hairline beneath it, left out where it would cross a viewport.
         ImGui::PushStyleColor(ImGuiCol_MenuBarBg, EditorColors::WindowBg());
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, EditorTool->HasWorld() ? 0.0f : 1.0f);
         ImGui::SetNextWindowSizeConstraints(ImVec2(128, 128), ImVec2(FLT_MAX, FLT_MAX));
         ImGui::SetNextWindowSize(ImVec2(1024, 768), ImGuiCond_FirstUseEver);
 
@@ -3221,19 +3323,60 @@ namespace Lumina
                 }
             }
         }
-        else if (ImGui::DockBuilderGetNode(Tool->GetCurrentDockspaceID()) == nullptr)
+        // Lost when none of the tool's windows is docked under its dockspace, as after a move from a location that never had a layout.
+        const auto HasDockingLayout = [Tool, dockspaceID]()
         {
-            ImVec2 dockspaceSize = ImGui::GetContentRegionAvail();
-            dockspaceSize.x = Math::Max(dockspaceSize.x, 1.0f);
-            dockspaceSize.y = Math::Max(dockspaceSize.y, 1.0f);
-
-            ImGui::DockBuilderAddNode(Tool->GetCurrentDockspaceID(), ImGuiDockNodeFlags_DockSpace);
-            ImGui::DockBuilderSetNodeSize(Tool->GetCurrentDockspaceID(), dockspaceSize);
-            if (!Tool->IsSingleWindowTool())
+            if (ImGui::DockBuilderGetNode(dockspaceID) == nullptr)
             {
-                Tool->InitializeDockingLayout(Tool->GetCurrentDockspaceID(), dockspaceSize);
+                return false;
             }
-            ImGui::DockBuilderFinish(Tool->GetCurrentDockspaceID());
+            if (Tool->IsSingleWindowTool())
+            {
+                return true;
+            }
+
+            for (const auto& Window : Tool->ToolWindows)
+            {
+                const FFixedString WindowName = FEditorTool::GetToolWindowName(*Window->Name, dockspaceID);
+                ImGuiID DockId = 0;
+                if (const ImGuiWindow* Found = ImGui::FindWindowByName(*WindowName))
+                {
+                    DockId = Found->DockId;
+                }
+                else if (const ImGuiWindowSettings* Settings = ImGui::FindWindowSettingsByID(ImHashStr(*WindowName)))
+                {
+                    DockId = Settings->DockId;
+                }
+
+                ImGuiDockNode* Node = DockId != 0 ? ImGui::DockContextFindNodeByID(ImGui::GetCurrentContext(), DockId) : nullptr;
+                if (Node != nullptr && ImGui::DockNodeGetRootNode(Node)->ID == dockspaceID)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        bool bLayoutPending = false;
+        if ((Tool->PrevLocationID == 0 || Tool->PrevLocationID == Tool->CurrLocationID) && !HasDockingLayout())
+        {
+            // A hidden or not yet sized window reports a placeholder extent, and splits made at it would be saved that way for every editor of the type.
+            constexpr float MinLayoutExtent = 64.0f;
+            if (ImGui::GetCurrentWindow()->Hidden || DockspaceSize.x < MinLayoutExtent || DockspaceSize.y < MinLayoutExtent)
+            {
+                bLayoutPending = !Tool->IsSingleWindowTool();
+            }
+            else
+            {
+                ImGui::DockBuilderRemoveNode(dockspaceID);
+                ImGui::DockBuilderAddNode(dockspaceID, ImGuiDockNodeFlags_DockSpace);
+                ImGui::DockBuilderSetNodeSize(dockspaceID, DockspaceSize);
+                if (!Tool->IsSingleWindowTool())
+                {
+                    Tool->InitializeDockingLayout(dockspaceID, DockspaceSize);
+                }
+                ImGui::DockBuilderFinish(dockspaceID);
+            }
         }
 
         // FIXME-DOCK, tabs of one tab bar currently have to share a single dockspace.
@@ -3242,21 +3385,26 @@ namespace Lumina
         {
             bVisible = false;
         }
+
+        // The tool's windows wait for its layout, or they would float at their smallest size over an empty dockspace.
+        const bool bDrawContents = bVisible && !bLayoutPending;
         
         const bool bIsLastFocusedTool = (LastActiveTool == Tool);
 
+        // A modal over the tool has the keyboard, even one that is a plain window and so never takes the tool's focus.
+        const bool bOwnsShortcuts = bIsLastFocusedTool && !ModalManager.IsModalFocused() && ImGui::GetTopMostPopupModal() == nullptr;
+
         // Shift is excluded because Ctrl+Shift+S is Save All, handled once in OnStartFrame.
-        if (bIsLastFocusedTool && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift
+        if (bOwnsShortcuts && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift
             && ImGui::IsKeyPressed(ImGuiKey_S, false))
         {
             Tool->OnSave();
         }
 
-        Tool->bIsActiveTool = bIsLastFocusedTool;
+        Tool->bIsActiveTool = bOwnsShortcuts;
 
         Tool->Update(UpdateContext);
 
-        Tool->bIsActiveTool    = false;
         Tool->bViewportFocused = false;
         Tool->bViewportHovered = false;
 
@@ -3274,7 +3422,7 @@ namespace Lumina
             CCameraSystem::ResolveActiveCameraView(ToolWorld->GetEntityRegistry());
         }
         
-        if (!bVisible)
+        if (!bDrawContents)
         {
             if (!Tool->IsSingleWindowTool())
             {
@@ -3287,20 +3435,16 @@ namespace Lumina
             return;
         }
 
-        
-        if (Tool->HasFlag(EEditorToolFlags::Tool_WantsToolbar))
+        // Dropdowns open inside this scope, so they inherit the same menu look as the bar.
+        ImGuiX::PushMenuWindowStyle();
+        ImGuiX::PushMenuItemStyle();
+        if (ImGui::BeginMenuBar())
         {
-            // Dropdowns open inside this scope, so they inherit the same menu look as the bar.
-            ImGuiX::PushMenuWindowStyle();
-            ImGuiX::PushMenuItemStyle();
-            if (ImGui::BeginMenuBar())
-            {
-                Tool->DrawMainToolbar(UpdateContext);
-                ImGui::EndMenuBar();
-            }
-            ImGuiX::PopMenuItemStyle();
-            ImGuiX::PopMenuWindowStyle();
+            Tool->DrawMainToolbar(UpdateContext);
+            ImGui::EndMenuBar();
         }
+        ImGuiX::PopMenuItemStyle();
+        ImGuiX::PopMenuWindowStyle();
 
         if (Tool->IsSingleWindowTool())
         {
@@ -3455,7 +3599,7 @@ namespace Lumina
 
                     ImGuiWindowFlags ToolWindowFlags = ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoCollapse;
 
-                    if (Window->bDisableScrolling)
+                    if (Window->Options.bDisableScrolling)
                     {
                         ToolWindowFlags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
                     }
@@ -3499,7 +3643,7 @@ namespace Lumina
                     // Floor the size so a panel can't be dragged to a degenerate extent (child widgets assert at zero width).
                     ImGui::SetNextWindowSizeConstraints(ImVec2(100.0f, 80.0f), ImVec2(FLT_MAX, FLT_MAX));
 
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImGui::GetStyle().WindowPadding);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Window->Options.Padding.Get(ImGui::GetStyle().WindowPadding));
                     bool const DrawToolWindow = ImGui::Begin(*ToolWindowName, nullptr, ToolWindowFlags);
                     ImGui::PopStyleVar();
 
@@ -3534,7 +3678,7 @@ namespace Lumina
         for (int32 PlayerIndex = 1; PlayerIndex < NumPlayers; ++PlayerIndex)
         {
             // Each call duplicates the editor source world -> an independent, self-contained PIE world.
-            CWorld* PreviewWorld = Global::GWorldManager->StartPIE(Source, EWorldType::Game, WorldEditorTool->ResolvePlayerNetMode(PlayerIndex));
+            CWorld* PreviewWorld = WorldEditorTool->StartPlayerWorld(Source, PlayerIndex);
             if (PreviewWorld == nullptr)
             {
                 LOG_WARN("Failed to start PIE world for player {}", PlayerIndex + 1);
@@ -3851,6 +3995,7 @@ namespace Lumina
     FEditorUI::FSaveAllResult FEditorUI::SaveAllDirtyPackagesSilently()
     {
         FSaveAllResult Result;
+        MaterialCompiles.FinishPendingRecompiles();
 
         // Same routing as Save All, so an open tool still does its type-specific save work.
         for (CPackage* Package : GatherUnsavedPackages())
@@ -3880,8 +4025,58 @@ namespace Lumina
         CreateTool<FPropertyMatrixTool>(this, Move(Assets));
     }
 
+    // Loading migrates an older package only in memory, so each one an older engine wrote is saved back in the current format.
+    void FEditorUI::ResaveAllAssets()
+    {
+        const bool bEngineContentWritable = !Paths::IsInstalledBuild();
+        THashSet<FName> Seen;
+        TVector<FFixedString> PackagePaths;
+        for (const FAssetDataPtr& Data : FAssetRegistry::Get().FindByPredicate([](const FAssetData&) { return true; }))
+        {
+            const bool bEngineContent = FStringView(*Data->Path, Data->Path.Len()).StartsWith("/Engine/");
+            if ((bEngineContentWritable || !bEngineContent) && Seen.TryAdd(FName(Data->Path)))
+            {
+                PackagePaths.Add(Data->Path);
+            }
+        }
+
+        const int32 CurrentVersion = Global::GPackageFileLuminaVersion.FileVersion;
+        int32 Resaved = 0;
+        int32 Failed  = 0;
+        FScopedSlowTask Task((float)PackagePaths.Num(), "Resave All Assets", "Checking package versions...");
+        for (const FFixedString& Path : PackagePaths)
+        {
+            Task.EnterProgressFrame(1.0f, *Path);
+
+            TVector<uint8>  Binary;
+            FPackageHeader  Header{};
+            if (!CPackage::ReadPackageContainer(Path, Binary, Header))
+            {
+                ++Failed;
+                continue;
+            }
+            if (Header.Version >= CurrentVersion)
+            {
+                continue;
+            }
+
+            CPackage* Package = CPackage::LoadPackage(Path);
+            const bool bLoaded = Package != nullptr && Package->FullyLoad();
+            MaterialCompiles.FinishPendingRecompiles();
+            if (!bLoaded || !CPackage::SavePackage(Package, Path))
+            {
+                LOG_ERROR("Resave All Assets could not resave '{}', saved by engine version {}.", *Path, Header.Version);
+                ++Failed;
+                continue;
+            }
+            ++Resaved;
+        }
+        LOG_INFO("Resave All Assets rewrote {} of {} packages in engine version {}, and {} failed.", Resaved, PackagePaths.Num(), CurrentVersion, Failed);
+    }
+
     void FEditorUI::SaveAllDirtyPackages()
     {
+        MaterialCompiles.FinishPendingRecompiles();
         SavePackages(GatherUnsavedPackages());
     }
 
@@ -4180,6 +4375,7 @@ namespace Lumina
                 {
                     if (IsOpen(Tool))
                     {
+                        Tool->DiscardUnsavedEdits();
                         RequestCloseTool(Tool);
                     }
                 }
@@ -4651,6 +4847,11 @@ namespace Lumina
         {
             SaveAllDirtyPackages();
         }
+        if (ImGui::MenuItem(LOC_ICON_ID(LE_ICON_ZIP_DISK, "Resave All Assets")))
+        {
+            ResaveAllAssets();
+        }
+        ImGui::SetItemTooltip(LOC("Saves every asset an older engine wrote in the current format, so a future engine can still read it."));
 
         ImGui::Separator();
 

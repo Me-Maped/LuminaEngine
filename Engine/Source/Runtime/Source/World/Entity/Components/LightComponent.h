@@ -4,6 +4,7 @@
 #include "Core/Math/Math.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Renderer/RenderLayers.h"
+#include "World/Entity/Components/TransformComponent.h"
 #include "LightComponent.generated.h"
 
 namespace Lumina
@@ -12,6 +13,9 @@ namespace Lumina
     struct RUNTIME_API SPointLightComponent
     {
         GENERATED_BODY()
+
+        // A local light is placed by its transform, so inserting one inserts that too.
+        using Requires = ECS::TRequires<STransformComponent>;
 
         // RGB color of the light emission.
         PROPERTY(Editable, Color, Category = "Light")
@@ -70,6 +74,8 @@ namespace Lumina
     struct RUNTIME_API SSpotLightComponent
     {
         GENERATED_BODY()
+
+        using Requires = ECS::TRequires<STransformComponent>;
 
         // RGB color of the light emission.
         PROPERTY(Editable, Color, Category = "Light")
@@ -138,6 +144,8 @@ namespace Lumina
     {
         GENERATED_BODY()
 
+        using Requires = ECS::TRequires<STransformComponent>;
+
         PROPERTY(Editable, Color, Category = "Light")
         FVector3 LightColor = FVector3(1.0f);
 
@@ -167,6 +175,16 @@ namespace Lumina
         PROPERTY(Editable, Category = "Light")
         SRenderLayerMask RenderLayers;
 
+        // Rendered from the rectangle's center and softened by its size, so a large panel casts a wide penumbra away from contact.
+        PROPERTY(Editable, Category = "Shadows")
+        bool bCastShadows = false;
+
+        PROPERTY(Editable, Category = "Shadows")
+        bool bContactShadows = false;
+
+        PROPERTY(Editable, Category = "Shadows", ClampMin = 0.01f, ClampMax = 2.55f, Delta = 0.01f, Units = "m")
+        float ContactShadowLength = 0.15f;
+
         PROPERTY(Editable, Category = "Advanced")
         bool bVolumetric = false;
 
@@ -191,6 +209,10 @@ namespace Lumina
         PROPERTY(Editable, Category = "Light", ClampMin = 0.0f)
         float Intensity = 2.4f;
 
+        // The primary camera is always sunlit, while a view capture is only when its CullMask shares one of these layers.
+        PROPERTY(Editable, Category = "Light")
+        SRenderLayerMask RenderLayers;
+
         // When true, Color is tinted by a physical black-body color from Temperature.
         PROPERTY(Editable, Category = "Light|Temperature")
         bool bUseTemperature = false;
@@ -199,7 +221,7 @@ namespace Lumina
         PROPERTY(Editable, Category = "Light|Temperature", ClampMin = 1000.0f, ClampMax = 15000.0f, Units = "K")
         float Temperature = 6500.0f;
 
-        // Below the horizon the light turns to the moon opposite the sun, while the sky keeps the true sun for its night.
+        // Below the horizon the light turns to the moon the sky draws, while the sky keeps the true sun for its night.
         PROPERTY(Editable, Category = "Light|Moon")
         bool bMoonlight = false;
 
@@ -215,14 +237,13 @@ namespace Lumina
         }
 
         // The direction surfaces are lit and shadowed from, which is the moon once the sun has set.
-        FVector3 GetLightingDirection() const
+        FVector3 GetLightingDirection(const FVector3& MoonDirection) const
         {
-            const FVector3 Sun = Math::Normalize(Direction);
-            return IsMoonLit() ? -Sun : Sun;
+            return IsMoonLit() ? Math::Normalize(MoonDirection) : Math::Normalize(Direction);
         }
 
         // Fades to nothing at the horizon from either side, so the swap between sun and moon never pops.
-        float GetLightingIntensity() const
+        float GetLightingIntensity(const FVector3& MoonDirection, float MoonPhaseBrightness) const
         {
             if (!bMoonlight)
             {
@@ -232,10 +253,9 @@ namespace Lumina
             // A low moon crosses far more atmosphere than a low sun needs to fade out over, so it brightens more slowly.
             constexpr float SunFadeElevation  = 0.1f;
             constexpr float MoonFadeElevation = 0.35f;
-            const float Elevation = Math::Normalize(Direction).y;
-            return Elevation >= 0.0f
-                ? Intensity * Math::SmoothStep(0.0f, SunFadeElevation, Elevation)
-                : MoonIntensity * Math::SmoothStep(0.0f, MoonFadeElevation, -Elevation);
+            return !IsMoonLit()
+                ? Intensity * Math::SmoothStep(0.0f, SunFadeElevation, Math::Normalize(Direction).y)
+                : MoonIntensity * MoonPhaseBrightness * Math::SmoothStep(0.0f, MoonFadeElevation, Math::Normalize(MoonDirection).y);
         }
 
         // When true, this light contributes to the shadow pass.
