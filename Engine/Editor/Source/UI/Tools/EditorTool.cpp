@@ -197,7 +197,7 @@ namespace Lumina
         const RHI::FTextureDesc Desc = RHI::GetTextureDesc(RenderTarget);
         const uint32 SourceWidth  = Desc.Dimension.x;
         const uint32 SourceHeight = Desc.Dimension.y;
-        const RHI::FGPUAllocation Readback = RHI::Malloc((uint64)SourceWidth * SourceHeight * 4u, RHI::kDefaultAlign, RHI::EMemoryType::CPURead);
+        const RHI::FUniqueGPUAllocation Readback = RHI::Malloc((uint64)SourceWidth * SourceHeight * 4u, RHI::kDefaultAlign, RHI::EMemoryType::CPURead);
         RHI::SetDebugName(Readback.Gpu, "Readback.ToolPreview");
 
         RHI::FCmdListH CL = RHI::OpenCommandList();
@@ -227,8 +227,6 @@ namespace Lumina
                 Thumbnail.ImageData[Alpha] = 255;
             }
         }
-
-        RHI::Retire(Readback);
     }
 
     void FEditorTool::Initialize()
@@ -371,40 +369,38 @@ namespace Lumina
             return;
         }
 
-        ImDrawList* DrawList    = ImGui::GetWindowDrawList();
-        const ImU32 TextColor   = IM_COL32(245, 248, 255, 255);
-        const ImU32 PillColor   = IM_COL32(18, 19, 24, 190);
-        const ImU32 BorderColor = IM_COL32(255, 168, 56, 130);
-        const ImU32 DotColor    = IM_COL32(255, 210, 120, 255);
-        const ImVec2 Pad(5.0f, 2.0f);
-
-        DrawList->PushClipRect(ViewportOrigin, ImVec2(ViewportOrigin.x + ViewportSize.x, ViewportOrigin.y + ViewportSize.y), true);
         for (const SkeletonDebugDraw::FBoneLabel& Label : Labels)
         {
-            const FVector4 Clip = ViewProj * FVector4(Label.WorldPosition, 1.0f);
-            if (Clip.w <= 1e-4f)
-            {
-                continue;
-            }
-
-            const float NdcX = Clip.x / Clip.w;
-            const float NdcY = Clip.y / Clip.w;
-            const float ScreenX = (NdcX * 0.5f + 0.5f) * ViewportSize.x + ViewportOrigin.x;
-            const float ScreenY = (1.0f - (NdcY * 0.5f + 0.5f)) * ViewportSize.y + ViewportOrigin.y;
-
-            const char* Text = *Label.Name;
-            const ImVec2 TextSize = ImGui::CalcTextSize(Text);
-
-            // A dark rounded pill keeps names legible against any geometry, with a small marker dot.
-            const ImVec2 TextPos(ScreenX + 8.0f, ScreenY - TextSize.y - 4.0f);
-            const ImVec2 PillMin(TextPos.x - Pad.x, TextPos.y - Pad.y);
-            const ImVec2 PillMax(TextPos.x + TextSize.x + Pad.x, TextPos.y + TextSize.y + Pad.y);
-
-            DrawList->AddRectFilled(PillMin, PillMax, PillColor, 4.0f);
-            DrawList->AddRect(PillMin, PillMax, BorderColor, 4.0f);
-            DrawList->AddCircleFilled(ImVec2(ScreenX, ScreenY), 2.5f, DotColor);
-            DrawList->AddText(TextPos, TextColor, Text);
+            DrawViewportLabel(ViewProj, ViewportOrigin, ViewportSize, Label.WorldPosition, *Label.Name, IM_COL32(255, 168, 56, 255));
         }
+    }
+
+    void FEditorTool::DrawViewportLabel(const FMatrix4& ViewProjection, const ImVec2& ViewportOrigin, const ImVec2& ViewportSize,
+                                        const FVector3& WorldPosition, const char* Text, ImU32 AccentColor)
+    {
+        const FVector4 Clip = ViewProjection * FVector4(WorldPosition, 1.0f);
+        if (Clip.w <= 1e-4f)
+        {
+            return;
+        }
+
+        const float ScreenX = (Clip.x / Clip.w * 0.5f + 0.5f) * ViewportSize.x + ViewportOrigin.x;
+        const float ScreenY = (1.0f - (Clip.y / Clip.w * 0.5f + 0.5f)) * ViewportSize.y + ViewportOrigin.y;
+
+        const ImVec2 Pad(5.0f, 2.0f);
+        const ImVec2 TextSize = ImGui::CalcTextSize(Text);
+
+        // A dark rounded pill keeps names legible against any geometry, with a small marker dot.
+        const ImVec2 TextPos(ScreenX + 8.0f, ScreenY - TextSize.y - 4.0f);
+        const ImVec2 PillMin(TextPos.x - Pad.x, TextPos.y - Pad.y);
+        const ImVec2 PillMax(TextPos.x + TextSize.x + Pad.x, TextPos.y + TextSize.y + Pad.y);
+
+        ImDrawList* DrawList = ImGui::GetWindowDrawList();
+        DrawList->PushClipRect(ViewportOrigin, ImVec2(ViewportOrigin.x + ViewportSize.x, ViewportOrigin.y + ViewportSize.y), true);
+        DrawList->AddRectFilled(PillMin, PillMax, IM_COL32(18, 19, 24, 190), 4.0f);
+        DrawList->AddRect(PillMin, PillMax, (AccentColor & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 130), 4.0f);
+        DrawList->AddCircleFilled(ImVec2(ScreenX, ScreenY), 2.5f, AccentColor);
+        DrawList->AddText(TextPos, IM_COL32(245, 248, 255, 255), Text);
         DrawList->PopClipRect();
     }
 
@@ -507,11 +503,6 @@ namespace Lumina
 
     void FEditorTool::TickEditorActions()
     {
-        if (EditorActions.IsEmpty())
-        {
-            return;
-        }
-
         // Every open tool ticks its actions, so without this an unfocused tool's chords fire too.
         if (!bIsActiveTool)
         {
@@ -525,30 +516,42 @@ namespace Lumina
             return;
         }
 
-        for (const FEditorAction& Action : EditorActions)
+        const auto TryFire = [&IO](const FEditorAction& Action)
         {
             const FInputChord& Chord = Action.DefaultChord;
             if (!Chord.IsValid() || !Action.Callback)
             {
-                continue;
+                return;
             }
-            if (Chord.bCtrl  != IO.KeyCtrl)  continue;
-            if (Chord.bShift != IO.KeyShift) continue;
-            if (Chord.bAlt   != IO.KeyAlt)   continue;
-
-            const bool bTriggered = ImGui::IsKeyPressed(Chord.Key, Action.bRepeatOnHold);
-            if (!bTriggered)
+            if (Chord.bCtrl != IO.KeyCtrl || Chord.bShift != IO.KeyShift || Chord.bAlt != IO.KeyAlt)
             {
-                continue;
+                return;
             }
-            if (Action.CanExecute && !Action.CanExecute())
+            if (!ImGui::IsKeyPressed(Chord.Key, Action.bRepeatOnHold) || (Action.CanExecute && !Action.CanExecute()))
             {
-                continue;
+                return;
             }
 
             // Locked once used, so a viewport overlay or edit mode reading the same key later this frame stays quiet.
             ImGuiX::LockKeyThisFrame(Chord.Key);
             Action.Callback();
+        };
+
+        // Fired first, and a fired key is locked for the frame, so the tool's own binding on it stays quiet.
+        if (bViewportHovered && !CameraState.bWasLooking)
+        {
+            if (const TVector<FEditorAction>* ModeActions = GetModeActions())
+            {
+                for (const FEditorAction& Action : *ModeActions)
+                {
+                    TryFire(Action);
+                }
+            }
+        }
+
+        for (const FEditorAction& Action : EditorActions)
+        {
+            TryFire(Action);
         }
     }
 
@@ -587,6 +590,9 @@ namespace Lumina
             return;
         }
 
+        // The old world's level streaming may hold the only reference to the new one, and its teardown releases it.
+        TStrongObjectPtr<CWorld> Incoming(InWorld);
+
         if (World.IsValid())
         {
             // Released after the teardown rather than force-freed while still held, which would dangle.
@@ -594,7 +600,7 @@ namespace Lumina
             World.Reset();
         }
 
-        World = InWorld;
+        World = Move(Incoming);
 
         // Keyed on the world context, since editor worlds intentionally have no physics scene.
         if (Global::GWorldManager->FindContext(World.Get()) == nullptr)
@@ -1134,7 +1140,7 @@ namespace Lumina
                 const float Span = 2.0f * GetEditorViewDistance() * std::tan(Math::Radians(NewFOV) * 0.5f);
                 CameraComponent->SetOrthographic(Span * AspectRatio);
             }
-            else if (CameraComponent->IsOrthographic())
+            else if (HasEditorCameraControl() && CameraComponent->IsOrthographic())
             {
                 CameraComponent->SetPerspectiveProjection();
             }
@@ -2375,7 +2381,8 @@ namespace Lumina
     
     void FEditorTool::DrawKeybindsMenu()
     {
-        const bool bDisabled = EditorActions.IsEmpty();
+        const TVector<FEditorAction>* ModeActions = GetModeActions();
+        const bool bDisabled = EditorActions.IsEmpty() && (ModeActions == nullptr || ModeActions->IsEmpty());
         ImGui::BeginDisabled(bDisabled);
         const bool bOpen = ImGui::BeginMenu(LOC_ICON_ID(LE_ICON_KEYBOARD, "Keybinds"));
 
@@ -2389,14 +2396,22 @@ namespace Lumina
         // Group by category, preserve registration order within each.
         TVector<FString> CategoryOrder;
         THashMap<FString, TVector<const FEditorAction*>> ByCategory;
-        for (const FEditorAction& A : EditorActions)
+        const auto Gather = [&](const TVector<FEditorAction>& Actions)
         {
-            if (!ByCategory.Contains(A.Category))
+            for (const FEditorAction& A : Actions)
             {
-                CategoryOrder.Add(A.Category);
+                if (!ByCategory.Contains(A.Category))
+                {
+                    CategoryOrder.Add(A.Category);
+                }
+                ByCategory.FindOrAdd(A.Category).Add(&A);
             }
-            ByCategory.FindOrAdd(A.Category).Add(&A);
+        };
+        if (ModeActions != nullptr)
+        {
+            Gather(*ModeActions);
         }
+        Gather(EditorActions);
 
         if (ImGui::BeginTable("KeybindsTable", 2,
             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
@@ -2707,8 +2722,8 @@ namespace Lumina
         }
 
         const FVector4 Color(0.35f, 0.85f, 1.0f, 1.0f);
-        IPrimitiveDrawInterface* Draw = World->GetDebugInterface();
-        Draw->DrawCircle(Hit.Location, Hit.Normal, 0.25f, Color, 32, 2.0f, false);
+        FWorldDebugInterface* Draw = World->GetDebugInterface();
+        Draw->DrawCircle(Hit.Location, Hit.Normal, 0.25f, Color, 2.0f, false);
         Draw->DrawArrow(Hit.Location, Hit.Normal, 0.4f, Color, 2.0f, false, 0.0f, 0.08f);
     }
 
@@ -2892,11 +2907,7 @@ namespace Lumina
         }
 
         // A dropped prefab pulls in its whole closure, which the inline path resolves depth-first here.
-        CObject* Loaded = FindObject<CObject>(AssetData->AssetGUID);
-        if (Loaded == nullptr)
-        {
-            Loaded = LoadObjectGraph<CObject>(AssetData->AssetGUID);
-        }
+        CObject* Loaded = LoadObject<CObject>(AssetData->AssetGUID);
         if (Loaded == nullptr)
         {
             LOG_WARN("Asset drop: failed to load '{}'", *FString(VirtualPath.GetData(), VirtualPath.Len()));

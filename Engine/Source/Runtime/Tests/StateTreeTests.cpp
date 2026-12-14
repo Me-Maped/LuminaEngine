@@ -28,7 +28,7 @@ namespace LuminaStateTreeTests
 
         static CStateTree* NewTree()
         {
-            return NewObject<CStateTree>(nullptr, NAME_None, FGuid::New(), OF_Transient);
+            return NewObjectUnowned<CStateTree>(nullptr, NAME_None, FGuid::New(), OF_Transient);
         }
 
         SStateTreeState& State(const char* Name, CStateTree* Owner = nullptr)
@@ -339,7 +339,7 @@ namespace LuminaStateTreeTests
         AddNode<SStateTreeTestEvaluator>(Tree->Evaluators, "Clock");
         AddState(*Tree, "Only");
         // Tasks without a log, so a tick allocates nothing of the test's own.
-        SStateTreeBinding& Sum = Bind(AddNode<SStateTreeTestTask>(State("Only").Tasks, "Sum"), "Input", ESource::Function, "CStateTreeTestLibrary", "AddInts");
+        SStateTreeBinding& Sum = Bind(AddNode<SStateTreeTestTask>(State("Only").Tasks, "Sum"), "Input", ESource::Function, "Lumina::StateTreeTest", "AddInts");
         AddArgument(Sum, ESource::Parameter, "", "Speed");
         AddArgument(Sum, ESource::Evaluator, "Clock", "Counter");
         Bind(AddNode<SStateTreeTestTask>(State("Only").Tasks, "Getter"), "Input", ESource::Evaluator, "Clock", "GetDoubledCounter");

@@ -63,6 +63,34 @@ float SampleDirectionalCloudShadow(float3 FragmentPos)
     return CloudShadow_Sample(Scene().FogCloudShadow, FragmentPos, Scene().FogCloudShadowCenter, Scene().FogCloudShadowExtent);
 }
 
+// One compare in a local light's own map, where a spot light has one atlas tile and a point light six picked by the ray from it.
+float SampleLocalShadowPoint(FLight Light, float3 WorldPos)
+{
+    if (Light.ShadowDataIndex == INDEX_NONE)
+    {
+        return 1.0;
+    }
+    uint Face = HasFlag(Light.Flags, ELightFlags::Spot)
+              ? 0u
+              : uint(DirectionToCubemapCoord(WorldPos - Light.Position).Face);
+
+    FLightShadow Tile = GetShadowTile(Light.ShadowDataIndex, Face);
+    if (Tile.ShadowMapIndex < 0)
+    {
+        return 1.0;
+    }
+    float4x4 VP = GetShadowViewProjection(Light.ShadowDataIndex, Face);
+    float4   SC = mul(VP, float4(WorldPos, 1.0));
+    float3   P  = SC.xyz / max(SC.w, 1e-6);
+    if (P.z < 0.0 || P.z > 1.0)
+    {
+        return 1.0;
+    }
+    float2 UV  = saturate(P.xy * 0.5 + 0.5);
+    float2 AUV = Tile.AtlasUVOffset + UV * Tile.AtlasUVScale;
+    return ShadowAtlas().SampleCmpLevelZero(AUV, P.z - 0.0005);
+}
+
 // One compare at the finest resident shadow level, for fog, particles and other points with no surface to filter across.
 float SampleSunShadowPoint(FLight Light, float3 WorldPos)
 {
@@ -87,88 +115,121 @@ float OrderedContactJitter(int2 Pixel)
 static const float kContactGrazingNdotL = 0.2;
 
 // The surface's own lighting is already dark at grazing angles, so the contact term fades out there rather than etching its facets.
-float ContactGrazingFade(float Contact, float NdotL)
+float ContactGrazingWeight(float NdotL)
 {
-    return lerp(1.0, Contact, smoothstep(0.0, kContactGrazingNdotL, NdotL));
+    return smoothstep(0.0, kContactGrazingNdotL, NdotL);
 }
 
-// Depth an occluder in contact may extend behind its front face, as a fraction of view depth so precision loss far away is covered.
-static const float kContactThicknessPerMeter = 0.02;
+// Depth an occluder may extend behind its front face, as a fraction of view depth, never under the pixels a depth edge smears across.
+static const float kContactThicknessPerMeter = 0.005;
+static const float kContactThicknessPixels   = 2.0;
 
-// Traces in view space off the opaque depth buffer, so no derivatives and either lane can call it.
-float ContactShadow(float3 ViewPos, float3 ViewN, float3 ViewL, float Jitter, float Reach, uint Steps)
+// Extra occluder depth allowed per meter the ray has traveled, which is how far a solid's face stands in front of a ray passing behind it.
+static const float kContactThicknessSlope = 1.0;
+
+// Share of the reach over which a hit fades out, so the far end of the march draws no line.
+static const float kContactFadeStart = 0.5;
+
+// Strides up to this many pixels still land on every pixel the ray crosses, so they take no jitter and need no filter.
+static const float kContactUnitStride = 1.5;
+
+// The least occlusion a march with jittered strides reports, one step of an 8-bit mask.
+static const float kContactJitteredMark = 1.0 / 255.0;
+
+// Marches the depth buffer a pixel at a time near the receiver, whose plane PlaneN the ray may leave on either side so a card never shadows itself.
+float2 ContactShadow(float3 ViewPos, float3 PlaneN, float3 ViewL, float Jitter, float Reach, uint Steps)
 {
     const FTexture2D SceneDepth = Scene().SceneDepth;
     if (Reach <= 0.0 || Steps == 0u || !SceneDepth.IsValid())
     {
-        return 1.0;
+        return float2(1.0);
     }
 
-    const float4x4 InvProj    = GetInverseCameraProjection();
-    const float2   ScreenSize = float2(GetScreenSize());
-    const float    StepLength = Reach / float(Steps);
-    const float3   Step       = ViewL * StepLength;
+    const float4x4 Proj    = GetCameraProjection();
+    const float4x4 InvProj = GetInverseCameraProjection();
+    const float2   Size    = float2(GetScreenSize());
 
-    // Jitter is a start offset in steps from 0 to 1, and the normal offset keeps a grazing surface off its own ray.
-    float3 RayPos = ViewPos + ViewN * StepLength + Step * (0.5 + Jitter);
-
-    // A hit farther behind the ray than this is a separate surface, so a background pixel beside a silhouette stays lit.
-    const float Thickness = clamp(abs(ViewPos.z) * kContactThicknessPerMeter, StepLength, Reach);
-
-    // Projection is linear in homogeneous space, so the clip position advances by a fixed step too.
-    float4       Clip     = mul(GetCameraProjection(), float4(RayPos, 1.0));
-    const float4 ClipStep = mul(GetCameraProjection(), float4(Step, 0.0));
-
-    float Occlusion = 0.0;
-    float PrevDelta = -StepLength;
-    [loop]
-    for (uint i = 0u; i < Steps; ++i)
+    // Both ends in clip space, the far one pulled in front of the eye when the ray comes toward the camera.
+    const float4 Clip0    = mul(Proj, float4(ViewPos, 1.0));
+    const float4 ClipStep = mul(Proj, float4(ViewL, 0.0));
+    const float  MinW     = 0.25 * Clip0.w;
+    const float  Length   = ClipStep.w < 0.0 ? min(Reach, (Clip0.w - MinW) / -ClipStep.w) : Reach;
+    const float4 Clip1    = Clip0 + ClipStep * Length;
+    if (Clip0.w <= 0.0)
     {
-        if (Clip.w <= 0.0)
-        {
-            break;
-        }
+        return float2(1.0);
+    }
 
-        const float2 UV = (Clip.xy / Clip.w) * 0.5 + 0.5;
-        if (any(saturate(UV) != UV))
+    const float3 Ndc0   = Clip0.xyz / Clip0.w;
+    const float3 Ndc1   = Clip1.xyz / Clip1.w;
+    const float2 Pixel0 = (Ndc0.xy * 0.5 + 0.5) * Size;
+    const float2 Span   = (Ndc1.xy - Ndc0.xy) * 0.5 * Size;
+
+    // Counted along the longer screen axis, so unit steps visit every pixel column or row the ray crosses.
+    const float Major = max(abs(Span.x), abs(Span.y));
+    if (Major < 1.0)
+    {
+        return float2(1.0);
+    }
+    const float2 PixelStep = Span / Major;
+    const float  RawStep   = (Ndc1.z - Ndc0.z) / Major;
+
+    // Sample i sits i * (1 + Growth * i) pixels out, which is every pixel when the ray is short and a widening stride when it is long.
+    const uint  Count  = min(Steps, uint(Major));
+    const float Growth = (Major - float(Count)) / float(Count * Count);
+
+    const float3 N         = dot(PlaneN, ViewL) < 0.0 ? -PlaneN : PlaneN;
+    const float  NdotL     = dot(N, ViewL);
+    const float  PixelSize = 2.0 * Clip0.w / (abs(Proj[1][1]) * Size.y);
+    const float  Thickness = max(Clip0.w * kContactThicknessPerMeter, PixelSize * kContactThicknessPixels);
+
+    // Hits on the unit strides go in x and hits on the jittered ones in y, which starts just short of open to tell a filter it has noise to average.
+    float2 Occlusion = float2(0.0, 1.0 + 2.0 * Growth * float(Count) > kContactUnitStride ? kContactJitteredMark : 0.0);
+    [loop]
+    for (uint i = 1u; i <= Count; ++i)
+    {
+        // Jitter only spreads a stride that skips pixels, so the unit steps beside the receiver stay free of noise.
+        const bool  bWide = 1.0 + 2.0 * Growth * float(i) > kContactUnitStride;
+        const float Index = float(i) - (bWide ? Jitter : 0.0);
+        const float T     = Index * (1.0 + Growth * Index);
+
+        const float2 At = Pixel0 + PixelStep * T;
+        if (any(At < 0.0) || any(At >= Size))
         {
             break;   // left the depth buffer, and off-screen occluders are not knowable here
         }
 
-        const float Raw = SceneDepth.SampleLevel(Samplers::PointClamp, UV, 0.0).r;
-        if (Raw > 0.0)
+        const int2  Texel = int2(At);
+        const float Raw   = SceneDepth.Load(int3(Texel, 0)).r;
+
+        // Reversed Z, and raw depth is linear across the screen, so most samples end at this one compare.
+        if (Raw <= max(Ndc0.z + RawStep * T, 0.0))
         {
-            // Rebuilt where the depth was measured, since the ray's own UV would lift a grazing receiver off its plane.
-            const float2 TexelUV = (floor(UV * ScreenSize) + 0.5) / ScreenSize;
-            const float3 SceneP  = ReconstructViewPos(TexelUV, Raw, InvProj);
-            const float  Delta  = RayPos.z - SceneP.z;   // positive = the ray is behind the depth buffer
+            continue;
+        }
 
-            // A real occluder in front of the ray stands higher off the receiver plane than the ray does.
-            const float RayHeight   = dot(RayPos - ViewPos, ViewN);
-            const float SceneHeight = dot(SceneP - ViewPos, ViewN);
+        // Screen distance to distance along the ray, corrected for perspective.
+        const float Screen = T / Major;
+        const float Along  = Length * Screen * Clip0.w / (Clip1.w + Screen * (Clip0.w - Clip1.w));
 
-            if (Delta > 0.0 && SceneHeight > 0.5 * RayHeight)
+        // Rebuilt where the depth was measured, since the ray's own position would lift a grazing receiver off its plane.
+        const float3 RayP   = ViewPos + ViewL * Along;
+        const float3 SceneP = ReconstructViewPos((float2(Texel) + 0.5) / Size, Raw, InvProj);
+        const float  Delta  = abs(RayP.z) - abs(SceneP.z);
+        const float  Limit  = Thickness + kContactThicknessSlope * Along;
+
+        // A real occluder stands off the receiver's plane about as far as the ray does, and the receiver's own surface does not.
+        const float SceneHeight = dot(SceneP - ViewPos, N);
+        if (Delta < Limit && SceneHeight > 0.5 * (Along * NdotL + PixelSize))
+        {
+            const float Fade = 1.0 - smoothstep(kContactFadeStart, 1.0, Along / Reach);
+            const float Hit  = saturate(2.0 * (1.0 - Delta / Limit)) * Fade;
+            Occlusion = max(Occlusion, bWide ? float2(0.0, Hit) : float2(Hit, 0.0));
+            if (Delta * 2.0 <= Limit)
             {
-                // Faded from where the ray met the surface between the two steps, so the fade is continuous rather than stepped.
-                const float Crossing = PrevDelta <= 0.0 ? saturate(Delta / max(Delta - PrevDelta, 1e-6)) : 0.0;
-                const float Along    = saturate((float(i) + 0.5 + Jitter - Crossing) / float(Steps));
-
-                // Hits fade toward the thickness edge and along the ray, so neither limit cuts a hard line.
-                Occlusion = max(Occlusion, saturate(2.0 * (1.0 - Delta / Thickness)) * (1.0 - Along));
-                if (Delta * 2.0 <= Thickness)
-                {
-                    break;   // a full-strength hit, and later steps only fade weaker
-                }
+                break;   // a full-strength hit, and later steps only fade weaker
             }
-            PrevDelta = Delta;
         }
-        else
-        {
-            PrevDelta = -Reach;
-        }
-
-        RayPos += Step;
-        Clip   += ClipStep;
     }
 
     return 1.0 - Occlusion;
@@ -315,6 +376,21 @@ int ShadowKernelSizeForTaps(int Taps)
     return Taps >= 16 ? 7 : (Taps >= 8 ? 5 : 3);
 }
 
+// The 2x2 page table is read through selects, since a runtime index would keep it in local memory for every tap.
+uint2 PickShadowPageOrigin(uint2 Origins[4], int2 Slot)
+{
+    return Slot.y != 0 ? (Slot.x != 0 ? Origins[3] : Origins[2]) : (Slot.x != 0 ? Origins[1] : Origins[0]);
+}
+
+bool PickShadowPageValid(bool bValid[4], int2 Slot)
+{
+    return Slot.y != 0 ? (Slot.x != 0 ? bValid[3] : bValid[2]) : (Slot.x != 0 ? bValid[1] : bValid[0]);
+}
+
+static const int kVirtualShadowMaxRadius = 1;
+// Taps per axis at the widest radius, the kernel's bilinear footprint being two wider than the radius.
+static const int kVirtualShadowMaxTaps = 2 * kVirtualShadowMaxRadius + 2;
+
 // A bilinear box filter 2R+1 texels wide in one level, false when the page under the kernel's center is not resident.
 bool SampleVirtualShadowPCF(uint Level, float3 WorldPos, float3 Normal, float3 ToLight, out float Shadow)
 {
@@ -337,7 +413,7 @@ bool SampleVirtualShadowPCF(uint Level, float3 WorldPos, float3 Normal, float3 T
     const float  RefDepth = Depth - BiasTexel - dot(abs(Slope), float2(1.0, 1.0));
 
     // A virtual texel is already about a pixel, so one texel either side softens the edge enough.
-    const int    Radius = clamp(int(LightData().SunShadow.FilterRadiusTexels + 0.5), 0, 1);
+    const int    Radius = clamp(int(LightData().SunShadow.FilterRadiusTexels + 0.5), 0, kVirtualShadowMaxRadius);
     const int2   Base   = int2(floor(Texel - 0.5));
     const float2 Frac   = Texel - 0.5 - float2(Base);
 
@@ -345,35 +421,46 @@ bool SampleVirtualShadowPCF(uint Level, float3 WorldPos, float3 Normal, float3 T
     const int2 PageLo = (Base - Radius) >> int(VSM_PAGE_SHIFT);
     uint2 Origins[4];
     bool  bValid[4];
-    [unroll]
+    [ForceUnroll]
     for (uint p = 0u; p < 4u; ++p)
     {
         bValid[p] = FindVirtualShadowPage(Level, Lv, PageLo + int2(p & 1u, p >> 1u), Origins[p]);
     }
     const int2 CenterPage = int2(Texel) >> int(VSM_PAGE_SHIFT);
-    const int2 CenterSlot = CenterPage - PageLo;
-    if (!bValid[CenterSlot.y * 2 + CenterSlot.x])
+    if (!PickShadowPageValid(bValid, CenterPage - PageLo))
     {
         return false;
     }
 
     float Sum    = 0.0;
     float Weight = 0.0;
-    for (int j = -Radius; j <= Radius + 1; ++j)
+    // Unrolled to the widest kernel, so every tap's depth fetch is in flight before the first compare.
+    [ForceUnroll]
+    for (int Row = 0; Row < kVirtualShadowMaxTaps; ++Row)
     {
-        const float WY = j == -Radius ? 1.0 - Frac.y : (j == Radius + 1 ? Frac.y : 1.0);
-        for (int i = -Radius; i <= Radius + 1; ++i)
+        const int j = Row - Radius;
+        if (j > Radius + 1)
         {
-            const float WX = i == -Radius ? 1.0 - Frac.x : (i == Radius + 1 ? Frac.x : 1.0);
-            const int2  T    = Base + int2(i, j);
-            const int2  Slot = (T >> int(VSM_PAGE_SHIFT)) - PageLo;
-            const uint  S    = uint(Slot.y * 2 + Slot.x);
-            // A tap in a page no pixel asked for has no depth, and counting it lit drew a bright line along the page edge inside shadows.
-            if (!bValid[S])
+            continue;
+        }
+        const float WY = j == -Radius ? 1.0 - Frac.y : (j == Radius + 1 ? Frac.y : 1.0);
+        [ForceUnroll]
+        for (int Col = 0; Col < kVirtualShadowMaxTaps; ++Col)
+        {
+            const int i = Col - Radius;
+            if (i > Radius + 1)
             {
                 continue;
             }
-            const float Occluder = LoadVirtualShadowDepth(Origins[S] + (uint2(T) & (VSM_PAGE_SIZE - 1u)));
+            const float WX = i == -Radius ? 1.0 - Frac.x : (i == Radius + 1 ? Frac.x : 1.0);
+            const int2  T    = Base + int2(i, j);
+            const int2  Slot = (T >> int(VSM_PAGE_SHIFT)) - PageLo;
+            // A tap in a page no pixel asked for has no depth, and counting it lit drew a bright line along the page edge inside shadows.
+            if (!PickShadowPageValid(bValid, Slot))
+            {
+                continue;
+            }
+            const float Occluder = LoadVirtualShadowDepth(PickShadowPageOrigin(Origins, Slot) + (uint2(T) & (VSM_PAGE_SIZE - 1u)));
             const float Lit      = Occluder >= RefDepth + dot(Slope, float2(T) + 0.5 - Texel) ? 1.0 : 0.0;
             Sum    += WX * WY * Lit;
             Weight += WX * WY;

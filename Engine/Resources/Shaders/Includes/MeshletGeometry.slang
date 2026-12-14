@@ -166,18 +166,10 @@ FMeshletRef ResolveMeshletForWorkgroup(uint DrawIndex, uint GroupIndex, out uint
 }
 
 
-// 0 static-only, 1 skinned-only, 2 per-instance branch for mixed batches and unspecialized passes.
-[vk::constant_id(5)] const uint SPEC_SKINNED = 2;
-
 // bWholeVertex is a constant at every call site, so the unused static loader compiles out.
 FVertexData LoadMeshletVertexData(FMeshletRef Ref, uint LocalVertIdx, bool bWholeVertex = false)
 {
-    bool bSkinned;
-    if      (SPEC_SKINNED == 0u) { bSkinned = false; }
-    else if (SPEC_SKINNED == 1u) { bSkinned = true;  }
-    else                         { bSkinned = Ref.InstHasFlag(EInstanceFlags::Skinned); }
-
-    if (bSkinned)
+    if (UsesSkinnedVertices(Ref.InstHasFlag(EInstanceFlags::Skinned)))
     {
         // Entities past the pre-skin budget blend per pass instead of once.
         if (Ref.SkinnedVertexBase == kNoPreSkinBase)
@@ -454,6 +446,9 @@ struct FMaskedVertexOutput
 #ifdef MASKED_IO_VIEW_POS
     float3 FragPos                     : FRAG_POS;
 #endif
+#ifdef MASKED_IO_WORLD_POS
+    float3 WorldPos                    : WORLD_POS;
+#endif
 #ifdef MASKED_IO_WORLD_NO_WPO
     float3 WorldPosNoWPO               : WORLD_POS_NO_WPO;
 #endif
@@ -524,6 +519,9 @@ FMaskedVertexOutput MakeMaskedVertexOutput(FMeshletRef Ref, FMeshletWorldVertex 
 #endif
 #ifdef MASKED_IO_VIEW_POS
     O.FragPos       = ViewPos.xyz;
+#endif
+#ifdef MASKED_IO_WORLD_POS
+    O.WorldPos      = FinalWorldPos;
 #endif
 #ifdef MASKED_IO_WORLD_NO_WPO
     O.WorldPosNoWPO = W.WorldPos;
@@ -606,10 +604,22 @@ uint MaskedInstanceFlags(FMaskedVertexOutput Input)
 // Camera-pass view position. Without the interpolant it is unprojected from the fragment, which is the same point.
 float3 MaskedCameraViewPosition(FMaskedVertexOutput Input)
 {
-#ifdef MASKED_IO_VIEW_POS
+#if defined(MASKED_IO_VIEW_POS)
     return Input.FragPos.xyz;
+#elif defined(MASKED_IO_WORLD_POS)
+    return WorldToView(Input.WorldPos);
 #else
     return ReconstructViewPos(Input.Position.xy / float2(GetScreenSize()), Input.Position.z, GetInverseCameraProjection());
+#endif
+}
+
+// Camera-pass world position, interpolated where it can be since unprojecting the fragment loads two camera matrices per pixel.
+float3 MaskedCameraWorldPosition(FMaskedVertexOutput Input)
+{
+#ifdef MASKED_IO_WORLD_POS
+    return Input.WorldPos;
+#else
+    return mul(GetInverseCameraView(), float4(MaskedCameraViewPosition(Input), 1.0)).xyz;
 #endif
 }
 

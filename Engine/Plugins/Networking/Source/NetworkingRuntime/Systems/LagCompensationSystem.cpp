@@ -19,7 +19,7 @@ namespace Lumina
     {
         // Only a host judges shots, and a world with no hitboxes has nothing to remember.
         const CWorld* World = GetOwningWorld();
-        return World != nullptr && World->IsNetServer() && !Hitboxes.View().IsEmpty();
+        return World != nullptr && World->IsNetServer() && !Hitboxes.IsEmpty();
     }
 
     void CLagCompensationSystem::OnUpdate(const SSystemContext& Context)
@@ -58,7 +58,7 @@ namespace Lumina
         Record.FinishRecord();
     }
 
-    double CLagCompensationLibrary::GetViewTime(CWorld* World, ECS::FEntity Target)
+    double LagCompensation::GetViewTime(CWorld* World, ECS::FEntity Target)
     {
         if (World == nullptr)
         {
@@ -83,13 +83,13 @@ namespace Lumina
         return Clock->ServerPlaybackTime - Delay;
     }
 
-    SLagCompensatedHit CLagCompensationLibrary::Raycast(CWorld* World, double ViewTime, FVector3 Origin, FVector3 Direction, float MaxDistance, float Thickness, ECS::FEntity Ignore)
+    SLagCompensatedHit LagCompensation::Raycast(CWorld* World, double ViewTime, FVector3 Origin, FVector3 Direction, float MaxDistance, float Thickness, ECS::FEntity Ignore)
     {
         const FLagCompensationHistory* History = World != nullptr ? World->GetEntityRegistry().Ctx().Find<FLagCompensationHistory>() : nullptr;
         return History != nullptr ? LagCompensation::Raycast(*History, ViewTime, Origin, Direction, MaxDistance, Thickness, Ignore) : SLagCompensatedHit();
     }
 
-    TVector<ECS::FEntity> CLagCompensationLibrary::OverlapSphere(CWorld* World, double ViewTime, FVector3 Center, float Radius)
+    TVector<ECS::FEntity> LagCompensation::OverlapSphere(CWorld* World, double ViewTime, FVector3 Center, float Radius)
     {
         TVector<ECS::FEntity> Out;
         if (const FLagCompensationHistory* History = World != nullptr ? World->GetEntityRegistry().Ctx().Find<FLagCompensationHistory>() : nullptr)

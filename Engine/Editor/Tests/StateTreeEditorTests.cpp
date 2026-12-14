@@ -43,9 +43,9 @@ namespace LuminaStateTreeEditorTests
         RegisterPendingTypes();
         if (PackagePath != nullptr)
         {
-            return NewObject<CStateTree>(CPackage::CreatePackage(PackagePath), "Tree");
+            return NewObjectUnowned<CStateTree>(CPackage::CreatePackage(PackagePath), "Tree");
         }
-        return NewObject<CStateTree>(nullptr, NAME_None, FGuid::New(), OF_Transient);
+        return NewObjectUnowned<CStateTree>(nullptr, NAME_None, FGuid::New(), OF_Transient);
     }
 
     int32 IndexOf(const CStateTree& Tree, const char* Name)
@@ -170,11 +170,11 @@ namespace LuminaStateTreeEditorTests
         EXPECT_TRUE(HasSource(Sources, "Eval.GetDoubledCounter"));
         EXPECT_TRUE(HasSource(Sources, "First.Output"));
         EXPECT_TRUE(HasSource(Sources, "Outer.Output"));
-        EXPECT_TRUE(HasSource(Sources, "CStateTreeTestLibrary.AddInts()"));
+        EXPECT_TRUE(HasSource(Sources, "Lumina::StateTreeTest::AddInts()"));
         EXPECT_FALSE(HasSource(Sources, "Context.DeltaTime"));
         EXPECT_FALSE(HasSource(Sources, "First.DeltaTime"));
         EXPECT_FALSE(HasSource(Sources, "Second.Output"));
-        EXPECT_FALSE(HasSource(Sources, "CStateTreeTestLibrary.ReturnsNothing()"));
+        EXPECT_FALSE(HasSource(Sources, "Lumina::StateTreeTest::ReturnsNothing()"));
 
         TVector<FStateTreeBindingSource> EnterSources;
         StateTreeEditing::GatherBindingSources(*Tree, { 1, EStateTreeSlot::EnterCondition, Constants::kIndexNone, 0 }, Input, true, EnterSources);
@@ -184,7 +184,7 @@ namespace LuminaStateTreeEditorTests
         // Every offered source here binds, the function through arguments the argument picker offers.
         for (const FStateTreeBindingSource& Source : Sources)
         {
-            if (Source.Path.Source == EStateTreeBindingSource::Function && Source.Path.SourceNode != FName("CStateTreeTestLibrary"))
+            if (Source.Path.Source == EStateTreeBindingSource::Function && Source.Path.SourceNode != FName("Lumina::StateTreeTest"))
             {
                 continue;
             }

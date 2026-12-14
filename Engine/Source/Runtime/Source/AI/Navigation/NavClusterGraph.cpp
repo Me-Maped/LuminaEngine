@@ -143,7 +143,7 @@ namespace Lumina
         }
         if (Labels.Size[A] < Labels.Size[B])
         {
-            ElementOps::SwapElements(A, B);
+            Memory::Swap(A, B);
         }
         Labels.Parent[B] = A;
         Labels.Size[A] += Labels.Size[B];

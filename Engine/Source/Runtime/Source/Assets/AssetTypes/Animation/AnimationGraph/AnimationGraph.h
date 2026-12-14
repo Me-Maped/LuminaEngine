@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "Core/Object/Object.h"
+#include "Assets/Asset.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Core/Object/InstancedStruct.h"
 #include "Animation/AnimGraphPlan.h"
@@ -96,7 +96,7 @@ namespace Lumina
         const uint8* Base = Binding.Input == kAnimInstanceInput ? InstanceBase : InputBases[Binding.Input];
         if (Base != nullptr && Binding.HopOffset != kAnimNoHop)
         {
-            Base = reinterpret_cast<const uint8*>(*reinterpret_cast<CObject* const*>(Base + Binding.HopOffset));
+            Base = reinterpret_cast<const uint8*>(reinterpret_cast<const TStrongObjectPtr<CObject>*>(Base + Binding.HopOffset)->Get());
         }
         return Base;
     }
@@ -145,10 +145,9 @@ namespace Lumina
         }
     }
 
-    // TStrongObjectPtr<T> holds exactly one T*, so an object property reads as a plain pointer at its offset.
     FORCEINLINE CObject* ReadAnimParamObject(const uint8* Base, const FAnimGraphParamBinding& Binding)
     {
-        return *reinterpret_cast<CObject* const*>(Base + Binding.Offset);
+        return reinterpret_cast<const TStrongObjectPtr<CObject>*>(Base + Binding.Offset)->Get();
     }
 
     // A named value the editor or a script tweaks at runtime to drive blend weights, playback speeds, etc.
@@ -436,7 +435,7 @@ namespace Lumina
 
     // Runtime anim-graph asset holding the bytecode the editor compiles from a CAnimationGraphNodeGraph.
     REFLECT()
-    class RUNTIME_API CAnimationGraph : public CObject
+    class RUNTIME_API CAnimationGraph : public CAsset
     {
         GENERATED_BODY()
 
@@ -445,7 +444,6 @@ namespace Lumina
     public:
 
         void Serialize(FArchive& Ar) override;
-        bool IsAsset() const override { return true; }
 
         int32 FindParameterIndex(const FName& Name) const;
 
@@ -560,6 +558,7 @@ namespace Lumina
         // Per-instance smoothing records the Inertialization and Dead Blending nodes address.
         uint16 NumInertializerNodes = 0;
         uint16 NumDeadBlendNodes = 0;
+        uint16 NumSpringChainNodes = 0;
 
         // Montage slot names indexed by the slot index of EvalSlot opcodes.
         TVector<FName> SlotNames;

@@ -234,7 +234,7 @@ namespace Lumina
             return IO;
         }
 
-        // The camera lane rebuilds view position from the fragment, so only the shadow lane ever carries it.
+        // The camera lane carries world position and derives view position from it, so only the shadow lane carries view position.
         void AddMaskedInterpolantDefines(const FMaskedInterpolants& IO, bool bShadowLane, TVector<FString>& Out)
         {
             if (IO.bFull)
@@ -253,6 +253,7 @@ namespace Lumina
             if (IO.bNormal)                 { Out.Emplace("MASKED_IO_NORMAL"); }
             if (IO.bTangent)                { Out.Emplace("MASKED_IO_TANGENT"); }
             if (IO.bViewPos && bShadowLane) { Out.Emplace("MASKED_IO_VIEW_POS"); }
+            if (!bShadowLane)               { Out.Emplace("MASKED_IO_WORLD_POS"); }
             if (IO.bWorldNoWPO)             { Out.Emplace("MASKED_IO_WORLD_NO_WPO"); }
             if (IO.bInstance)               { Out.Emplace("MASKED_IO_INSTANCE"); }
         }
@@ -769,7 +770,7 @@ namespace Lumina
         return Graph;
     }
 
-    void QueueMaterialFunctionRecompiles(const FGuid& FunctionGUID)
+    void QueueDependentMaterialRecompiles(const FGuid& ChangedAssetGUID)
     {
         FRenderManager* Renderer = TryRender();
         if (Renderer == nullptr)
@@ -783,8 +784,9 @@ namespace Lumina
 
         TVector<FGuid> Functions;
         THashSet<FGuid> SeenFunctions;
-        Functions.Add(FunctionGUID);
-        SeenFunctions.Add(FunctionGUID);
+        // Seeded with the changed asset, so functions that reference it are walked like a changed function's callers.
+        Functions.Add(ChangedAssetGUID);
+        SeenFunctions.Add(ChangedAssetGUID);
 
         for (int32 Index = 0; Index < Functions.Num(); ++Index)
         {
@@ -799,7 +801,7 @@ namespace Lumina
                 }
                 else if (Referencer->AssetClass == MaterialClass)
                 {
-                    Renderer->GetMaterialCompileQueue().QueueFunctionRecompile(Referencer->AssetGUID);
+                    Renderer->GetMaterialCompileQueue().QueueDependencyRecompile(Referencer->AssetGUID);
                 }
             }
         }

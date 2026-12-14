@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Object/Object.h"
+#include "Assets/Asset.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Core/Math/AABB.h"
 #include "Containers/String.h"
@@ -111,13 +111,12 @@ namespace Lumina
 
     // Pre-fractured asset of baked pieces, pure data with piece meshes built on demand.
     REFLECT()
-    class RUNTIME_API CGeometryCollection : public CObject
+    class RUNTIME_API CGeometryCollection : public CAsset
     {
         GENERATED_BODY()
 
     public:
 
-        bool IsAsset() const override { return true; }
         void Serialize(FArchive& Ar) override;
 
         // Builds the shared piece meshes at load, so the first fracture does not hitch.
@@ -143,7 +142,7 @@ namespace Lumina
 
         void InvalidatePieceMeshes() { PieceMeshes.Reset(); }
 
-        static CGeometryCollection* GenerateFromMesh(CStaticMesh* Source, const FFractureSettings& Settings, CObject* Outer = nullptr);
+        static TStrongObjectPtr<CGeometryCollection> GenerateFromMesh(CStaticMesh* Source, const FFractureSettings& Settings, CObject* Outer = nullptr);
 
         PROPERTY(Editable, Category = "Fracture")
         TStrongObjectPtr<CStaticMesh> SourceMesh;
@@ -201,6 +200,6 @@ namespace Lumina
         RUNTIME_API void ComputeHullPlanes(const TVector<FVector3>& Positions, const TVector<FUIntVector3>& Triangles, float Tol, TVector<FVector4>& OutPlanes);
 
         // A transient mesh for one piece, recentered on its center of mass and carrying its convex collision.
-        RUNTIME_API CStaticMesh* BuildPieceMesh(const FFracturePiece& Piece, const TVector<TStrongObjectPtr<CMaterialInterface>>& Materials, const char* DebugName);
+        RUNTIME_API TStrongObjectPtr<CStaticMesh> BuildPieceMesh(const FFracturePiece& Piece, const TVector<TStrongObjectPtr<CMaterialInterface>>& Materials, const char* DebugName);
     }
 }

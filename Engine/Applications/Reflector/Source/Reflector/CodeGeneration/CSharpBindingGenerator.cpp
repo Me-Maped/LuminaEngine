@@ -1853,16 +1853,14 @@ namespace Lumina::Reflection
             const std::string RetCS = CSharpSignature(FB, SigParams, CallArgs);
 
             EmitDocSummary(Writer, Fn.Metadata());
-            if (bSuppressGCTransition)
+            // A TStrongObjectPtr return crosses holding its reference, which the wrapper has to take over.
+            bool bHandsOverReturn = !FB.bVoid && FB.Ret.Kind == EBind::Object && FB.Ret.bObjectPtrValue;
+            for (const FArg& Arg : FB.Args)
             {
-                Writer.Linef("[global::LuminaSharp.NativeCall(Module = \"%s\", EntryPoint = \"%s\", SuppressGCTransition = true)]",
-                    Module.c_str(), CallThunk.c_str());
+                bHandsOverReturn |= Arg.bVectorOut && !Arg.VectorElemBufferCpp.empty();
             }
-            else
-            {
-                Writer.Linef("[global::LuminaSharp.NativeCall(Module = \"%s\", EntryPoint = \"%s\")]",
-                    Module.c_str(), CallThunk.c_str());
-            }
+            Writer.Linef("[global::LuminaSharp.NativeCall(Module = \"%s\", EntryPoint = \"%s\"%s%s)]", Module.c_str(), CallThunk.c_str(),
+                bSuppressGCTransition ? ", SuppressGCTransition = true" : "", bHandsOverReturn ? ", HandsOverReturn = true" : "");
             // A getter that takes nothing reads as a property, so World.Physics stands for World.GetPhysics().
             const std::string Property = ScriptPropertyName(Fn, FB, SigParams);
             const bool bProperty = !Property.empty();
@@ -1991,7 +1989,7 @@ namespace Lumina::Reflection
                     case EBind::Object:
                         RetCpp = "void*";
                         Body = FB.Ret.bObjectPtrValue
-                            ? ("return (void*)(" + CallExpr + ").Get();")
+                            ? ("return (void*)(" + CallExpr + ").Detach();")
                             : ("return (void*)(" + CallExpr + ");");
                         break;
                     case EBind::ClassRef:
@@ -2012,21 +2010,19 @@ namespace Lumina::Reflection
             if (!VectorOutElem.empty())
             {
                 const bool bObjectElem = !VectorOutBuffer.empty();
-                const std::string Read = bObjectElem ? "__vec[__i].Get()" : "__vec[__i]";
                 RetCpp = "int";
                 const std::string BufferElem = bObjectElem ? VectorOutBuffer : VectorOutElem;
-                const std::string Stash = bObjectElem
-                    ? ("Lumina::TVector<" + BufferElem + "> __o; __o.SetNum(__n); "
-                       + "for (int __i = 0; __i < __n; ++__i) { __o[__i] = " + Read + "; } "
-                       + "Lumina::Scripting::StashCallOverflow(Buffer, __o.GetData(), (size_t)__n * sizeof(" + BufferElem + "));")
-                    : ("Lumina::Scripting::StashCallOverflow(Buffer, __vec.GetData(), (size_t)__n * sizeof(" + BufferElem + "));");
+                // Each object crosses holding its reference, in the caller's buffer when they all fit and in the stash otherwise.
                 Body = "Lumina::TVector<" + VectorOutElem + "> __vec; " + CallExpr + "; "
                      + "const int __n = __vec.Num(); "
-                     + "if (Buffer && Capacity > 0) { const int __c = __n < Capacity ? __n : Capacity; "
                      + (bObjectElem
-                         ? "for (int __i = 0; __i < __c; ++__i) { Buffer[__i] = " + Read + "; } } "
-                         : "Lumina::Memory::Memcpy(Buffer, __vec.GetData(), (size_t)__c * sizeof(" + BufferElem + ")); } ")
-                     + "if (Buffer && __n > Capacity) { " + Stash + " } "
+                         ? "if (Buffer && __n <= Capacity) { for (int __i = 0; __i < __n; ++__i) { Buffer[__i] = __vec[__i].Detach(); } } "
+                           "else if (Buffer) { Lumina::TVector<" + BufferElem + "> __o; __o.SetNum(__n); "
+                           "for (int __i = 0; __i < __n; ++__i) { __o[__i] = __vec[__i].Detach(); } "
+                           "Lumina::Scripting::StashHandedObjects(Buffer, __o.GetData(), __n); } "
+                         : "if (Buffer && Capacity > 0) { const int __c = __n < Capacity ? __n : Capacity; "
+                           "Lumina::Memory::Memcpy(Buffer, __vec.GetData(), (size_t)__c * sizeof(" + BufferElem + ")); } "
+                           "if (Buffer && __n > Capacity) { Lumina::Scripting::StashCallOverflow(Buffer, __vec.GetData(), (size_t)__n * sizeof(" + BufferElem + ")); } ")
                      + "return __n;";
                 Params += (Params.empty() ? std::string() : std::string(", "))
                      + (bObjectElem ? VectorOutBuffer : VectorOutElem) + "* Buffer, int Capacity";
@@ -2563,22 +2559,17 @@ namespace Lumina::Reflection
             Writer.Line("}");
         }
 
-        // ---- SCRIPT_EXPORT free functions (no owning type) ----
+        // ---- Namespace functions, which have no owning type ----
 
-        // An empty target defaults to namespace Lumina and class ScriptExports.
-        void SplitTarget(const std::string& Target, std::string& OutNs, std::string& OutClass)
+        // "Lumina::Physics::Scene" becomes the static class Scene in the C# namespace Lumina.Physics, where types in Lumina::Physics land too.
+        void SplitNamespace(const std::string& Namespace, std::string& OutCSharpNamespace, std::string& OutClass)
         {
-            const std::string T = Target.empty() ? std::string("Lumina.ScriptExports") : Target;
-            const size_t Dot = T.find_last_of('.');
-            if (Dot == std::string::npos)
+            const size_t Split = Namespace.rfind("::");
+            OutCSharpNamespace = Namespace.substr(0, Split);
+            OutClass = Namespace.substr(Split + 2);
+            for (size_t At = OutCSharpNamespace.find("::"); At != std::string::npos; At = OutCSharpNamespace.find("::", At))
             {
-                OutNs.clear();
-                OutClass = T;
-            }
-            else
-            {
-                OutNs = T.substr(0, Dot);
-                OutClass = T.substr(Dot + 1);
+                OutCSharpNamespace.replace(At, 2, ".");
             }
         }
 
@@ -2913,7 +2904,7 @@ namespace Lumina::Reflection
             return true;
         }
 
-        // SCRIPT_EXPORT free functions bind to their named C# static classes, one partial block per function.
+        // A namespace function binds into a static partial class named after its namespace, one partial block per function.
         bool EmitFreeFunctions(FCodeWriter& Writer, const FHeaderView& Header)
         {
             const FReflectionModel& Model = Header.GetModel();
@@ -2928,23 +2919,16 @@ namespace Lumina::Reflection
                     continue;
                 }
 
-                std::string Ns;
-                std::string Cls;
-                SplitTarget(Fn.CSharpTarget(), Ns, Cls);
-
-                if (!Ns.empty())
-                {
-                    Writer.Linef("namespace %s", Ns.c_str());
-                    Writer.BeginBlock();
-                }
-                Writer.Linef("public static unsafe partial class %s", Cls.c_str());
+                std::string CSharpNamespace;
+                std::string Class;
+                SplitNamespace(Fn.Namespace(), CSharpNamespace, Class);
+                Writer.Linef("namespace %s", CSharpNamespace.c_str());
+                Writer.BeginBlock();
+                Writer.Linef("public static unsafe partial class %s", Class.c_str());
                 Writer.BeginBlock();
                 EmitCSharpFunction(Writer, Fn, FB, FreeThunkName(Fn), Module, FunctionHasMetadata(Fn, "SuppressGCTransition"), true);
                 Writer.EndBlock();
-                if (!Ns.empty())
-                {
-                    Writer.EndBlock();
-                }
+                Writer.EndBlock();
                 bEmittedAny = true;
             }
 
@@ -3138,10 +3122,35 @@ namespace Lumina::Reflection
             return bEmittedAny;
         }
 
+        // What the exports name themselves, since the C++ generator's part of the file includes only for its own code.
+        void EmitNativeIncludes(FCodeWriter& Writer, const FHeaderView& Header)
+        {
+            const auto Types = Header.Types();
+            const auto AnyBound = [&](bool (*Needs)(const FTypeView&))
+            {
+                return std::any_of(Types.begin(), Types.end(), [&](const FTypeView& Type) { return Type.Kind() != ETypeKind::Enum && !IsExcludedFromCSharp(Type) && Needs(Type); });
+            };
+
+            if (AnyBound([](const FTypeView& Type) { return !Type.Properties().empty(); }))
+            {
+                Writer.Line("#include \"Containers/ContainerOps.h\"");
+            }
+            if (!Header.FreeFunctions().empty() || AnyBound([](const FTypeView& Type) { return !Type.Functions().empty(); }))
+            {
+                Writer.Line("#include \"Scripting/ScriptReturn.h\"");
+            }
+            if (AnyBound([](const FTypeView& Type) { return Type.Kind() == ETypeKind::Class && Type.HasMetadata("Scriptable"); }))
+            {
+                Writer.Line("#include \"Scripting/DotNet/DotNetHost.h\"");
+                Writer.Line("#include \"Scripting/ScriptableObject.h\"");
+            }
+        }
+
         // Appended to the header's .generated.cpp after the C++ generator's part.
         void WriteNativeContent(FCodeWriter& Writer, const FHeaderView& Header)
         {
             const FReflectionModel& Model = Header.GetModel();
+            EmitNativeIncludes(Writer, Header);
 
             // The thunks return blittable UDTs by C linkage, mirroring C# structs, so C4190 is expected.
             Writer.Line("#if defined(_MSC_VER)");
@@ -3224,24 +3233,21 @@ namespace Lumina::Reflection
             bool        bRoutable;
         };
         std::vector<FJob> Jobs;
+        // Namespace functions travel with the module's types, so a converted library stays in the assembly its callers already reference.
         for (const FHeaderView Header : Headers)
         {
-            if (!Header.Types().empty())
+            if (Header.Types().empty() && Header.FreeFunctions().empty())
             {
-                if (!bRouteTypes)
-                {
-                    Expected.insert(Header.FileName() + ".generated.cs");
-                }
-                // Routing may have changed under an unchanged header, and the old copy is swept either way, so it is re-emitted.
-                if (Header.IsDirty() || bStaleBindings || !std::filesystem::exists(GeneratedFiles::CSharpPath(Header, bRouteTypes).c_str()))
-                {
-                    Jobs.push_back({ Header, bRouteTypes });
-                }
+                continue;
             }
-            else if (!Header.FreeFunctions().empty() && Header.IsDirty())
+            if (!bRouteTypes)
             {
-                // A free-function-only header routes to the plugin or game that declares it.
-                Jobs.push_back({ Header, true });
+                Expected.insert(Header.FileName() + ".generated.cs");
+            }
+            // Routing may have changed under an unchanged header, and the old copy is swept either way, so it is re-emitted.
+            if (Header.IsDirty() || bStaleBindings || !std::filesystem::exists(GeneratedFiles::CSharpPath(Header, bRouteTypes).c_str()))
+            {
+                Jobs.push_back({ Header, bRouteTypes });
             }
         }
 
@@ -3283,13 +3289,9 @@ namespace Lumina::Reflection
             const bool bRouteTypes = GeneratedFiles::RoutesTypeBindings(Module);
             for (const FHeaderView Header : Module.Headers())
             {
-                if (!Header.Types().empty() && bRouteTypes)
+                if (bRouteTypes && (!Header.Types().empty() || !Header.FreeFunctions().empty()))
                 {
                     Routed[Module.CSharpBindingsDir()].insert(GeneratedFiles::LayoutStampFileName(Module));
-                    Routed[Module.CSharpBindingsDir()].insert(Header.FileName() + ".generated.cs");
-                }
-                else if (Header.Types().empty() && !Header.FreeFunctions().empty())
-                {
                     Routed[Module.CSharpBindingsDir()].insert(Header.FileName() + ".generated.cs");
                 }
             }

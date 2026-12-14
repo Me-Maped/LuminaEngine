@@ -49,9 +49,14 @@ namespace Lumina::ImGuiX
     RUNTIME_API void TextTooltip_Internal(FStringView String);
     RUNTIME_API void TextColoredUnformatted(const ImVec4& Color, const FFixedString& String);
 
+    // Formatting waits for the hover, since most of these sit on items nobody is pointing at.
     template<typename... TArgs>
     void TextTooltip(Fmt::TFormatString<std::decay_t<TArgs>...> Fmt, TArgs&&... Args)
     {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+        {
+            return;
+        }
         FFixedString Buffer;
         AppendFormat(Buffer, Fmt, std::forward<TArgs>(Args)...);
         TextTooltip_Internal(Buffer);
@@ -71,6 +76,10 @@ namespace Lumina::ImGuiX
     template<typename... TArgs>
     void WrappedTooltip(Fmt::TFormatString<std::decay_t<TArgs>...> Fmt, TArgs&&... Args)
     {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+        {
+            return;
+        }
         FFixedString Buffer;
         AppendFormat(Buffer, Fmt, std::forward<TArgs>(Args)...);
         WrappedTooltip_Internal(Buffer);
@@ -296,7 +305,7 @@ namespace Lumina::ImGuiX
     RUNTIME_API void EndTextureDisplay(ImDrawList* DrawList);
 
     // ImGui::Image of a texture asset, wrapped in BeginTextureDisplay.
-    RUNTIME_API void TextureImage(const CTexture* Texture, const ImVec2& Size);
+    RUNTIME_API void TextureImage(const CTexture* Texture, const ImVec2& Size, const ImVec2& UV0 = ImVec2(0.0f, 0.0f), const ImVec2& UV1 = ImVec2(1.0f, 1.0f));
 
     // Draws the following images as a scene's display image, opaque, so the HDR highlight gain in its alpha reaches the window.
     RUNTIME_API void BeginSceneDisplay(ImDrawList* DrawList);

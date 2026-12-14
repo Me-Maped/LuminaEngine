@@ -6,16 +6,29 @@
 #include "Core/Object/ObjectCore.h"
 #include "Core/Object/PropertyFlags.h"
 #include "Core/Reflection/Type/PropertyRegistry.h"
-#include "Scripting/DotNet/LayoutRegistry.h"
+#include "Scripting/DotNet/DotNetHost.h"
+#include "Scripting/DotNet/ScriptUnits.h"
 
 namespace Lumina
 {
-    int32 CScriptInteropLibrary::GetMirrorSize(const FString& Key)
+    FString ScriptInterop::GetScriptUnitDirectory(const FString& Unit)
     {
-        return DotNet::GetLayoutSize(*Key, Key.Len());
+        for (const DotNet::FScriptUnit& Candidate : DotNet::BuildScriptUnits())
+        {
+            if (Candidate.Name == Unit)
+            {
+                return Candidate.DiskDir;
+            }
+        }
+        return FString();
     }
 
-    int32 CScriptInteropLibrary::GetPropertyTypeValue(const FString& Name)
+    void ScriptInterop::NotifyScriptSourceChanged(const FString& Path)
+    {
+        DotNet::NotifyScriptSourceChanged(Path);
+    }
+
+    int32 ScriptInterop::GetPropertyTypeValue(const FString& Name)
     {
         const FStringView Wanted(*Name, Name.Len());
         for (int32 Index = 0; Index < (int32)EPropertyTypeFlags::Count; ++Index)
@@ -28,12 +41,12 @@ namespace Lumina
         return -1;
     }
 
-    int32 CScriptInteropLibrary::GetPropertyTypeCount()
+    int32 ScriptInterop::GetPropertyTypeCount()
     {
         return (int32)EPropertyTypeFlags::Count;
     }
 
-    int32 CScriptInteropLibrary::GetPropertyFlagValue(const FString& Name)
+    int32 ScriptInterop::GetPropertyFlagValue(const FString& Name)
     {
         const FStringView Wanted(*Name, Name.Len());
         for (size_t Index = 0; Index < std::size(PropertyFlagNames); ++Index)
@@ -46,7 +59,7 @@ namespace Lumina
         return -1;
     }
 
-    int64 CScriptInteropLibrary::GetValueLayout(int32 Kind, const FString& StructName)
+    int64 ScriptInterop::GetValueLayout(int32 Kind, const FString& StructName)
     {
         uint32 Size = 0;
         uint32 Alignment = 0;
@@ -68,7 +81,7 @@ namespace Lumina
         return (int64)Size | ((int64)Alignment << 32);
     }
 
-    uint64 CScriptInteropLibrary::GetModuleLayoutHash(const FString& Module)
+    uint64 ScriptInterop::GetModuleLayoutHash(const FString& Module)
     {
         return FindModuleLayoutHash(FStringView(*Module, Module.Len()));
     }

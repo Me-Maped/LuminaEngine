@@ -149,7 +149,8 @@ float3 ThinningScale(float Keep, float3 Pivot)
     {
         return 1.0;
     }
-    const float Fade  = ThinningFade(Keep, PositionHash(Pivot));
+    // Hashed in world space, so an instance keeps its answer when the render origin moves.
+    const float Fade  = ThinningFade(Keep, PositionHash(RenderToWorld(Pivot)));
     const float Widen = rsqrt(Keep);
     return float3(Widen, 1.0, Widen) * Fade;
 }
@@ -163,7 +164,7 @@ static const uint kProxyTransitionSeed = 0x9e3779b9u;
 // Whether the camera sees an instance as its proxy, each instance crossing at its own size inside the band so no row of them swaps together.
 bool IsProxySized(float3 Center, float Radius, float3 Position, float TransitionPixels)
 {
-    const float Dither    = 2.0 * PositionHash(Position, kProxyTransitionSeed) - 1.0;
+    const float Dither    = 2.0 * PositionHash(RenderToWorld(Position), kProxyTransitionSeed) - 1.0;
     const float Threshold = TransitionPixels * (1.0 + kProxyTransitionBand * Dither);
     return ProjectedDiameterPixels(Center, Radius) < Threshold;
 }
@@ -172,7 +173,7 @@ bool IsProxySized(float3 Center, float Radius, float3 Position, float Transition
 static const float kClusterReachSlack = 1.25;
 
 // The slots of a cluster surface that can hold part of this view's cut, x the first and y the last.
-uint2 SelectClusterSlotRange(FSurfaceDesc Desc, FCullView View, float4 SphereBounds, float MaxScale)
+uint2 SelectClusterSlotRange(FSurfaceDesc* Desc, FCullView View, float4 SphereBounds, float MaxScale)
 {
     const uint NumSlots = min(Desc.NumLODs, (uint)MESHLET_MAX_LODS);
     if (NumSlots <= 1u || View.LODErrorScale <= 0.0)
@@ -271,7 +272,7 @@ bool IsMeshletRunCulled(FMeshletHeader* Header, uint Run, FCullView View, float4
     return Lod.ParentError * ErrorScale <= NearReach;
 }
 
-uint2 SelectViewMeshletRange(FSurfaceDesc Desc, FCullView View, float4 SphereBounds, float MaxScale)
+uint2 SelectViewMeshletRange(FSurfaceDesc* Desc, FCullView View, float4 SphereBounds, float MaxScale)
 {
     const uint2 Slots = SelectClusterSlotRange(Desc, View, SphereBounds, MaxScale);
     const uint  Begin = Desc.LODMeshletOffset[Slots.x];

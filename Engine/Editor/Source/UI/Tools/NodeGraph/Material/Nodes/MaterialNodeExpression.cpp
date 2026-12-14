@@ -36,7 +36,7 @@ namespace Lumina
 
         if (!bDynamic)
         {
-            ImGui::TextUnformatted(GetNodeDisplayName().GetData());
+            Super::DrawNodeTitleBar();
             return;
         }
 

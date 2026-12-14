@@ -89,7 +89,7 @@ FVisProxy LoadProxyEntry(uint Entry)
         {
             return Out;
         }
-        const FImpostorPoint Point = ImpostorPoints().GetAligned(Index);
+        const FImpostorPoint Point = RetainedToRender(ImpostorPoints().GetAligned(Index));
         if (!ImpostorTypes().Contains(Point.Type))
         {
             return Out;
@@ -110,7 +110,7 @@ FVisProxy LoadProxyEntry(uint Entry)
     }
     Out.Proxy  = RetainedProxies().GetAligned(Entry);
     Out.Static = RetainedStatic().GetAligned(Entry);
-    Out.Model  = RetainedTransforms().Get(Entry - Out.Static.TransformOffset).ToMatrix();
+    Out.Model  = RetainedToRender(RetainedTransforms().Get(Entry - Out.Static.TransformOffset)).ToMatrix();
     Out.bValid = true;
     return Out;
 }
@@ -402,7 +402,7 @@ FVisSurface ReconstructVisSurfaceNoWPO(FVisTriangle T, uint2 Texel, float2 Scree
 
     FMeshletWorldVertex W[3];
     float3 WorldPos[3];
-    [unroll]
+    [ForceUnroll]
     for (int k = 0; k < 3; ++k)
     {
         W[k]        = TransformMeshletVertex(LoadMeshletVertexData(T.Ref, T.Tri[k], true), ModelMatrix, NormalMatrixWS);
@@ -418,7 +418,7 @@ void TerrainVisWorldVertices(FTerrainVisTriangle T, out FMeshletWorldVertex W[3]
     const FTerrainRenderParams Params  = GetTerrainParams();
     const uint3                Corners = TerrainTriangleCorners(T.Tri);
     FTerrainPage Cache = (FTerrainPage)0;
-    [unroll]
+    [ForceUnroll]
     for (int k = 0; k < 3; ++k)
     {
         const FTerrainVertex V = TerrainNodeVertex(Params, T.Node, Corners[k], Cache);
@@ -435,7 +435,7 @@ void TerrainVisWorldVertices(FTerrainVisTriangle T, out FMeshletWorldVertex W[3]
 // There is no SV_IsFrontFace outside the rasterizer, so the triangle's own face, turned to its authored side, decides which side the camera sees.
 float3 OrientVisNormal(FMeshletRef Ref, float3 NormalWS, float3 WorldPosition, float3 Corners[3], float3 CornerNormals[3])
 {
-    if (!Ref.InstHasFlag(EInstanceFlags::TwoSided))
+    if (!Ref.InstHasFlag(EInstanceFlags::TwoSided) || (GetMaterialFlags(Ref.Inst.MaterialIndex) & MatFlag_AuthoredNormals) != 0u)
     {
         return NormalWS;
     }

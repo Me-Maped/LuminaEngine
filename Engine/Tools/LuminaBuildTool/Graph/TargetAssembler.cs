@@ -1,3 +1,4 @@
+using LuminaBuildTool.ProjectFiles;
 using LuminaBuildTool.Configuration;
 using LuminaBuildTool.Core;
 using LuminaBuildTool.Platform;
@@ -168,6 +169,15 @@ public sealed class TargetAssembler
             if (Override is true && !Plugin.EnabledByDefault)
             {
                 Log.Verbose("Plugin '{0}' is opt in and was turned on by name", Plugin.Name);
+            }
+
+            // Only a plugin someone named goes on to fail its build, where the error says how to install what is missing.
+            bool bNamed = Override is true || TargetRules.EnabledPlugins.Contains(Plugin.Name, StringComparer.OrdinalIgnoreCase);
+            string? Missing = bNamed ? null : Plugin.FindMissingRequiredFile();
+            if (Missing is not null)
+            {
+                Log.Warning("Skipping plugin '{0}', since {1} is missing", Plugin.Name, Missing);
+                continue;
             }
 
             if (!Plugin.SupportsPlatform(Info.Platform))
@@ -526,7 +536,10 @@ public sealed class TargetAssembler
 
                 if (Plugin is not null)
                 {
-                    Module.Rules.CSharpBindingsDirectory = Path.Combine(Plugin.RootDirectory, "Scripts", "Generated");
+                    // Every script of an EditorOnly plugin is already editor code, so only a mixed plugin needs the split.
+                    Module.Rules.CSharpBindingsDirectory = ScriptProjectGenerator.BindingsDirectory(
+                        Path.Combine(Plugin.RootDirectory, "Scripts"),
+                        Module.Rules.HostType == ModuleHostType.Editor && !Plugin.EditorOnly);
                 }
             }
 
@@ -535,7 +548,8 @@ public sealed class TargetAssembler
             {
                 if (Module.Rules.CSharpBindingsDirectory.Length == 0)
                 {
-                    Module.Rules.CSharpBindingsDirectory = Path.Combine(Directories.ProjectRoot!, "Game", "Scripts", "Generated");
+                    Module.Rules.CSharpBindingsDirectory = ScriptProjectGenerator.BindingsDirectory(
+                        Path.Combine(Directories.ProjectRoot!, "Game", "Scripts"), Module.Rules.HostType == ModuleHostType.Editor);
                 }
 
                 Module.Rules.bRouteCSharpTypeBindings = true;

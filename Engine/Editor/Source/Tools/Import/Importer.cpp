@@ -56,8 +56,7 @@ namespace Lumina
         static FOnceFlag Flag;
         CallOnce(Flag, []()
         {
-            GImporterRegistry = NewObject<CImporterRegistry>();
-            GImporterRegistry->AddToRoot();
+            GImporterRegistry = NewRootedObject<CImporterRegistry>();
         });
 
         return *GImporterRegistry;
@@ -125,7 +124,7 @@ namespace Lumina
             return nullptr;
         }
 
-        CImporter* Instance = NewObject<CImporter>(ImporterClass);
+        TStrongObjectPtr<CImporter> Instance = NewObject<CImporter>(ImporterClass);
         if (Instance == nullptr)
         {
             return nullptr;
@@ -134,11 +133,11 @@ namespace Lumina
         // Seeded from the CDO so settings the user chose last time carry into the next import.
         if (CImporter* CDO = ImporterClass->GetDefaultObject<CImporter>())
         {
-            CDO->CopyPropertiesTo(Instance);
+            CDO->CopyPropertiesTo(Instance.Get());
         }
 
         Instance->AddToRoot();
-        return Instance;
+        return Instance.Get();
     }
 
     void CImporterRegistry::DestroyImporter(CImporter* Importer)

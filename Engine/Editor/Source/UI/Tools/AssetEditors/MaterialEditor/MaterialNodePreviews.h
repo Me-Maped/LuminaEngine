@@ -58,7 +58,6 @@ namespace Lumina
     public:
 
         FViewportPixelProbe() = default;
-        ~FViewportPixelProbe();
         FViewportPixelProbe(const FViewportPixelProbe&) = delete;
         FViewportPixelProbe& operator=(const FViewportPixelProbe&) = delete;
         FViewportPixelProbe(FViewportPixelProbe&&) = delete;
@@ -72,7 +71,7 @@ namespace Lumina
 
         struct FSlot
         {
-            RHI::FGPUAllocation Readback  = {};
+            RHI::FUniqueGPUAllocation Readback = {};
             RHI::FSemaphoreH    Semaphore = {};
             uint64              Value     = 0;
             bool                bPending  = false;

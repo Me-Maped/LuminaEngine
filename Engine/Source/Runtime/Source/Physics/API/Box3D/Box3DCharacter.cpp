@@ -41,6 +41,12 @@ namespace Lumina::Physics
         // How far past a ledge's edge the floor under a step is read, enough to clear the bevel of a worn edge.
         constexpr float kLedgeProbeInset = 0.05f;
 
+        // Below this pace nothing is trying to climb, in meters per second so the gate holds at any physics rate.
+        constexpr float kMinStepSpeed = 0.1f;
+
+        // Share of the wanted travel a step must gain over the slide before it is taken.
+        constexpr float kStepGainFraction = 0.25f;
+
         // How far below a followed character that was airborne the floor can be and still count as landed.
         constexpr float kFollowLandingReach = 0.05f;
 
@@ -92,6 +98,7 @@ namespace Lumina::Physics
             b3Pos               Origin{};
             b3BodyId            IgnoreBody{};
             SCollisionProfile   Profile{};
+            float               WadeThroughMass = 0.0f;
             bool                bPermissive = true;
             bool                bCollideWithCharacters = true;
             ECS::FEntity        Entity{};
@@ -107,6 +114,16 @@ namespace Lumina::Physics
             if (!Query.bCollideWithCharacters && Box3DUtils::IsCharacterProxyUserData(b3Shape_GetUserData(ShapeId)))
             {
                 return false;
+            }
+
+            // The proxy capsule still collides with these, which is what shoves them aside.
+            if (Query.WadeThroughMass > 0.0f)
+            {
+                const b3BodyId Body = b3Shape_GetBody(ShapeId);
+                if (b3Body_GetType(Body) == b3_dynamicBody && b3Body_GetMass(Body) <= Query.WadeThroughMass)
+                {
+                    return false;
+                }
             }
 
             return Box3DUtils::ShouldProfileCollideWithShape(Query.Profile, ShapeId, Query.bPermissive);
@@ -156,6 +173,7 @@ namespace Lumina::Physics
             Query.Profile                = Character.Profile;
             Query.bPermissive            = Box3DUtils::UsesPermissiveCollisionFilter();
             Query.bCollideWithCharacters = Character.bCollideWithCharacters;
+            Query.WadeThroughMass        = Character.WadeThroughMass;
             Query.CosMaxSlope            = Character.CosMaxSlope;
             Query.Entity                 = Entity;
         }
@@ -187,6 +205,7 @@ namespace Lumina::Physics
             Character.Mass                   = Physics.Mass;
             Character.MaxCollisionIterations = (int32)Math::Max(Physics.MaxCollisionIterations, 1u);
             Character.bCollideWithCharacters = Physics.bCollideWithCharacters;
+            Character.WadeThroughMass        = Physics.WadeThroughMass;
             Character.bLODRelevanceSource    = Physics.bLODRelevanceSource;
             Character.Profile                = Physics.CollisionProfile;
             Character.Filter                 = Box3DUtils::MakeQueryFilter(Physics.CollisionProfile);
@@ -259,6 +278,20 @@ namespace Lumina::Physics
             Hit.Normal = Normal;
             Hit.bHit   = true;
             return Fraction;
+        }
+
+        // A face too steep to stand on clips the speed toward it away, after which a cast no longer reports it as a block.
+        bool IsHeldBack(const FMoverPlanes& Gathered, const b3Vec3& Direction, float CosMaxSlope)
+        {
+            for (int32 i = 0; i < Gathered.WorldCount; ++i)
+            {
+                const b3Vec3 Normal = Gathered.Planes[i].plane.normal;
+                if (Normal.y < CosMaxSlope && b3Dot(Normal, Direction) < 0.0f)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         int32 FindWalkablePlane(const FMoverPlanes& Gathered, float CosMaxSlope)
@@ -1654,12 +1687,21 @@ namespace Lumina::Physics
         int32 GroundPlane = FindWalkablePlane(Gathered, Character.CosMaxSlope);
 
         // Stair handling lifts by the step height, retries the blocked move, then settles back down.
-        const float WantedHorizontal = b3Length(b3Vec3{ Desired.x, 0.0f, Desired.z });
+        b3Vec3 Forward{ Desired.x, 0.0f, Desired.z };
+        const b3Vec3 Commanded = b3MulSV(FixedDt, b3Vec3{ TargetVelocity.x, 0.0f, TargetVelocity.z });
+
+        // A riser clips the speed built against it every step, so a blocked walker steps at its commanded pace or a slow one never climbs.
+        if (b3Dot(Commanded, Forward) >= 0.0f && b3LengthSquared(Commanded) > b3LengthSquared(Forward))
+        {
+            Forward = Commanded;
+        }
+        const float WantedHorizontal = b3Length(Forward);
         const b3Vec3 Achieved = b3Sub(Position, StartPosition);
         const float AchievedHorizontal = b3Length(b3Vec3{ Achieved.x, 0.0f, Achieved.z });
 
-        if (bWasGrounded && TravelFraction < 1.0f && Character.StepHeight > 0.0f && WantedHorizontal > kMoveTolerance
-            && AchievedHorizontal < WantedHorizontal * 0.9f)
+        if (bWasGrounded && Character.StepHeight > 0.0f && WantedHorizontal > kMinStepSpeed * FixedDt
+            && AchievedHorizontal < WantedHorizontal * 0.9f
+            && (TravelFraction < 1.0f || IsHeldBack(Gathered, Forward, Character.CosMaxSlope)))
         {
             const b3Vec3 StepUp{ 0.0f, Character.StepHeight, 0.0f };
             const float UpFraction = b3World_CastMover(WorldId, StartPosition, &Mover, StepUp, Character.Filter, &MoverCastFilter, &Gathered);
@@ -1667,10 +1709,11 @@ namespace Lumina::Physics
             if (UpFraction > 0.5f)
             {
                 const b3Pos Raised = b3Add(StartPosition, b3MulSV(UpFraction, StepUp));
-                const b3Vec3 Forward{ Desired.x, 0.0f, Desired.z };
                 const float ForwardFraction = b3World_CastMover(WorldId, Raised, &Mover, Forward, Character.Filter, &MoverCastFilter, &Gathered);
 
-                if (ForwardFraction * WantedHorizontal > AchievedHorizontal + kMoveTolerance)
+                // The gain a step must show scales with the pace, or a slow walker part way up a riser's edge neither steps nor stands.
+                const float StepGain = Math::Min(kMoveTolerance, kStepGainFraction * WantedHorizontal);
+                if (ForwardFraction * WantedHorizontal > AchievedHorizontal + StepGain)
                 {
                     const b3Pos Stepped = b3Add(Raised, b3MulSV(ForwardFraction, Forward));
                     const b3Vec3 StepDown{ 0.0f, -Character.StepHeight, 0.0f };

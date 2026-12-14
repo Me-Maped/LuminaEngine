@@ -217,7 +217,7 @@ namespace Lumina
         FAssetEditorTool::OnSave();
         if (!bHasErrors && Asset != nullptr && Asset->GetPackage() != nullptr && !Asset->GetPackage()->IsDirty())
         {
-            QueueMaterialFunctionRecompiles(Asset->GetGUID());
+            QueueDependentMaterialRecompiles(Asset->GetGUID());
         }
     }
 
@@ -237,5 +237,13 @@ namespace Lumina
     CEdNodeGraph* FMaterialFunctionEditorTool::GetActiveNodeGraph()
     {
         return NodeGraph.Get();
+    }
+
+    bool FMaterialFunctionEditorTool::CompileNodeGraph(bool& bOutSucceeded, FString& OutLog)
+    {
+        CompileAndSyncSignature();
+        bOutSucceeded = !bHasErrors;
+        OutLog = CompilationLog;
+        return true;
     }
 }

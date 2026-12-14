@@ -1,0 +1,25 @@
+{
+    "FormatVersion": 1,
+    "Name": "SteamNetworking",
+    "Version": 1,
+    "VersionName": "0.1.0",
+    "Author": "Lumina Team",
+    "Description": "Steam as a second transport for the Networking plugin. Players join a listen server by SteamID through Steam's relays, dedicated servers log on as Steam game servers, and lobbies, invites and rich presence join friends into a session. Set your App ID under Project Settings, Steam; the default 480 is Valve's Spacewar test app.",
+    "Category": "Networking",
+    "EnabledByDefault": false,
+    "EditorOnly": false,
+    "ContainsContent": false,
+    "SupportedPlatforms": [ "Windows" ],
+    "Dependencies": [ "Networking" ],
+    "RequiredFiles": [
+        "../../Source/ThirdParty/Steamworks/include/steam/steam_api.h",
+        "../../Source/ThirdParty/Steamworks/lib/win64/steam_api64.lib"
+    ],
+    "Modules": [
+        {
+            "Name": "SteamNetworkingRuntime",
+            "Type": "Runtime",
+            "LoadingPhase": "PreEngineInit"
+        }
+    ]
+}

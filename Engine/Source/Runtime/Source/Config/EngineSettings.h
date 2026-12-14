@@ -152,6 +152,8 @@ namespace Lumina
             or clear the value there. Blank is fine; reports are still useful anonymous. */
         PROPERTY(Editable, Category = "Crash Reporting")
         FString CrashReportContactEmail;
+
+        void PostInitSettings() override;
     };
 
     // The editor's central color palette.
@@ -418,6 +420,10 @@ namespace Lumina
         PROPERTY(Editable, Category = "Volumetric Fog", ClampMin = 0.25f, ClampMax = 2.0f, Delta = 0.05f)
         float FroxelResolutionScale = 1.0f;
 
+        // Accumulates the volumetric fog over frames with a moving sample point, which removes slice banding and steadies light shafts.
+        PROPERTY(Editable, Category = "Volumetric Fog")
+        bool bTemporalVolumetricFog = true;
+
         /** Supersample local (point/spot) light in-scatter 4x per froxel to reduce blockiness near lights. */
         PROPERTY(Editable, Category = "Volumetric Fog")
         bool bSupersampleVolumetricLights = true;
@@ -445,6 +451,10 @@ namespace Lumina
         // Largest face a point light's cube shadow may claim. Higher is sharper, but every tap touches more cache lines.
         PROPERTY(Editable, Category = "Shadows", ClampMin = 128, ClampMax = 1024)
         int32 PointShadowResolution = 512;
+
+        // Renders around an origin that follows the camera, so a world far from zero keeps its precision.
+        PROPERTY(Editable, Category = "Large Worlds")
+        bool bCameraRelativeRendering = true;
 
         // Replaces an instance smaller than ProxyTransitionPixels on screen with one splat carrying no transform or meshlet data of its own.
         PROPERTY(Editable, Category = "Virtual Geometry")
@@ -527,7 +537,7 @@ namespace Lumina
         int32 PreSkinnedVertexBudgetMiB = 0;
 
         PROPERTY(Editable, Category = "Anti-Aliasing")
-        EAntiAliasingMethod AntiAliasing = EAntiAliasingMethod::TAA;
+        EAntiAliasingMethod AntiAliasing = EAntiAliasingMethod::SMAA;
 
         PROPERTY(Editable, Category = "Anti-Aliasing", EditCondition = "AntiAliasing == SMAA || AntiAliasing == SMAAT2x", EditConditionHides)
         ESMAAQuality SMAAQuality = ESMAAQuality::High;

@@ -354,6 +354,8 @@ namespace Lumina
         {
             ImGui::TextDisabled(LOC("Source: %s"), *Stream->SourcePath);
         }
+
+        DrawAssetExtensions(Stream);
     }
 
     void FAudioStreamEditorTool::DrawHelpMenu()

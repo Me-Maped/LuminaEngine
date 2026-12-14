@@ -48,6 +48,7 @@
 #include "UI/Widgets/EntityScriptPicker.h"
 #include "FileSystem/FileSystem.h"
 #include "World/Entity/Components/EditorComponent.h"
+#include "World/Entity/Components/LevelInstanceComponent.h"
 #include "World/Entity/Components/EntityTags.h"
 #include "World/Entity/Components/NameComponent.h"
 #include "World/Entity/Components/SceneFolderComponent.h"
@@ -395,7 +396,7 @@ namespace Lumina
 
     void FSceneEditorTool::DrawPlacementAdjustment(const FViewportHit& Hit) const
     {
-        IPrimitiveDrawInterface* Draw = World->GetDebugInterface();
+        FWorldDebugInterface* Draw = World->GetDebugInterface();
 
         // Sized from the mesh's footprint so the ring sits just outside it, with a floor for things too small to see.
         const CMesh*   Mesh     = Cast<CMesh>(PlacementPreviewAsset);
@@ -417,8 +418,8 @@ namespace Lumina
         {
             // The faint ring is the authored size, so the gap to the bright one is the scale.
             const float Scaled = Footprint * PlacementScale;
-            Draw->DrawCircle(Center, Up, Footprint, Faint, 48, 1.0f, false);
-            Draw->DrawCircle(Center, Up, Scaled, Active, 48, 2.0f, false);
+            Draw->DrawCircle(Center, Up, Footprint, Faint, 1.0f, false);
+            Draw->DrawCircle(Center, Up, Scaled, Active, 2.0f, false);
             for (float Degrees = 0.0f; Degrees < 360.0f; Degrees += 90.0f)
             {
                 const FVector3 Outward = Math::Normalize(PointAt(PlacementYawDegrees + Degrees, 1.0f) - Center);
@@ -427,7 +428,7 @@ namespace Lumina
         }
         else
         {
-            Draw->DrawCircle(Center, Up, Footprint, Faint, 48, 1.0f, false);
+            Draw->DrawCircle(Center, Up, Footprint, Faint, 1.0f, false);
             Draw->DrawLine(Center, PointAt(0.0f, Footprint), Faint, 1.0f, false);
 
             const int32 Segments = Math::Max((int32)(PlacementYawDegrees / 5.0f), 1);
@@ -2889,6 +2890,11 @@ namespace Lumina
             return LOC("Cannot reparent prefab-instance children. Edit the source prefab instead.");
         }
 
+        if (Registry.HasAll<SStreamedEntityComponent>(Entity))
+        {
+            return "Cannot reparent an entity a level instance streamed in. Open the level to edit it.";
+        }
+
         return FString();
     }
 
@@ -3974,7 +3980,7 @@ namespace Lumina
 
         ECS::FRegistry& Registry = GetSceneRegistry();
 
-        auto SelectedView = Registry.View<FSelectedInEditorComponent, ECS::Without<SDisabledTag>>();
+        auto SelectedView = Registry.View<FSelectedInEditorComponent, ECS::Without<SInheritedDisabledTag>>();
         OutEntities.Reserve(SelectedView.Num());
         SelectedView.ForEach([&](ECS::FEntity SelectedEntity)
         {

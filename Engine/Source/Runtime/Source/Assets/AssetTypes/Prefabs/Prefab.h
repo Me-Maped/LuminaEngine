@@ -3,7 +3,7 @@
 #include "World/ECS/Registry.h"
 #include "Containers/Function.h"
 #include "Containers/Name.h"
-#include "Core/Object/Object.h"
+#include "Assets/Asset.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Core/Math/Transform.h"
 #include "Assets/AssetTypes/Prefabs/PrefabComponents.h"
@@ -15,7 +15,7 @@ namespace Lumina
     class CStruct;
 
     REFLECT()
-    class RUNTIME_API CPrefab : public CObject
+    class RUNTIME_API CPrefab : public CAsset
     {
         GENERATED_BODY()
     public:
@@ -25,8 +25,6 @@ namespace Lumina
         // The entities live in an ECS registry, which reflection cannot describe, so the prefab names them.
         void VisitAdditionalObjectReferences(FObjectReferenceVisitor::FSlotFunc Func) override;
         void PostLoad() override;
-
-        bool IsAsset() const override { return true; }
 
         static uint32 GetDataGeneration();
         static void   BumpDataGeneration();
@@ -104,10 +102,6 @@ namespace Lumina
         // Per-instance tracking, which belongs to a placed copy and must never be captured into an asset.
         NODISCARD static bool IsInstanceTrackingComponent(uint32 ID);
 
-        // Deep copy that remaps relationships and entity handles, clearing any that escape the copied set.
-        static void CopyRegistry(ECS::FRegistry& Source, ECS::FRegistry& Dest, THashMap<ECS::FEntity, ECS::FEntity>& OutMap,
-            const TVector<ECS::FEntity>* SourceEntities = nullptr,
-            bool(*ExtraSkipStorage)(uint32) = nullptr);
 
         // A variant owns no authored registry, so Registry is resolved from ParentPrefab plus the delta below.
 

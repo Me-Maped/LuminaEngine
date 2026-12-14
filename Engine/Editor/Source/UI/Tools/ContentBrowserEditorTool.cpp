@@ -52,6 +52,7 @@
 #include <Events/Event.h>
 #include <FileSystem/FileInfo.h>
 #include <Memory/SmartPtr.h>
+#include <Core/Plugin/MountRoots.h>
 #include <Core/Plugin/Plugin.h>
 #include <Core/Plugin/PluginManager.h>
 #include <Memory/SmartPtr.h>
@@ -532,39 +533,44 @@ namespace Lumina
             // Reflector-emitted C# bindings, rewritten by every build and never authored by hand.
             if (IEquals(Name, "Generated") && IEquals(VFS::FileName(Parent), "Scripts")) { return true; }
 
-            if (IEquals(Parent, "/Engine/Resources") && !IEquals(Name, LOC("Content")) && !IEquals(Name, "Scripts"))
+            // The engine's mount holds its tools and a plugin's its Source and Binaries, so only their project folders are browsed.
+            const bool bUnderRoot = !Parent.IsEmpty() && MountRoots::RootOf(Parent).Len() == Parent.Len();
+            if (bUnderRoot && !EqualsIgnoreCase(Parent, MountRoots::kGameAlias))
             {
-                return true;
+                const FStringView Path(*Info.VirtualPath, Info.VirtualPath.Len());
+                const bool bShaders = EqualsIgnoreCase(Name, MountRoots::kShaders) && !EqualsIgnoreCase(Parent, MountRoots::kEngineAlias);
+                return !MountRoots::IsInFolder(Path, MountRoots::kContent) && !MountRoots::IsInFolder(Path, MountRoots::kScripts) && !bShaders;
             }
             return false;
         }
 
-        // Each project root and its core Content and Scripts subdirs are protected and undeletable.
+        // The Plugins folder is a grouping this browser draws and not a mount, so nothing can be made or dropped in it.
+        constexpr FStringView kPluginsFolder = "/Plugins";
 
-        // True if VirtualPath is a mount's "Scripts" subdir or anything beneath it.
-        bool IsScriptDirectory(FStringView VirtualPath)
+        bool IsUnderPluginRoot(FStringView Path)
         {
-            int32 Pos = 0;
-            auto NextSegment = [&]() -> FStringView
-            {
-                while (Pos < VirtualPath.Len() && VirtualPath[Pos] == '/') { ++Pos; }
-                const int32 Begin = Pos;
-                while (Pos < VirtualPath.Len() && VirtualPath[Pos] != '/') { ++Pos; }
-                return FStringView(VirtualPath.GetData() + Begin, Pos - Begin);
-            };
-
-            const FStringView Root = NextSegment();
-            if (Root.IsEmpty())
-            {
-                return false;
-            }
-            if (IEquals(Root, LOC("Engine")))
-            {
-                return IEquals(NextSegment(), "Resources") && IEquals(NextSegment(), "Scripts");
-            }
-            return IEquals(NextSegment(), "Scripts");
+            const FStringView Root = MountRoots::RootOf(Path);
+            return !Root.IsEmpty() && !EqualsIgnoreCase(Root, MountRoots::kGameAlias) && !EqualsIgnoreCase(Root, MountRoots::kEngineAlias);
         }
-        
+
+        void IterateFolder(FStringView Folder, const TFunction<void(VFS::FFileInfo&)>& Callback)
+        {
+            if (Folder != kPluginsFolder)
+            {
+                VFS::DirectoryIterator(Folder, Callback);
+                return;
+            }
+            for (const MountRoots::FRoot& Root : MountRoots::Gather())
+            {
+                if (Root.Kind == MountRoots::EKind::Plugin)
+                {
+                    const FPathString Directory = VFS::ResolvePath(Root.Alias);
+                    VFS::FFileInfo Info{ .Name = Root.Label, .VirtualPath = Root.Alias, .PathSource = FString(*Directory, Directory.Len()), .Flags = VFS::EFileFlags::Directory };
+                    Callback(Info);
+                }
+            }
+        }
+
         bool IsCsIdentChar(char C)
         {
             return (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') || (C >= '0' && C <= '9') || C == '_';
@@ -796,7 +802,7 @@ namespace Lumina
             }
             Cache.Path = VirtualPath;
             Cache.FolderItemCount = 0;
-            VFS::DirectoryIterator(VirtualPath, [&Cache](const VFS::FFileInfo&) { ++Cache.FolderItemCount; });
+            IterateFolder(VirtualPath, [&Cache](const VFS::FFileInfo&) { ++Cache.FolderItemCount; });
         }
 
         void DrawScriptHoverContent(const FScriptHoverInfo& Info)
@@ -1125,7 +1131,7 @@ namespace Lumina
     {
         static const FName FolderLabel("FOLDER");
 
-        VFS::DirectoryIterator(Folder, [&](VFS::FFileInfo& FileInfo)
+        ContentBrowserEditorToolInternal::IterateFolder(Folder, [&](VFS::FFileInfo& FileInfo)
         {
             FName TypeLabel;
             if (FileInfo.IsDirectory())
@@ -1612,7 +1618,7 @@ namespace Lumina
                     }
                 }
 
-                const bool bProtected = AssetOps::IsProtectedRoot(FStringView(*Entry.Info.VirtualPath, Entry.Info.VirtualPath.Len()));
+                const bool bProtected = MountRoots::IsProtected(FStringView(*Entry.Info.VirtualPath, Entry.Info.VirtualPath.Len()));
                 FTileItem* NewItem = ContentBrowserTileView.AddItemToTree<FTileItem>(nullptr, Entry.Info, bProtected, Entry.TypeLabel, Entry.bMissingType, HoverTooltipCache);
 
                 const FStringView ItemPath = VFS::RemoveExtension(NewItem->GetVirtualPath());
@@ -1768,7 +1774,7 @@ namespace Lumina
             // Probe for at least one visible subdirectory; if any exists, mark lazy so the arrow appears.
             LUMINA_PROFILE_SECTION("ContentBrowser Folder Probe");
             bool bHasSubdirs = false;
-            VFS::DirectoryIterator(Info.VirtualPath, [&](const VFS::FFileInfo& Child)
+            ContentBrowserEditorToolInternal::IterateFolder(Info.VirtualPath, [&](const VFS::FFileInfo& Child)
             {
                 if (Child.IsDirectory() && !ContentBrowserEditorToolInternal::ShouldHideDirectory(Child))
                 {
@@ -1804,21 +1810,16 @@ namespace Lumina
             // Expanding a project root reveals its real on-disk subdirs, Content for assets and Scripts for C#.
             AddRoot("/Game", LOC("Game"));
             AddRoot("/Engine/Resources", LOC("Engine"));
-            for (const FPlugin* Plugin : FPluginManager::Get().GetAllPlugins())
+            if (Algo::AnyOf(MountRoots::Gather(), [](const MountRoots::FRoot& Root) { return Root.Kind == MountRoots::EKind::Plugin; }))
             {
-                if (Plugin->IsEnabled() && Plugin->IsContentMounted())
-                {
-                    const FString Alias = Plugin->GetMountAlias();
-                    const char* Label = (!Alias.IsEmpty() && Alias[0] == '/') ? *Alias + 1 : *Alias;
-                    AddRoot(*Alias, Label);
-                }
+                AddRoot(ContentBrowserEditorToolInternal::kPluginsFolder.GetData(), "Plugins");
             }
         };
 
         DirectoryContext.BuildChildrenFunction = [this, AddFolderNode](FTreeListView& Tree, FTreeNodeID Parent)
         {
             ContentBrowserEditorToolInternal::FContentBrowserListViewItemData& Data = Tree.Get<ContentBrowserEditorToolInternal::FContentBrowserListViewItemData>(Parent);
-            VFS::DirectoryIterator(FStringView(Data.Path.GetData(), Data.Path.Len()), [&](const VFS::FFileInfo& Info)
+            ContentBrowserEditorToolInternal::IterateFolder(FStringView(Data.Path.GetData(), Data.Path.Len()), [&](const VFS::FFileInfo& Info)
             {
                 if (!Info.IsDirectory() || ContentBrowserEditorToolInternal::ShouldHideDirectory(Info))
                 {
@@ -2255,6 +2256,11 @@ namespace Lumina
 
     void FContentBrowserEditorTool::HandleContentBrowserDragDrop(FStringView DropPath, FStringView PayloadPath)
     {
+        if (DropPath == ContentBrowserEditorToolInternal::kPluginsFolder)
+        {
+            return;
+        }
+
         int32 Pos = PayloadPath.FindLastOf('/');
         FStringView DirName = (Pos != Constants::kIndexNone) ? PayloadPath.Mid(Pos + 1) : PayloadPath;
         
@@ -2517,21 +2523,21 @@ namespace Lumina
         // The project's C# sources, sibling to Content under /Game.
         SpawnWatcher(Global::GEditorEngine->GetProjectScriptsDirectory(), FStringView("/Game/Scripts"));
 
-        // Every enabled plugin with a content mount, keyed by its mount alias.
-        for (const FPlugin* Plugin : FPluginManager::Get().GetAllPlugins())
+        // A plugin's assets and C# sources, watched apart so its Binaries and Intermediates churn reaches nothing.
+        for (const FPlugin* Plugin : FPluginManager::Get().GetEnabledPlugins())
         {
-            if (!Plugin->IsEnabled())
+            if (!Plugin->IsMounted())
             {
                 continue;
             }
-            if (!Plugin->IsContentMounted())
+            for (const FStringView Folder : { MountRoots::kContent, MountRoots::kScripts })
             {
-                continue;
+                const FString Disk = FString(Plugin->GetDirectory()) + "/" + FString(Folder);
+                if (Filesystem::IsDirectory(Disk))
+                {
+                    SpawnWatcher(FFixedString(*Disk, Disk.Len()), Plugin->GetMountAlias() + "/" + FString(Folder));
+                }
             }
-            const FString Disk  = Plugin->GetContentDirectory();
-            const FString Mount = Plugin->GetMountAlias();
-            SpawnWatcher(FFixedString(*Disk, Disk.Len()),
-                         FStringView(*Mount, Mount.Len()));
         }
 
         // Lands on /Game so the browser shows content immediately rather than a stale path.
@@ -2699,7 +2705,7 @@ namespace Lumina
 
     void FContentBrowserEditorTool::TryImport(const TVector<FFixedString>& Paths)
     {
-        if (!AssetOps::IsAssetLocation(FStringView(*SelectedPath, SelectedPath.Len())))
+        if (!MountRoots::IsInFolder(FStringView(*SelectedPath, SelectedPath.Len()), MountRoots::kContent))
         {
             ImGuiX::Notifications::NotifyWarning(LOCF("Cannot import into \"{0}\". Assets have to live under a Content folder."), SelectedPath);
             return;
@@ -2923,12 +2929,18 @@ namespace Lumina
             return;
         }
 
-        const FStringView Target(*PendingDirectoryReveal, PendingDirectoryReveal.Len());
+        // Copied out, since resetting the member writes a terminator where a view into it would start.
+        const FFixedString Revealed = PendingDirectoryReveal;
         PendingDirectoryReveal.Reset();
+        const FStringView Target(*Revealed, Revealed.Len());
 
         // True when NodePath is Target itself or one of its ancestors.
         auto LeadsToTarget = [Target](FStringView NodePath)
         {
+            if (NodePath == ContentBrowserEditorToolInternal::kPluginsFolder && ContentBrowserEditorToolInternal::IsUnderPluginRoot(Target))
+            {
+                return true;
+            }
             if (NodePath.IsEmpty() || !Target.StartsWith(NodePath))
             {
                 return false;
@@ -3062,31 +3074,14 @@ namespace Lumina
 
         ImGui::Spring(0.0f, 10.0f);
 
-        // The first segment is the mount alias, shown with its tree label.
-        auto RootSegmentLabel = [](FStringView) -> const char*
-        {
-            return nullptr; // use the raw segment text (Game, Content, Scripts, Engine, plugins)
-        };
-
         const FStringView FullPath(*SelectedPath, SelectedPath.Len());
-        int32 Cursor = 0;
         int CrumbIndex = 0;
-        while (Cursor < FullPath.Len())
+        auto DrawCrumb = [&](FStringView Segment, FStringView CrumbPath, bool bCurrentFolder)
         {
-            while (Cursor < FullPath.Len() && FullPath[Cursor] == '/') { ++Cursor; }
-            if (Cursor >= FullPath.Len()) { break; }
-
-            const int32 SegStart = Cursor;
-            while (Cursor < FullPath.Len() && FullPath[Cursor] != '/') { ++Cursor; }
-            const FStringView Segment   = FullPath.Mid(SegStart, Cursor - SegStart);
-            const FStringView CrumbPath = FullPath.Mid(0, Cursor);
-
             if (CrumbIndex > 0)
             {
                 ImGuiX::TextColoredUnformatted(EditorColors::TextMuted(), LE_ICON_CHEVRON_RIGHT);
             }
-
-            const bool bCurrentFolder = FullPath.FindFirstNotOf("/", Cursor) == Constants::kIndexNone;
 
             ImGui::PushID(CrumbIndex);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3, 2));
@@ -3096,11 +3091,7 @@ namespace Lumina
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, EditorColors::WithAlpha(EditorColors::TextPrimary(), 0.10f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, EditorColors::WithAlpha(EditorColors::TextPrimary(), 0.16f));
 
-            const char* Label = (CrumbIndex == 0) ? RootSegmentLabel(Segment) : nullptr;
-            FFixedString Display;
-            if (Label != nullptr) { Display = Label; }
-            else                  { Display = FStringView(Segment.GetData(), Segment.Len()); }
-
+            const FFixedString Display(Segment.GetData(), Segment.Len());
             if (ImGui::Button(*Display))
             {
                 NavigateTo(CrumbPath);
@@ -3111,6 +3102,23 @@ namespace Lumina
             ImGui::PopID();
 
             ++CrumbIndex;
+        };
+
+        // A plugin's root is listed inside the Plugins folder, so its trail starts there too.
+        if (ContentBrowserEditorToolInternal::IsUnderPluginRoot(FullPath))
+        {
+            DrawCrumb("Plugins", ContentBrowserEditorToolInternal::kPluginsFolder, false);
+        }
+
+        int32 Cursor = 0;
+        while (Cursor < FullPath.Len())
+        {
+            while (Cursor < FullPath.Len() && FullPath[Cursor] == '/') { ++Cursor; }
+            if (Cursor >= FullPath.Len()) { break; }
+
+            const int32 SegStart = Cursor;
+            while (Cursor < FullPath.Len() && FullPath[Cursor] != '/') { ++Cursor; }
+            DrawCrumb(FullPath.Mid(SegStart, Cursor - SegStart), FullPath.Mid(0, Cursor), FullPath.FindFirstNotOf("/", Cursor) == Constants::kIndexNone);
         }
 
         ImGui::EndHorizontal();
@@ -3989,8 +3997,17 @@ namespace Lumina
 
         ContentBrowserEditorToolInternal::DrawMenuHeader(LE_ICON_FOLDER_OPEN, *FolderTitle, *SelectedPath, EditorColors::AccentAlt());
 
+        if (SelectedPath.View() == ContentBrowserEditorToolInternal::kPluginsFolder)
+        {
+            if (ImGui::MenuItem(LE_ICON_REFRESH " Refresh"))
+            {
+                RefreshContentBrowser();
+            }
+            return;
+        }
+
         // This is what stops scripts landing outside Scripts and assets landing inside it.
-        const bool bScriptDir = ContentBrowserEditorToolInternal::IsScriptDirectory(FStringView(*SelectedPath, SelectedPath.Len()));
+        const bool bScriptDir = MountRoots::IsInFolder(FStringView(*SelectedPath, SelectedPath.Len()), MountRoots::kScripts);
 
         ContentBrowserEditorToolInternal::DrawMenuSection("CREATE");
 
@@ -4008,7 +4025,7 @@ namespace Lumina
         {
             auto CreateFromFactory = [this](CFactory* Factory)
             {
-                if (!AssetOps::IsAssetLocation(FStringView(*SelectedPath, SelectedPath.Len())))
+                if (!MountRoots::IsInFolder(FStringView(*SelectedPath, SelectedPath.Len()), MountRoots::kContent))
                 {
                     ImGuiX::Notifications::NotifyWarning(
                         LOCF("Cannot create assets in \"{0}\". Assets have to live under a Content folder."),

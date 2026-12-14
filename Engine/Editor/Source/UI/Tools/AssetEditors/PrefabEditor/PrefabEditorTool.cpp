@@ -43,7 +43,7 @@
 namespace Lumina
 {
     FPrefabEditorTool::FPrefabEditorTool(IEditorToolContext* Context, CObject* InAsset)
-        : FSceneEditorTool(Context, *InAsset->GetName(), InAsset, NewObject<CWorld>())
+        : FSceneEditorTool(Context, *InAsset->GetName(), InAsset, NewObject<CWorld>().Get())
     {
     }
 
@@ -64,6 +64,8 @@ namespace Lumina
         {
             DrawDetailsPanel(bFocused);
         });
+
+        CreateAssetExtensionsWindow();
 
         const CPrefabEditorSettings* Settings = GetDefault<CPrefabEditorSettings>();
         bGuizmoSnapEnabled  = Settings->bGizmoSnapEnabled;
@@ -334,6 +336,8 @@ namespace Lumina
 
     void FPrefabEditorTool::OnPostUndoRedo()
     {
+        FSceneEditorTool::OnPostUndoRedo();
+
         // An undo after a save changes the document again, so the next save must not skip it.
         MarkSceneDirty();
 
@@ -387,7 +391,7 @@ namespace Lumina
         }
 
         THashMap<ECS::FEntity, ECS::FEntity> Map;
-        CPrefab::CopyRegistry(Prefab->Registry, WorldRegistry, Map);
+        ECS::Utils::CopyEntities(Prefab->Registry, WorldRegistry, Map);
 
         // Auto-select the root so the property panel isn't empty on first load.
         const ECS::FEntity Root = FindPrefabRoot();
@@ -474,7 +478,7 @@ namespace Lumina
         Prefab->Registry = ECS::FRegistry{};
         THashMap<ECS::FEntity, ECS::FEntity> SrcToDst;
         // Instance tracking belongs to a placed copy; captured into the asset it would spawn as an instance.
-        CPrefab::CopyRegistry(WorldRegistry, Prefab->Registry, SrcToDst, &PrefabEntities,
+        ECS::Utils::CopyEntities(WorldRegistry, Prefab->Registry, SrcToDst, &PrefabEntities,
             +[](uint32 ID)
             {
                 return EditorEntityUtils::IsEditorOnlyComponent(ID) || CPrefab::IsInstanceTrackingComponent(ID);
@@ -1292,5 +1296,6 @@ namespace Lumina
         ImGui::DockBuilderDockWindow(*GetToolWindowName(ViewportWindowName), LeftViewportID);
         ImGui::DockBuilderDockWindow(*GetToolWindowName(OutlinerWindowName), LeftOutlinerID);
         ImGui::DockBuilderDockWindow(*GetToolWindowName(PropertiesWindowName), RightDockID);
+        ImGui::DockBuilderDockWindow(*GetToolWindowName(AssetExtensionsWindowName), RightDockID);
     }
 }

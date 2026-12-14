@@ -12,7 +12,7 @@ namespace Lumina
         constexpr uint32 kModeAllocate   = 3u;
         constexpr uint32 kModeFinish     = 4u;
         constexpr uint32 kModeMaskBase   = 5u;
-        constexpr uint32 kModeMaskMip    = 6u;
+        constexpr uint32 kModeMaskTop    = 6u;
         constexpr uint32 kModeInitialize = 7u;
         constexpr uint32 kModeCount      = 8u;
 
@@ -45,7 +45,7 @@ namespace Lumina
             uint32                                Mode = 0u;
             uint32                                Frame = 0u;
             uint32                                PoolPages = 0u;
-            uint32                                Mip = 0u;
+            uint32                                _Pad0 = 0u;
         };
         static_assert(sizeof(FPagePassPC) == 160, "FPagePassPC must match VirtualShadowPages.slang.");
 
@@ -106,13 +106,6 @@ namespace Lumina
         {
             return true;
         }
-
-        for (FSceneBuffer* Buffer : { &Res.Pages, &Res.Masks, &Res.FreeStack, &Res.Counters, &Res.StaticList, &Res.RequestedList, &Res.FillArgs,
-                                      &Res.ComputeRasterList })
-        {
-            Buffer->Release();
-        }
-        RetireSceneImage(Res.Pool);
 
         const uint32 PoolPages = Virtual.PoolPages;
         const uint32 PoolRows  = PoolPages / VSM_POOL_PAGES_X;
@@ -279,7 +272,7 @@ namespace Lumina
         const uint32 PoolPages = Res.PoolPages;
 
         // This slot's last frame finished on the GPU before the slot could be reused, so its counters are settled.
-        RHI::FGPUAllocation& Readback = Res.StatsReadback[CurrentFrameSlot];
+        RHI::FUniqueGPUAllocation& Readback = Res.StatsReadback[CurrentFrameSlot];
         if (Readback.Gpu == 0)
         {
             Readback = RHI::Malloc(sizeof(uint32) * kCounterSlots, RHI::kDefaultAlign, RHI::EMemoryType::CPURead);
@@ -332,7 +325,8 @@ namespace Lumina
         if (!Virtual.InvalidSpheres.IsEmpty())
         {
             SCENE_GPU_SCOPE(CL, "Invalidate Pages");
-            PC.Spheres = RHI::CopyTransientArray(Virtual.InvalidSpheres.GetData(), Virtual.InvalidSpheres.Num());
+            PC.Spheres = RHI::CopyTransientArray(Virtual.InvalidSpheres.GetData(), Virtual.InvalidSpheres.Num(),
+                [&](FVector4& Sphere) { Sphere -= FVector4(RenderFrame->Origin.Value, 0.0f); });
             Run(kModeInvalidate, (uint32)Virtual.InvalidSpheres.Num() * VSM_MAX_LEVELS);
         }
 
@@ -362,12 +356,7 @@ namespace Lumina
         {
             SCENE_GPU_SCOPE(CL, "Build Page Masks");
             Run(kModeMaskBase, kTotalPages);
-            for (uint32 Mip = 1u; Mip < VSM_MASK_MIPS; ++Mip)
-            {
-                PC.Mip = Mip;
-                const uint32 Side = VSM_LEVEL_PAGES >> Mip;
-                Run(kModeMaskMip, VSM_MAX_LEVELS * Side * Side);
-            }
+            Run(kModeMaskTop, VSM_MAX_LEVELS * VSM_PAGE_GROUP_SIZE);
         }
 
         // Fresh and invalidated static pages start at the far plane before the raster fills them.

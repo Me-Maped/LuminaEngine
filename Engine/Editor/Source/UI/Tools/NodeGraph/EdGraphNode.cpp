@@ -1,14 +1,18 @@
 ﻿#include "EdGraphNode.h"
-#include "Localization/Localization.h"
 
 #include "EdNodeGraph.h"
 #include "EdNodeGraphPin.h"
 #include "Core/Math/Hash/Hash.h"
+#include "Localization/Localization.h"
 #include "Core/Object/Class.h"
 #include "Core/Object/ObjectAllocator.h"
 #include "Material/MaterialGraphTypes.h"
+#include "Tools/UI/ImGui/EditorColors.h"
 #include "Tools/UI/ImGui/ImGuiDesignIcons.h"
+#include "Tools/UI/ImGui/ImGuiFonts.h"
 #include "Containers/StringFormat.h"
+#include "EdGraphSchema.h"
+#include "Core/Reflection/Type/LuminaTypes.h"
 
 namespace Lumina
 {
@@ -30,12 +34,6 @@ namespace Lumina
 
         // IsChildOf is reflexive, which is what puts every material node in a material function graph.
         return SupportedGraph != nullptr && GraphClass != nullptr && GraphClass->IsChildOf(SupportedGraph);
-    }
-
-    ImVec2 CEdGraphNode::GetMinNodeTitleBarSize() const
-    {
-        const FString Title = GetNodeTitleText();
-        return ImVec2(ImGui::CalcTextSize(*Title, *Title + Title.Len()).x, 28);
     }
 
     void CEdGraphNode::NotifyValueEdited()
@@ -76,20 +74,34 @@ namespace Lumina
         // tab label and a compiler message, and a node's display name is also part of PinHashName,
         // which is an identity. The "node" context lets a word read differently as a node than as
         // anything else -- the Add node is 加法 while the Add button stays 添加.
-        const FString Title = GetNodeTitleText();
+        const FString Title    = GetNodeTitleText();
+        const FString Subtitle = GetNodeSubtitle();
+
         const char* Text = LOC_VIEW_CTX(FStringView(Title.c_str(), Title.size()), "node");
+
+        ImGui::BeginVertical("Title", ImVec2(0.0f, 0.0f), 0.0f);
         if (HasError())
         {
-            ImGui::TextColored(ImVec4(1.0f, 0.88f, 0.88f, 1.0f), LE_ICON_EXCLAMATION_THICK " %s", *Title);
+            ImGui::TextColored(ImVec4(1.0f, 0.88f, 0.88f, 1.0f), LE_ICON_EXCLAMATION_THICK " %s", Text);
         }
         else if (HasWarning())
         {
-            ImGui::TextColored(ImVec4(0.14f, 0.11f, 0.03f, 1.0f), LE_ICON_ALERT " %s", *Title);
+            ImGui::TextColored(ImVec4(0.14f, 0.11f, 0.03f, 1.0f), LE_ICON_ALERT " %s", Text);
         }
         else
         {
-            ImGui::TextUnformatted(*Title);
+            ImGui::TextUnformatted(Text);
         }
+
+        if (!Subtitle.IsEmpty())
+        {
+            constexpr float kSubtitleAlpha = 0.7f;
+            const char* SubtitleText = LOC_VIEW_CTX(FStringView(Subtitle.c_str(), Subtitle.size()), "node");
+            ImGuiX::Font::PushFont(ImGuiX::Font::EFont::Small);
+            ImGui::TextColored(EditorColors::WithAlpha(ImGui::GetStyleColorVec4(ImGuiCol_Text), kSubtitleAlpha), "%s", SubtitleText);
+            ImGuiX::Font::PopFont();
+        }
+        ImGui::EndVertical();
     }
 
     CEdNodeGraphPin* CEdGraphNode::GetRerouteSourcePin() const
@@ -129,7 +141,7 @@ namespace Lumina
 
     CEdNodeGraphPin* CEdGraphNode::CreatePin(CClass* InClass, const FString& Name, ENodePinDirection Direction)
     {
-        CEdNodeGraphPin* NewPin = NewObject<CEdNodeGraphPin>(InClass);
+        TStrongObjectPtr<CEdNodeGraphPin> NewPin = NewObject<CEdNodeGraphPin>(InClass);
         NewPin->SetPinName(Name);
 
         uint32 ID = HashPinID(PinHashName, Name, Direction);
@@ -143,7 +155,113 @@ namespace Lumina
         
         NodePins[uint32(Direction)].Add(NewPin);
 
-        return NewPin;
+        return NewPin.Get();
+    }
+
+    void CEdGraphNode::BuildMemberPins()
+    {
+        GetClass()->ForEachProperty<FProperty>([this](FProperty* Member)
+        {
+            const FStringView Tag = Member->GetMetadata("Pin");
+            if (!Tag.IsEmpty())
+            {
+                CreateMemberPin(Member, Tag == "Output" ? ENodePinDirection::Output : ENodePinDirection::Input);
+            }
+        });
+    }
+
+    CEdNodeGraphPin* CEdGraphNode::CreateMemberPin(FProperty* Member, ENodePinDirection Direction)
+    {
+        const FStringView Tooltip = Member->GetMetadata("ToolTip");
+        CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), FString(Member->GetPropertyDisplayName()), Direction);
+        Pin->SetPinTooltip(FString(Tooltip));
+
+        if (Member->GetType() == EPropertyTypeFlags::Struct && Member->GetDesc().Type->GetStruct() == SGraphWildcard::StaticStruct())
+        {
+            Pin->SetWildcardGroup("Wildcard");
+            return Pin;
+        }
+
+        if (OwningGraph != nullptr)
+        {
+            Pin->SetSchemaType(OwningGraph->GetSchema().FindPinTypeForValue(*Member));
+        }
+        if (Direction == ENodePinDirection::Input)
+        {
+            Pin->BindDefaultProperty(Member);
+        }
+        return Pin;
+    }
+
+    void CEdGraphNode::RebuildPins()
+    {
+        struct FKeptWire
+        {
+            FString           PinName;
+            ENodePinDirection Direction;
+            CEdNodeGraphPin*  Other;
+        };
+
+        TVector<FKeptWire> Kept;
+        for (uint32 Direction = 0; Direction < (uint32)ENodePinDirection::Count; ++Direction)
+        {
+            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[Direction])
+            {
+                for (CEdNodeGraphPin* Other : Pin->GetConnections())
+                {
+                    Kept.Add({ Pin->GetPinName(), (ENodePinDirection)Direction, Other });
+                }
+                Pin->ClearConnections();
+            }
+            NodePins[Direction].Reset();
+        }
+
+        BuildNode();
+
+        TVector<FGraphPinRename> Renames;
+        GetPinRenames(Renames);
+        for (const FKeptWire& Wire : Kept)
+        {
+            FStringView Name = Wire.PinName;
+            if (auto Rename = Algo::FindIf(Renames, [Name](const FGraphPinRename& Candidate) { return Candidate.OldName == Name; }); Rename != Renames.end())
+            {
+                Name = Rename->NewName;
+            }
+
+            // A wire whose pin is gone, or now carries a type the schema refuses, stays off.
+            const auto& Pins = NodePins[(uint32)Wire.Direction];
+            auto Pin = Algo::FindIf(Pins, [Name](const TStrongObjectPtr<CEdNodeGraphPin>& Candidate) { return Candidate->GetPinName().View() == Name; });
+            if (Pin == Pins.end())
+            {
+                continue;
+            }
+
+            CEdNodeGraphPin* Output = Wire.Direction == ENodePinDirection::Output ? Pin->Get() : Wire.Other;
+            CEdNodeGraphPin* Input  = Wire.Direction == ENodePinDirection::Output ? Wire.Other : Pin->Get();
+            if (OwningGraph == nullptr || OwningGraph->GetSchema().CanCreateConnection(Output, Input))
+            {
+                Output->AddConnection(Input);
+                Input->AddConnection(Output);
+            }
+        }
+
+        if (OwningGraph != nullptr)
+        {
+            OwningGraph->ValidateGraph();
+            OwningGraph->NotifyContentChanged();
+        }
+    }
+
+    void CEdGraphNode::AddDiagnostic(TVector<EdNodeGraph::FError>& List, const EdNodeGraph::FError& Diagnostic)
+    {
+        const bool bListed = Algo::AnyOf(List, [&Diagnostic](const EdNodeGraph::FError& Existing)
+        {
+            return Existing.Name == Diagnostic.Name && Existing.Description == Diagnostic.Description;
+        });
+        if (!bListed)
+        {
+            List.Add(Diagnostic);
+        }
     }
 
     CEdNodeGraphPin* CEdGraphNode::CreateExecutionPin(const FString& Name, ENodePinDirection Direction)
@@ -151,5 +269,59 @@ namespace Lumina
         CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), Name, Direction);
         Pin->bExecutionPin = true;
         return Pin;
+    }
+
+    CEdNodeGraphPin* CEdGraphNode::CreateTypedPin(const FString& Name, ENodePinDirection Direction, FName SchemaType)
+    {
+        CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), Name, Direction);
+        Pin->SetSchemaType(SchemaType);
+        return Pin;
+    }
+
+    void CEdGraphNode::CollectFormerPinIDs(THashMap<uint32, CEdNodeGraphPin*>& OutPins) const
+    {
+        TVector<FGraphPinRename> Renames;
+        GetPinRenames(Renames);
+        TVector<FStringView> FormerNames;
+        GetFormerDisplayNames(FormerNames);
+        if (Renames.IsEmpty() && FormerNames.IsEmpty())
+        {
+            return;
+        }
+
+        TVector<FString> HashNames;
+        HashNames.Add(PinHashName);
+        for (FStringView Former : FormerNames)
+        {
+            HashNames.Add(FString(Former) + "_" + Format("{}", NodeID));
+        }
+
+        for (uint32 Direction = 0; Direction < (uint32)ENodePinDirection::Count; ++Direction)
+        {
+            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[Direction])
+            {
+                TVector<FString> PinNames;
+                PinNames.Add(Pin->GetPinName());
+                for (const FGraphPinRename& Rename : Renames)
+                {
+                    if (Rename.NewName == Pin->GetPinName().View())
+                    {
+                        PinNames.Add(FString(Rename.OldName));
+                    }
+                }
+
+                for (const FString& HashName : HashNames)
+                {
+                    for (const FString& PinName : PinNames)
+                    {
+                        const uint32 ID = HashPinID(HashName, PinName, (ENodePinDirection)Direction);
+                        if (ID != Pin->PinID)
+                        {
+                            OutPins.TryAdd(ID, Pin.Get());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

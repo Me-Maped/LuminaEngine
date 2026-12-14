@@ -1319,7 +1319,7 @@ namespace Lumina
             ImGui::SameLine();
             if (ImGui::SmallButton(LE_ICON_PHONE_ROTATE_PORTRAIT "##rml_swap"))
             {
-                ElementOps::SwapElements(CanvasWidth, CanvasHeight);
+                Memory::Swap(CanvasWidth, CanvasHeight);
                 ResolutionPreset = RmlUiEditorToolInternal::CustomPresetIndex;
             }
             ImGuiX::TextTooltip(LOCF("Swap width and height (portrait/landscape)."));

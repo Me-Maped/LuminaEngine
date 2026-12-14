@@ -295,7 +295,8 @@ float LocalContactShadow(FLight Light, float3 FragmentPos, float3 Normal)
     const float3 ViewL = normalize(NormalWorldToView(normalize(Light.Position - FragmentPos)));
 
     // Unjittered, since nothing filters this per-light march afterward and noise would stay on screen.
-    return ContactGrazingFade(ContactShadow(ViewP, ViewN, ViewL, 0.5, Reach, Steps), dot(ViewN, ViewL));
+    const float2 Contact = ContactShadow(ViewP, ViewN, ViewL, 0.5, Reach, Steps);
+    return lerp(1.0, Contact.x * Contact.y, ContactGrazingWeight(dot(ViewN, ViewL)));
 }
 
 // Debug visualizers stay out of the compute lane; the deferred renderer resolves them in SceneDebugViewPixel.slang.
@@ -465,7 +466,7 @@ float LTCClippedQuad(float3 L0, float3 L1, float3 L2, float3 L3)
     float3 Exit   = float3(0.0);
     float3 Entry  = float3(0.0);
     bool   bExits = false;
-    [unroll]
+    [ForceUnroll]
     for (uint Index = 0u; Index < 4u; ++Index)
     {
         const uint   Next    = (Index + 1u) & 3u;
@@ -501,6 +502,9 @@ float LTCClippedQuad(float3 L0, float3 L1, float3 L2, float3 L3)
 }
 
 static const float kLTCTableSize = 64.0;
+
+// In half diagonals of the rectangle.
+static const float kAreaLightPointDistance = 8.0;
 
 // Heitz et al. 2016, the rectangle carried into the space where the GGX lobe is a clamped cosine and integrated there.
 float3 AreaLightLTCSpecular(FAreaLightRect Rect, float3 N, float3 V, float NdotV, float Roughness, float3 F0)
@@ -1003,9 +1007,17 @@ FShadedSurface ShadeGBuffer(FGBufferData G, float3 WorldPosition, float3 ViewPos
                 const bool bArea     = HasFlag(Light.Flags, ELightFlags::Area);
                 if (bArea)
                 {
-                    const FAreaLightRect Rect = GetAreaLightRect(Light, WorldPosition);
-                    Emitted = Radiance / Rect.Area;
-                    AreaLightDiffuse(Rect, Emitted, N, DiffuseL, Radiance);
+                    const float2 HalfSize = max(Light.Angles, float2(1e-3, 1e-3));
+                    Emitted = Radiance / (4.0 * HalfSize.x * HalfSize.y);
+                    // Past this distance a rectangle's form factor is a point's to about a percent, so its edges are not integrated.
+                    if (DistSq > kAreaLightPointDistance * kAreaLightPointDistance * dot(HalfSize, HalfSize))
+                    {
+                        Radiance *= max(dot(normalize(Light.Direction.xyz), L), 0.0) / max(DistSq, 1e-8);
+                    }
+                    else
+                    {
+                        AreaLightDiffuse(GetAreaLightRect(Light, WorldPosition), Emitted, N, DiffuseL, Radiance);
+                    }
                 }
 
                 float Shadow = 1.0;

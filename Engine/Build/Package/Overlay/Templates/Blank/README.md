@@ -14,6 +14,7 @@
 - 脚本是一个派生自 `EntityScript` 的类（见 `Game/Scripts/ExampleScript.cs`）。它可以获得 `Entity`、`World`、`Registry`、缓存的 `Transform`，以及生命周期钩子（`OnAttach` / `OnReady` / `OnUpdate` / `OnDetach`）外加输入和碰撞回调。
 - 通过添加 **C# Script** 组件并选择脚本类，即可把脚本挂到某个实体上。标记了 `[Property]` 的字段会出现在检视器中。
 - `Game/Scripts/<...>.Scripts.csproj` 是**生成**的，仅用于 IDE 的 IntelliSense。它会在项目每次加载时重新创建，因此绝不要提交它。
+- 此处的（或插件中的）`Scripts/Editor/` 文件夹会编译成第二个程序集（`Game.Editor`），只有编辑器加载它，打包时不会包含。写在该文件夹中的工具可以使用 Roslyn 和 `LuminaSharp.ScriptWorkspace` 来读取、生成并重新加载脚本。
 
 ## 迭代
 

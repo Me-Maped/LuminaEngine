@@ -460,6 +460,8 @@ namespace Lumina::RHI
         uint64                      Size   = 0;
         EMemoryType                 MemType = EMemoryType::GPUOnly;
         uint64                      EmptySinceTrim = 0;
+        // Where this page sits in its type's PageOrder, kept by whoever moves it.
+        int32                       OrderSlot = 0;
     };
 
     // One entry per allocation, keyed by base address, so Free is a lookup and tools name tenants, not pages.
@@ -618,6 +620,9 @@ namespace Lumina::RHI
         // A failed bind leaves the previous pipeline live, and running it with this pass's arguments loses the device.
         bool bGraphicsPipelineBound = false;
         bool bComputePipelineBound  = false;
+        // What the driver holds per bind point, so binding the same pipeline again records nothing.
+        VkPipeline BoundGraphicsPipeline = VK_NULL_HANDLE;
+        VkPipeline BoundComputePipeline  = VK_NULL_HANDLE;
 
 #if !defined(LE_SHIPPING)
         // As recorded, an indirect command counting once, for RHI::Submit to sum while stats are collected.
@@ -652,6 +657,8 @@ namespace Lumina::RHI
         CommandList.CurrentViewport           = kUnsetViewport;
         CommandList.CurrentScissor            = kUnsetScissor;
         CommandList.bDepthStencilSet          = false;
+        CommandList.BoundGraphicsPipeline     = VK_NULL_HANDLE;
+        CommandList.BoundComputePipeline      = VK_NULL_HANDLE;
     }
 
     static void SetViewport(FCommandList& List, const VkViewport& Viewport)
@@ -801,6 +808,8 @@ namespace Lumina::RHI
         // Both lists are sorted by device address, and Malloc walks only the pages so dedicated blocks never lengthen that scan.
         TVector<FMemoryBlock>           MemoryPages;
         TVector<FMemoryBlock>           DedicatedBlocks;
+        // Indices into MemoryPages per EMemoryType from fullest to emptiest, so Malloc fills full pages and lets light ones drain.
+        TVector<int32>                  PageOrder[kNumMemoryTypes];
 
         // Pages plus dedicated blocks per EMemoryType, guarded by MemoryMutex like the lists themselves.
         uint64                          HeldBytes[kNumMemoryTypes] = {};
@@ -2285,13 +2294,20 @@ namespace Lumina::RHI
             && Memory::Memcmp(Header.pipelineCacheUUID, Props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
     }
 
-    static void CreatePipelineCache(const FString& Path)
+    static void ReadPipelineCache(const FString& Path, TVector<uint8>& Data)
+    {
+        const FStringView PathView(*Path, Path.Len());
+        if (Path.IsEmpty() || !Paths::Exists(PathView) || !FileHelper::LoadFileToArray(Data, PathView))
+        {
+            Data.Reset();
+        }
+    }
+
+    static void CreatePipelineCache(const FString& Path, TVector<uint8>& Data)
     {
         GDevice->PipelineCachePath = Path;
 
-        TVector<uint8> Data;
-        const FStringView PathView(*Path, Path.Len());
-        if (!Path.IsEmpty() && Paths::Exists(PathView) && FileHelper::LoadFileToArray(Data, PathView) && !IsPipelineCacheCompatible(Data))
+        if (!Data.IsEmpty() && !IsPipelineCacheCompatible(Data))
         {
             LOG_INFO("RHI: the pipeline cache at {} was written by another driver or GPU and is ignored.", Path);
             Data.Reset();
@@ -2524,6 +2540,17 @@ namespace Lumina::RHI
             "Failed to load the Vulkan loader's entry points. The Vulkan runtime appears to be missing or corrupted.");
         std::abort();
     }
+    }
+
+    void Internal::PreloadDriver()
+    {
+        // Left open, since closing the only handle on the loader would unload the drivers its first enumeration just brought in.
+        Vulkan::FApi Api;
+        if (Api.OpenLoader())
+        {
+            uint32 Count = 0;
+            Api.EnumerateInstanceExtensionProperties(nullptr, &Count, nullptr);
+        }
     }
 
     // Returns the validation layer's spec version, or 0 when the layer is not enabled.
@@ -3196,6 +3223,13 @@ namespace Lumina::RHI
 
         GLogCopies = Global::GCommandLine != nullptr && Global::GCommandLine->Has("logcopies");
 
+        // The cache file can run to hundreds of megabytes, so it is read while the driver builds the instance and the device.
+        TVector<uint8> PipelineCacheData;
+        FThread PipelineCacheRead(FThreadOptions{ "Pipeline Cache Read" }, [&PipelineCacheData, &DeviceDesc]
+        {
+            ReadPipelineCache(DeviceDesc.PipelineCachePath, PipelineCacheData);
+        });
+
         CheckVulkanLoader(DeviceDesc);
 
         const uint32 ValidationLayerVersion = CreateInstance(DeviceDesc);
@@ -3626,7 +3660,8 @@ namespace Lumina::RHI
         }
 
         CreateBindlessLayout();
-        CreatePipelineCache(DeviceDesc.PipelineCachePath);
+        PipelineCacheRead.Join();
+        CreatePipelineCache(DeviceDesc.PipelineCachePath, PipelineCacheData);
 
         CreateTransientCommandPools();
 
@@ -3679,6 +3714,10 @@ namespace Lumina::RHI
             }
         }
         GDevice->MemoryPages.Reset();
+        for (TVector<int32>& Order : GDevice->PageOrder)
+        {
+            Order.Reset();
+        }
         GDevice->DedicatedBlocks.Reset();
         GDevice->AllocationLedger.Reset();
         GMemoryBlockGeneration.fetch_add(1, std::memory_order_release);
@@ -3904,6 +3943,55 @@ namespace Lumina::RHI
         return true;
     }
 
+    static uint64 PageFreeBytes(int32 PageIndex)
+    {
+        return GDevice->MemoryPages[PageIndex].Suballocator->GetFreeBytes();
+    }
+
+    // Caller holds MemoryMutex exclusively. Indices shift whenever a page comes or goes, so the order is rebuilt then.
+    static void RebuildPageOrderLocked()
+    {
+        for (TVector<int32>& Order : GDevice->PageOrder)
+        {
+            Order.Reset();
+        }
+        for (int32 PageIndex = 0; PageIndex < GDevice->MemoryPages.Num(); ++PageIndex)
+        {
+            GDevice->PageOrder[(uint32)GDevice->MemoryPages[PageIndex].MemType].Add(PageIndex);
+        }
+        for (TVector<int32>& Order : GDevice->PageOrder)
+        {
+            Algo::Sort(Order, [](int32 A, int32 B) { return PageFreeBytes(A) < PageFreeBytes(B); });
+            for (int32 Slot = 0; Slot < Order.Num(); ++Slot)
+            {
+                GDevice->MemoryPages[Order[Slot]].OrderSlot = Slot;
+            }
+        }
+    }
+
+    // Caller holds MemoryMutex exclusively. Moves one page to its place after its free space changed.
+    static void ReorderPageLocked(int32 PageIndex)
+    {
+        FMemoryBlock& Page = GDevice->MemoryPages[PageIndex];
+        TVector<int32>& Order = GDevice->PageOrder[(uint32)Page.MemType];
+        const uint64 FreeBytes = Page.Suballocator->GetFreeBytes();
+        int32 Slot = Page.OrderSlot;
+        while (Slot > 0 && PageFreeBytes(Order[Slot - 1]) > FreeBytes)
+        {
+            Order[Slot] = Order[Slot - 1];
+            GDevice->MemoryPages[Order[Slot]].OrderSlot = Slot;
+            --Slot;
+        }
+        while (Slot + 1 < Order.Num() && PageFreeBytes(Order[Slot + 1]) < FreeBytes)
+        {
+            Order[Slot] = Order[Slot + 1];
+            GDevice->MemoryPages[Order[Slot]].OrderSlot = Slot;
+            ++Slot;
+        }
+        Order[Slot] = PageIndex;
+        Page.OrderSlot = Slot;
+    }
+
     // Caller holds MemoryMutex exclusively.
     static FMemoryBlock* InsertBlockLocked(FMemoryBlock&& Block)
     {
@@ -3911,6 +3999,10 @@ namespace Lumina::RHI
         const int32 Pos = static_cast<int32>(Algo::LowerBound(Blocks, Block.Device, [](const FMemoryBlock& Existing, GPUPtr Value) { return Existing.Device < Value; }) - Blocks.begin());
         Blocks.Insert(Move(Block), Pos);
         FMemoryBlock* Inserted = &Blocks[Pos];
+        if (Inserted->Suballocator.IsValid())
+        {
+            RebuildPageOrderLocked();
+        }
 
         const uint32 TypeIndex = (uint32)Block.MemType;
         GDevice->HeldBytes[TypeIndex] += Block.Size;
@@ -3922,8 +4014,13 @@ namespace Lumina::RHI
     // Caller holds MemoryMutex exclusively. Null when even the smallest page could not be created.
     static FMemoryBlock* CreatePageLocked(EMemoryType Type, uint64 MinimumSize)
     {
+        uint64 LargestExisting = 0;
+        for (const FMemoryBlock& Existing : GDevice->MemoryPages)
+        {
+            LargestExisting = Existing.MemType == Type ? Math::Max(LargestExisting, Existing.Size) : LargestExisting;
+        }
         const uint64 Floor = Math::Max(MinimumSize, kMinMemoryPageSize);
-        uint64 PageSize = Math::Max(kMemoryPageSize[(uint32)Type], Floor);
+        uint64 PageSize = Math::Max(Vulkan::GrowingBlockSize(kMemoryPageSize[(uint32)Type], LargestExisting, MinimumSize), Floor);
 
         FMemoryBlock Page = {};
         while (!CreateBackingBlock(PageSize, Type, Page))
@@ -4013,10 +4110,15 @@ namespace Lumina::RHI
 
         if (Reserved < kDedicatedMemoryThreshold)
         {
-            for (FMemoryBlock& Page : GDevice->MemoryPages)
+            // Pages too full to hold Reserved are skipped by the search, and a fragmented page falls through to the next emptiest.
+            const TVector<int32>& Order = GDevice->PageOrder[(uint32)Type];
+            const auto First = Algo::LowerBound(Order, Reserved, [](int32 PageIndex, uint64 Value) { return PageFreeBytes(PageIndex) < Value; });
+            for (auto It = First; It != Order.end(); ++It)
             {
-                if (Page.MemType == Type && TrySuballocateLocked(Page, Size, Reserved, Alignment, Out))
+                const int32 PageIndex = *It;
+                if (TrySuballocateLocked(GDevice->MemoryPages[PageIndex], Size, Reserved, Alignment, Out))
                 {
+                    ReorderPageLocked(PageIndex);
                     return Out;
                 }
             }
@@ -4025,6 +4127,7 @@ namespace Lumina::RHI
             {
                 if (TrySuballocateLocked(*Page, Size, Reserved, Alignment, Out))
                 {
+                    ReorderPageLocked(static_cast<int32>(Page - GDevice->MemoryPages.GetData()));
                     return Out;
                 }
             }
@@ -4121,11 +4224,15 @@ namespace Lumina::RHI
     // Long enough that a page emptied between two loads is reused rather than released and created again.
     static constexpr uint64 kPageIdleTrimsBeforeRelease = 120;
 
+    // The driver's budget query is not free, so trims only ask it this often.
+    static constexpr uint64 kTrimsPerBudgetCheck = 30;
+
     // Caller holds MemoryMutex exclusively.
     static void ReleasePageLocked(int32 PageIndex)
     {
         const FMemoryBlock Page = Move(GDevice->MemoryPages[PageIndex]);
         GDevice->MemoryPages.RemoveAt(PageIndex);
+        RebuildPageOrderLocked();
         GDevice->HeldBytes[(uint32)Page.MemType] -= Page.Size;
         ++GDevice->ReleasedPages;
 
@@ -4142,10 +4249,18 @@ namespace Lumina::RHI
             return;
         }
 
+        Vulkan::FHeapBudget Budgets[VK_MAX_MEMORY_HEAPS];
+        const bool bCheckBudget = (GDevice->TrimCount + 1) % kTrimsPerBudgetCheck == 0;
+        if (bCheckBudget)
+        {
+            GDevice->MemoryAllocator.GetHeapBudgets(Budgets);
+            GDevice->MemoryAllocator.ReleaseEmptyBlocksOverBudget(Budgets);
+        }
+
         FWriteScopeLock Lock(GDevice->MemoryMutex);
         const uint64 Trim = ++GDevice->TrimCount;
 
-        // One empty page per type stays, so allocation churn around a single page never reaches the driver.
+        // One empty page per type stays, so allocation churn around a single page never reaches the driver, unless its heap is over budget.
         bool bKeptSpare[kNumMemoryTypes] = {};
         for (int32 i = GDevice->MemoryPages.Num(); i-- > 0;)
         {
@@ -4159,6 +4274,12 @@ namespace Lumina::RHI
             if (Page.EmptySinceTrim == 0)
             {
                 Page.EmptySinceTrim = Trim;
+            }
+
+            if (bCheckBudget && Budgets[GDevice->MemoryAllocator.HeapOf(Page.Memory.TypeIndex)].IsOverBudget())
+            {
+                ReleasePageLocked(i);
+                continue;
             }
 
             const uint32 TypeIndex = (uint32)Page.MemType;
@@ -4215,6 +4336,10 @@ namespace Lumina::RHI
                 Stats.DedicatedBytes[TypeIndex] >> 20, Stats.PeakHeldBytes[TypeIndex] >> 20);
         }
         LOG_DISPLAY("RHI pools [{}]: {} empty pages released so far.", Label, Stats.ReleasedPages);
+        if (GDevice != nullptr)
+        {
+            GDevice->MemoryAllocator.LogSharedBlocks(Label);
+        }
         Upload::LogStats(Label);
     }
 
@@ -4252,6 +4377,10 @@ namespace Lumina::RHI
         if (Record.Suballocator != nullptr)
         {
             Record.Suballocator->Free(Record.Range);
+            if (const FMemoryBlock* Page = SearchSorted(GDevice->MemoryPages, Record.Device))
+            {
+                ReorderPageLocked(static_cast<int32>(Page - GDevice->MemoryPages.GetData()));
+            }
             return;
         }
 
@@ -5711,8 +5840,7 @@ namespace Lumina::RHI
             LUMINA_PROFILE_SECTION("RHI::CreateImageMemory");
             NoteDriverAllocation();
             ImageResult = Vk().CreateImage(GDevice->Device, &Info, Vulkan::HostAllocator(), &Image);
-            const bool bAttachment = (Usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
-            if (ImageResult == VK_SUCCESS && !GDevice->MemoryAllocator.AllocateImage(Image, bAttachment, Memory))
+            if (ImageResult == VK_SUCCESS && !GDevice->MemoryAllocator.AllocateImage(Image, Usage, Memory))
             {
                 Vk().DestroyImage(GDevice->Device, Image, Vulkan::HostAllocator());
                 Image       = VK_NULL_HANDLE;
@@ -8335,15 +8463,14 @@ namespace Lumina::RHI
             List.bComputePipelineBound  = false;
             return;
         }
-        Vk().CmdBindPipeline(List.CommandBuffer, PL.BindPoint, PL.Pipeline);
-        if (PL.BindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)
+        const bool bCompute = PL.BindPoint == VK_PIPELINE_BIND_POINT_COMPUTE;
+        VkPipeline& Bound = bCompute ? List.BoundComputePipeline : List.BoundGraphicsPipeline;
+        if (Bound != PL.Pipeline)
         {
-            List.bComputePipelineBound = true;
+            Vk().CmdBindPipeline(List.CommandBuffer, PL.BindPoint, PL.Pipeline);
+            Bound = PL.Pipeline;
         }
-        else
-        {
-            List.bGraphicsPipelineBound = true;
-        }
+        (bCompute ? List.bComputePipelineBound : List.bGraphicsPipelineBound) = true;
     }
 
     void CmdSetScissor(FCmdListH CL, const FRect& Rect)

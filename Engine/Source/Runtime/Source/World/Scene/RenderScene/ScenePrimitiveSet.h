@@ -55,7 +55,7 @@ namespace Lumina
 
             uint32                          RefCount = 0;
 
-            // Bound instances, not visible ones, since the SPEC_SKINNED variant covers everything the GPU cull can emit into this batch.
+            // Bound instances, not visible ones, since the SPEC_VERTEX_FORMAT variant covers everything the GPU cull can emit into this batch.
             uint32                          SkinnedRefCount = 0;
             uint32                          StaticRefCount = 0;
 
@@ -150,6 +150,8 @@ namespace Lumina
         uint32                              CustomData = 0;
 
         TSharedPtr<FDynamicMeshRenderData>  DynamicRenderData;
+        // The oldest published data still uploading, drawn once its batch lands even if newer data was published since.
+        TSharedPtr<FDynamicMeshRenderData>  PendingDynamicRenderData;
 
         uint32                              ResolveHandle = INVALID_MESH_RESOLVE_HANDLE;
         uint32                              ResolveGeneration = 0;
@@ -450,6 +452,7 @@ namespace Lumina
             // Dynamic mesh data the read let go of, which may be its last reference and so is freed on the game thread.
             TSharedPtr<FDynamicMeshRenderData>  OldDynamicData;
             TSharedPtr<FDynamicMeshRenderData>  NewDynamicData;
+            TSharedPtr<FDynamicMeshRenderData>  OldPendingData;
             // The request it came from, and the primitive it resolved to once every add and remove settled.
             uint32                              Request = 0;
             uint32                              Index = 0;
@@ -641,7 +644,7 @@ namespace Lumina
 
             FEntityRecord& FindOrAdd(ECS::FEntity Entity);
 
-            template <typename TFunc>
+            template <std::invocable<FEntityRecord&> TFunc>
             void ForEach(TFunc&& Func)
             {
                 for (TVector<FEntityRecord>& Page : Pages)

@@ -5,6 +5,7 @@
 #include "Core/Object/Object.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Core/Object/Package/Package.h"
+#include "imgui.h"
 #include "ImGuizmo.h"
 #include "UI/Properties/PropertyTable.h"
 #include "UI/Tools/EditorTool.h"
@@ -67,6 +68,9 @@ namespace Lumina
         NODISCARD CObject* GetPropertyTableObject() const;
 
         FPropertyTable* GetPropertyTable() { return &PropertyTable; }
+
+        // The extensions Target carries, for a tool whose own details never show an asset's base properties.
+        void DrawAssetExtensions(CObject* Target);
         bool HasAsset() const { return Asset.IsValid(); }
 
     protected:
@@ -79,6 +83,10 @@ namespace Lumina
 
         static void DrawGizmoOperationCombo(ImGuizmo::OPERATION& InOutOp);
 
+        // A dockable window drawing DrawAssetExtensions for the tool's own asset.
+        void CreateAssetExtensionsWindow();
+        static constexpr const char* AssetExtensionsWindowName = "Extensions";
+
         // Opens an undo step that snapshots the whole asset, for edits made through a tool's own widgets.
         void BeginAssetTransaction(FName Name);
         void EndAssetTransaction();
@@ -86,6 +94,7 @@ namespace Lumina
         TStrongObjectPtr<CObject>   Asset;
         mutable FFixedString        AssetVirtualPath;
         FPropertyTable              PropertyTable;
+        FPropertyTable              ExtensionsTable;
         uint8                       bAssetLoadBroadcasted : 1;
         uint8                       bOpenedOnAsset : 1;
 
@@ -99,6 +108,7 @@ namespace Lumina
     private:
 
         void SetupPropertyUndo();
+        void SetupExtensionsTable();
         void SetupAutoAssetUndo();
         FObjectSnapshotCommand::FSerializer MakeAssetUndoSerializer();
         void SubscribeToAssetDataChanges();
