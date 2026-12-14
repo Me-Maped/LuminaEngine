@@ -49,6 +49,14 @@ namespace Lumina::Concept
     template<typename T>
     concept ObjectPointee = std::is_class_v<T> && (!IsComplete<T> || IsACObject<T>);
 
+    // The handle templates take this instead: a handle may be declared before its pointee is defined, and
+    // GCC makes it an error for a constraint whose value changes once the type completes -- which IsComplete
+    // does -- to be evaluated twice for one type in a translation unit. So the handles gate on "is a class"
+    // only, and a wrong pointee still fails where the handle is used as a CObject. Reflection traits keep
+    // the strict ObjectPointee.
+    template<typename T>
+    concept ObjectHandlePointee = std::is_class_v<T>;
+
     // Engine types such as FVector3 reflect through a free StaticStruct<T>, so a struct handle can only rule out a CObject.
     template<typename T>
     concept StructPointee = std::is_class_v<T> && (!IsComplete<T> || !IsACObject<T>);

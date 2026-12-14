@@ -1,4 +1,4 @@
-﻿#include "RuntimePCH.h"
+#include "RuntimePCH.h"
 #include "ScriptUnits.h"
 #include "DotNetHost.h"
 #include "Platform/Filesystem/PlatformFilesystem.h"
@@ -52,7 +52,7 @@ namespace Lumina::DotNet
             return Character;
         #endif
         };
-        for (size_t Index = 0; Index < Folder.Len(); ++Index)
+        for (size_t Index = 0; Index < size_t(Folder.Len()); ++Index)
         {
             const char A = Path.GetData()[Index];
             const char B = Folder.GetData()[Index];

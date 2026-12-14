@@ -197,7 +197,7 @@ namespace Lumina
                 // Arrays, atlases and render targets have no single source image to copy or pack.
                 if (Dropped->IsA<CTextureArray>() || Dropped->IsA<CTextureAtlas>() || Dropped->IsA<CTextureRenderTarget>())
                 {
-                    ImGuiX::Notifications::NotifyError(LOC("'{0}' is not a plain texture"), *Dropped->GetName());
+                    ImGuiX::Notifications::NotifyError(LOCF("'{0}' is not a plain texture"), *Dropped->GetName());
                 }
                 else
                 {

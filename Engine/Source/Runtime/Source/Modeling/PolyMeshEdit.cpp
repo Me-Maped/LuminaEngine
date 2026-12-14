@@ -1,6 +1,7 @@
 #include "RuntimePCH.h"
 #include "PolyMeshOps.h"
 
+#include <cfloat>
 #include "Containers/Algorithm.h"
 #include "Containers/HashTable.h"
 #include "PolyGeometry.h"

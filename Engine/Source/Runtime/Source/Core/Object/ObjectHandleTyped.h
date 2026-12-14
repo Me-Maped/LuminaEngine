@@ -9,7 +9,7 @@ namespace Lumina
 {
     
     // Owning reference packed into one word, the object's array entry and a generation tag, so it outlives a freed object safely.
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     class TStrongObjectPtr
     {
     private:
@@ -218,13 +218,13 @@ namespace Lumina
         bool operator==(T* Other) const noexcept { return Get() == Other; }
         bool operator==(std::nullptr_t) const noexcept { return Get() == nullptr; }
 
-        template<Concept::ObjectPointee U> friend class TStrongObjectPtr;
-        template<Concept::ObjectPointee U> friend class TWeakObjectPtr;
+        template<Concept::ObjectHandlePointee U> friend class TStrongObjectPtr;
+        template<Concept::ObjectHandlePointee U> friend class TWeakObjectPtr;
     };
 
     static_assert(sizeof(TStrongObjectPtr<CObject>) == sizeof(uint64));
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     class TWeakObjectPtr
     {
     private:
@@ -339,19 +339,19 @@ namespace Lumina
         bool operator==(std::nullptr_t) const { return !IsValid(); }
         bool operator!=(std::nullptr_t) const { return IsValid(); }
 
-        template<Concept::ObjectPointee U> friend class TWeakObjectPtr;
+        template<Concept::ObjectHandlePointee U> friend class TWeakObjectPtr;
     };
 }
 
 namespace Lumina
 {
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     NODISCARD FORCEINLINE uint64 GetTypeHash(const TStrongObjectPtr<T>& Object) noexcept
     {
         return GetTypeHash(Object.Get());
     }
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     NODISCARD FORCEINLINE uint64 GetTypeHash(const TWeakObjectPtr<T>& Object) noexcept
     {
         return GetTypeHash(Object.GetHandle());

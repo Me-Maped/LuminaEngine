@@ -20,7 +20,7 @@ namespace Lumina
     class CObject;
 
     // An object argument in a call frame, held as a handle to CObject because the class it names may only be forward declared.
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TFrameObject : TStrongObjectPtr<CObject>
     {
         using TStrongObjectPtr<CObject>::TStrongObjectPtr;
@@ -76,7 +76,7 @@ namespace Lumina
             return FPropertyType{ .Kind = Kind, .Flags = FlagsOf<T>() };
         }
 
-        template<typename TValue, Concept::ObjectPointee TClass>
+        template<typename TValue, Concept::ObjectHandlePointee TClass>
         consteval FPropertyType ObjectOf(EPropertyTypeFlags Kind)
         {
             return FPropertyType{ .Kind = Kind, .Flags = FlagsOf<TValue>(), .Link = { .Class = &StaticClass<std::remove_cv_t<TClass>> } };
@@ -164,31 +164,31 @@ namespace Lumina
         static constexpr FPropertyType Value = PropertyTypeTraits::ObjectOf<CClass*, CObject>(EPropertyTypeFlags::Class);
     };
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TPropertyTypeOf<TStrongObjectPtr<T>>
     {
         static constexpr FPropertyType Value = PropertyTypeTraits::ObjectOf<TStrongObjectPtr<T>, T>(EPropertyTypeFlags::Object);
     };
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TPropertyTypeOf<TWeakObjectPtr<T>>
     {
         static_assert(!sizeof(TWeakObjectPtr<T>*), "A TWeakObjectPtr is a handle half the size of the strong pointer an object property reads and writes, so reflect a TStrongObjectPtr instead.");
     };
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TPropertyTypeOf<TFrameObject<T>>
     {
         static constexpr FPropertyType Value = PropertyTypeTraits::ObjectOf<TFrameObject<T>, T>(EPropertyTypeFlags::Object);
     };
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TPropertyTypeOf<TSubclassOf<T>>
     {
         static constexpr FPropertyType Value = PropertyTypeTraits::ObjectOf<TSubclassOf<T>, T>(EPropertyTypeFlags::Class);
     };
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TPropertyTypeOf<TSoftObjectPtr<T>>
     {
         static constexpr FPropertyType Value = PropertyTypeTraits::ObjectOf<TSoftObjectPtr<T>, T>(EPropertyTypeFlags::SoftObject);

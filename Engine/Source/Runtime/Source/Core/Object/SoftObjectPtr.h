@@ -73,7 +73,7 @@ namespace Lumina
 
 
     // The reflector relies on this being layout-identical to FSoftObjectPath, with one member and no vtable.
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     struct TSoftObjectPtr
     {
         TSoftObjectPtr() = default;
@@ -136,7 +136,7 @@ namespace Lumina
         return Path.Hash();
     }
 
-    template<Concept::ObjectPointee T>
+    template<Concept::ObjectHandlePointee T>
     NODISCARD FORCEINLINE uint64 GetTypeHash(const TSoftObjectPtr<T>& Ptr) noexcept
     {
         return GetTypeHash(Ptr.GetSoftPath());
