@@ -16,6 +16,7 @@ namespace Lumina
     class CPrefab;
     class CAnimation;
     struct FAnimationResource;
+    struct FMeshResource;
 
     /** How a source file's light intensities are interpreted when they become light components. */
     REFLECT()
@@ -35,6 +36,19 @@ namespace Lumina
         None,
         TriangleMesh,
         ConvexHull,
+    };
+
+    REFLECT()
+    struct EDITOR_API SImportMaterialOverride
+    {
+        GENERATED_BODY()
+
+        // Wildcards over the material names in the source file.
+        PROPERTY(Editable)
+        FString SourceMaterial;
+
+        PROPERTY(Editable)
+        TStrongObjectPtr<CMaterialInterface> Material;
     };
 
     /**
@@ -79,6 +93,10 @@ namespace Lumina
         // Fills every slot of every imported mesh with this material instead of generating any.
         PROPERTY(Editable, Category = "Import")
         TStrongObjectPtr<CMaterialInterface> OverrideMaterial;
+
+        // Each source material matching a pattern gets this material in place of a generated one.
+        PROPERTY(Editable, Category = "Import", TitleProperty = "SourceMaterial")
+        TVector<SImportMaterialOverride> MaterialOverrides;
 
         /** Uniform scale applied to all imported geometry, skeletons and animation translations. */
         PROPERTY(Editable, Category = "Transform", ClampMin = "0.001", ClampMax = "1000.0")
@@ -195,15 +213,19 @@ namespace Lumina
 
         bool ParseSource(const FImportRequest& Request, FString& OutError, FScopedSlowTask* Progress) override;
         void PrepareSettingsPreview() override;
-        void BuildAssets(const FImportRequest& Request, FImportResult& OutResult, FScopedSlowTask* Progress) override;
         void DrawSourcePreview() override;
         void ReleaseSourceData() override;
 
         bool CanReimport(const CStruct* AssetClass) const override;
-        bool ReimportAsset(CObject* Asset, const FImportRequest& Request, FScopedSlowTask* Progress) override;
         FString GetReimportSourcePath(const CObject* Asset) const override;
 
     protected:
+
+        void BuildAssets(const FImportRequest& Request, FImportResult& OutResult, FScopedSlowTask* Progress) override;
+        bool ReimportAsset(CObject* Asset, const FImportRequest& Request, FScopedSlowTask* Progress) override;
+
+        // The material each source material lands as, an override where one matches and the generated instance otherwise.
+        NODISCARD TVector<CMaterialInterface*> ResolveSourceMaterials(const TVector<CMaterialInstance*>& Generated) const;
 
         /**
          * The one stage a format importer supplies: read SourcePath into OutData, already deduplicated.
@@ -227,6 +249,22 @@ namespace Lumina
         // Swaps a freshly imported clip into an existing animation asset, keeping its GUID and authored notifies.
         static void ReplaceAnimationInPlace(CAnimation* Existing, TUniquePtr<FAnimationResource>&& NewClip,
                                             CSkeleton* NewSkeleton);
+
+        // Swaps the parsed clips into the animations beside the mesh, and creates the ones the source gained when animations are imported.
+        void RefreshImportedClips(const FFixedString& MeshPackagePath, CSkeleton* Skeleton, const FImportRequest& Request);
+
+        // Saves Clip as a new animation at Path on the main thread, the way a first import would have made it.
+        static void CreateAnimationAt(const FFixedString& Path, TUniquePtr<FAnimationResource>&& Clip, CSkeleton* Skeleton);
+
+        // Regenerates the materials beside the mesh and points every slot still holding an imported material at its new one.
+        void RefreshImportedMaterials(const FFixedString& MeshFolder, const FString& MeshName, const FMeshResource& NewResource,
+                                      const TVector<int16>& SlotToSource, TVector<TStrongObjectPtr<CMaterialInterface>>& InOutMaterials);
+
+        // Cooks the parsed images, recooking in place any existing texture whose source bytes changed.
+        TVector<CTexture*> ImportSourceImages(const FFixedString& TexturesDir, TVector<TStrongObjectPtr<CObject>>& OutCreated,
+                                              TVector<TStrongObjectPtr<CObject>>& OutRecooked);
+
+        static bool SourceBytesChanged(CTexture* Texture, const Import::Mesh::FSourceImage& Image);
 
         /**
          * Builds the scene prefab from SourceData.SceneNodes and the meshes just created. ResourceToMesh is

@@ -777,6 +777,12 @@ namespace Lumina
         Object          = InObject;
     }
 
+    bool IsEditorOnlyObject(const CObject* Object)
+    {
+        const CClass* Class = Object->GetClass();
+        return Class != nullptr && Class->GetPackage() != nullptr && IsEditorTypePackage(Class->GetPackage()->GetName());
+    }
+
     bool IsEditorTypePackage(const FName& PackageName)
     {
         if (PackageName == FName("/Types/Editor"))
@@ -875,8 +881,8 @@ namespace Lumina
         // FName::ToString returns by value, so bind to locals or the string views dangle.
         const FString NewNameStr = NewName.ToString();
         const FString OldNameStr = GetName().ToString();
-        FStringView FileName = VFS::FileName(NewNameStr, true);
-        FStringView OldFileName = VFS::FileName(OldNameStr, true);
+        FStringView FileName = VFS::AssetName(NewNameStr);
+        FStringView OldFileName = VFS::AssetName(OldNameStr);
         bool bFileNameDirty = FileName != OldFileName;
 
         if (bFileNameDirty)
@@ -912,7 +918,7 @@ namespace Lumina
     CPackage* CPackage::CreatePackage(FStringView Path)
     {
         // A folder path names no asset, and its object would save as a nameless .lasset that can never load again.
-        if (VFS::FileName(Path, true).IsEmpty())
+        if (VFS::AssetName(Path).IsEmpty())
         {
             LOG_ERROR("CreatePackage: {} names a folder rather than an asset", Path);
             return nullptr;
@@ -1014,7 +1020,7 @@ namespace Lumina
             return false;
         }
 
-        FName PackageFileName = VFS::FileName(Path, true);
+        FName PackageFileName = VFS::AssetName(Path);
 
         TOptional<FObjectExport> Export;
         for (const FObjectExport& E : Exports)
@@ -1057,7 +1063,7 @@ namespace Lumina
 
         (void)PackageToDestroy->FullyLoad();
 
-        FName PackageFileName = VFS::FileName(PackagePath, true);
+        FName PackageFileName = VFS::AssetName(PackagePath);
         FGuid AssetGUID;
         for (const FObjectExport& Export : PackageToDestroy->ExportTable)
         {
@@ -1998,7 +2004,9 @@ namespace Lumina
 
             Export.Offset = Ar.Tell();
 
+            Ar.SetEditorOnlyReferences(IsEditorOnlyObject(Export.Object.Get()));
             Export.Object.Get()->Serialize(Ar);
+            Ar.SetEditorOnlyReferences(false);
             
             Export.Size = Ar.Tell() - Export.Offset;
             
@@ -2124,7 +2132,7 @@ namespace Lumina
         TVector<FGuid> Missing;
         for (const FObjectImport& Import : ImportTable)
         {
-            if (Import.Type == EDependencyType::Hard && FindObjectImpl(Import.ObjectGUID) == nullptr)
+            if (LoadsWithReferrer(Import.Type) && FindObjectImpl(Import.ObjectGUID) == nullptr)
             {
                 Missing.Add(Import.ObjectGUID);
             }
@@ -2353,7 +2361,7 @@ namespace Lumina
                 for (const FAssetDependency& Dep : Data->Dependencies)
                 {
                     // Only what a reference reads back as a live object loads here, and the rest streams when asked for.
-                    if (Dep.Type != EDependencyType::Hard && Dep.Type != EDependencyType::Owned)
+                    if (!LoadsWithReferrer(Dep.Type))
                     {
                         continue;
                     }
@@ -2394,7 +2402,7 @@ namespace Lumina
                 }
                 for (const FObjectImport& Import : Packages[NodeIdx]->ImportTable)
                 {
-                    if (Import.Type != EDependencyType::Hard || IsLoaded(Import.ObjectGUID))
+                    if (!LoadsWithReferrer(Import.Type) || IsLoaded(Import.ObjectGUID))
                     {
                         continue;
                     }

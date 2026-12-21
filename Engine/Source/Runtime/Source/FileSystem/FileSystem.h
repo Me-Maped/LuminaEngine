@@ -40,6 +40,9 @@ namespace Lumina::VFS
     RUNTIME_API FFixedString MakeUniqueFilePath(FStringView BasePath);
     RUNTIME_API FStringView Extension(FStringView Path);
     RUNTIME_API FStringView FileName(FStringView Path, bool bRemoveExtension = false);
+
+    // The asset a package path names, which drops only .lasset because a dot inside an asset name is part of it.
+    RUNTIME_API FStringView AssetName(FStringView PackagePath);
     RUNTIME_API bool Remove(FStringView Path);
     RUNTIME_API int64 Size(FStringView Path);
     RUNTIME_API bool RemoveAll(FStringView Path);
@@ -48,7 +51,6 @@ namespace Lumina::VFS
     RUNTIME_API bool CreateDir(FStringView Path);
     RUNTIME_API bool IsUnderDirectory(FStringView Parent, FStringView Path);
     RUNTIME_API bool IsDirectory(FStringView Path);
-    RUNTIME_API bool IsLuminaAsset(FStringView Path);
     RUNTIME_API FStringView Parent(FStringView Path, bool bRemoveTrailingSlash = false);
 
     RUNTIME_API bool ReadFile(TVector<uint8>& Result, FStringView Path);
@@ -68,8 +70,6 @@ namespace Lumina::VFS
     RUNTIME_API bool AtomicWriteFileSpliced(FStringView Path, TSpan<const uint8> Prefix,
                                             FStringView SrcPath, int64 SrcOffset, int64 SrcSize,
                                             TSpan<const uint8> Suffix);
-
-    RUNTIME_API void PlatformOpen(FStringView Path);
 
     RUNTIME_API bool Exists(FStringView Path);
 

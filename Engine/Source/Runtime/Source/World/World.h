@@ -160,6 +160,7 @@ namespace Lumina
         //~ Construction and the CObject contract.
 
         CWorld();
+        ~CWorld() override;
 
         void Serialize(FArchive& Ar) override;
 
@@ -256,14 +257,14 @@ namespace Lumina
 
         //~ Time, pausing and dilation.
 
-        FUNCTION()
+        FUNCTION(ScriptInternal)
         double GetWorldDeltaTime() const { return DeltaTime; }
 
         // The frame's time before dilation, for things such as cinematics that keep pace with the clock.
         FUNCTION()
         double GetRealDeltaTime() const { return RealDeltaTime; }
 
-        FUNCTION()
+        FUNCTION(ScriptInternal)
         double GetTimeSinceWorldCreation() const { return TimeSinceCreation; }
 
         // Pauses systems and physics, while UI and systems in EUpdateStage::Paused keep running.
@@ -288,6 +289,7 @@ namespace Lumina
         FUNCTION()
         void SetTimeDilation(float Dilation);
 
+        // World time scale, below 1 for slow motion and above 1 to speed up. Never below 0.
         FUNCTION()
         float GetTimeDilation() const;
 
@@ -646,61 +648,61 @@ namespace Lumina
 
         //~ Engine subsystems, the grouped API, read in C# as World.Physics and the like. Never null.
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CPhysicsSubsystem* GetPhysics();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CInputSubsystem* GetInput();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CTweenSubsystem* GetTweens();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CTimerSubsystem* GetTimers();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CMessageSubsystem* GetMessageBus();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CAnimationSubsystem* GetAnimation();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CCameraSubsystem* GetCamera();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CNavigationSubsystem* GetNavigation();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CPerceptionSubsystem* GetPerception();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CSequenceSubsystem* GetSequences();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CNetSubsystem* GetNet();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CUISubsystem* GetUI();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CDebugSubsystem* GetDebug();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CSpawnSubsystem* GetSpawner();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CEnvironmentSubsystem* GetEnvironment();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CSaveGameSubsystem* GetSaveGames();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CSplineSubsystem* GetSplines();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CSessionSubsystem* GetSessions();
 
-        FUNCTION(ScriptProperty)
+        FUNCTION(ScriptProperty, NotNull)
         CLevelStreamingSubsystem* GetLevelStreaming();
 
         //~ Physics.
@@ -766,11 +768,13 @@ namespace Lumina
         //~ Debug drawing, where the drawing calls themselves live on GetDebug.
 
         NODISCARD FWorldDebugInterface* GetDebugInterface() { return &DebugInterface; }
+        // For editor marks such as selection visualizers, which a game view leaves out.
+        NODISCARD FWorldDebugInterface* GetEditorDebugInterface() { return &EditorDebugInterface; }
 
         void DrawBillboard(int32 ResourceID, const FVector3& Location, float Scale);
 
         // Where this frame's debug drawing goes, or null when the world has no renderer or is suspended.
-        FDebugDrawRenderer* GetDebugDraw() const;
+        FDebugDrawRenderer* GetDebugDraw(bool bEditorOnly = false) const;
 
         //~ Settings and scene folders.
 
@@ -934,6 +938,7 @@ namespace Lumina
 
         // Bound under World.Debug, with its World pointing back here.
         FWorldDebugInterface                DebugInterface;
+        FWorldDebugInterface                EditorDebugInterface;
 
         //~ Context, time and throttling.
 

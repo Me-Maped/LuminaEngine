@@ -95,6 +95,7 @@
 #include "Properties/Customizations/EntityScriptComponentCustomization.h"
 #include "Properties/Customizations/CurveGradientCustomization.h"
 #include "Properties/Customizations/CustomPrimitiveDataCustomization.h"
+#include "Properties/Customizations/MaterialParametersCustomization.h"
 #include "Tools/AssetEditors/ParticleSystemEditor/ParticleParamCustomization.h"
 #include "Tools/AssetEditors/ParticleSystemEditor/ParticleParameterCustomization.h"
 #include "Assets/AssetManager/AssetManager.h"
@@ -141,12 +142,15 @@
 #include "Tools/Debug/ProjectPackagerEditorTool.h"
 #include "Tools/Debug/SettingsEditorTool.h"
 #include "Settings/EditorSettings.h"
+#include <cmath>
 #include "Config/EngineSettings.h"
 #include "Tools/AssetEditors/Animation/AnimationEditorTool.h"
 #include "Tools/AssetEditors/AnimationGraph/AnimationGraphEditorTool.h"
 #include "Tools/AssetEditors/CurveEditor/CurveAssetEditorTool.h"
 #include "Assets/AssetTypes/Material/MaterialParameterCollection.h"
 #include "Tools/AssetEditors/DataAsset/DataAssetEditorTool.h"
+#include "Tools/AssetEditors/ImportPreset/ImportPresetEditorTool.h"
+#include "Tools/Import/ImportPreset.h"
 #include "Assets/AssetTypes/DataTable/DataTable.h"
 #include "Tools/AssetEditors/DataTable/DataTableEditorTool.h"
 #include "Thumbnails/AssetTilePainters.h"
@@ -188,6 +192,7 @@
 #include "World/Scene/RenderScene/RenderScene.h"
 #include "Log/Log.h"
 #include "Containers/StringFormat.h"
+#include "Session/SessionOps.h"
 
 namespace Lumina
 {
@@ -570,8 +575,8 @@ namespace Lumina
         // Plugin DLLs link their own ImGui, so the module manager syncs every plugin that opted in.
         FModuleManager::Get().NotifyImGuiReady(Context, PlotContext);
 
-        // Init ThumbnailManager before world load so engine primitive meshes are in the transient package before deserialization.
-        (void)CThumbnailManager::Get();
+        // Built before the first world loads, so its package hooks see every package from the start.
+        (void)FThumbnailManager::Get();
 
         FConsoleRegistry::Get().RegisterCommand(FConsoleCommand("Impostor.BakeFoliage",
             "Bakes an impostor for every mesh the open world's forests and painted foliage scatter, leaving their packages dirty.", &BakeFoliageImpostorsCommand));
@@ -604,6 +609,7 @@ namespace Lumina
 
         ShortcutLayer.Owner = this;
         Global::GApp->GetEventProcessor().RegisterEventHandler(&ShortcutLayer, (int32)EInputLayer::EditorShortcuts);
+        PlayConsole.Register(Global::GApp->GetEventProcessor());
 
         RegisterBuiltinEditorTools();
         RegisterBuiltinAssetActions();
@@ -649,6 +655,11 @@ namespace Lumina
         PropertyCustomizationRegistry->RegisterPropertyCustomization(SCustomPrimitiveData::StaticStruct()->GetName(), []
         {
            return FCustomPrimDataPropertyCustomization::MakeInstance();
+        });
+
+        PropertyCustomizationRegistry->RegisterPropertyCustomization(SMaterialParameters::StaticStruct()->GetName(), []
+        {
+           return FMaterialParametersCustomization::MakeInstance();
         });
 
         PropertyCustomizationRegistry->RegisterPropertyCustomization(SParticleParameter::StaticStruct()->GetName(), []
@@ -738,6 +749,10 @@ namespace Lumina
             CreateGameViewportTool();
             CGameUserSettings::Get().ApplyQuality();
         });
+        (void)WorldEditorTool->GetOnAddPlayerRequestedDelegate().AddLambda([this]()
+        {
+            AddGamePreviewPlayer();
+        });
         (void)WorldEditorTool->GetOnPreviewStopRequestedDelegate().AddLambda([this]()
         {
             DestroyGameViewportTool();
@@ -789,6 +804,7 @@ namespace Lumina
         FObjectReferenceProviders::Unregister(this);
         CPrefab::SetLoadedWorldRefreshHook({});
         Global::GApp->GetEventProcessor().UnregisterEventHandler(&ShortcutLayer);
+        PlayConsole.Unregister(Global::GApp->GetEventProcessor());
 
         if (AssetDataChangedHandle.IsValid())
         {
@@ -821,7 +837,6 @@ namespace Lumina
             DestroyTool(UpdateContext, EditorTools[0]);
         }
 
-        WorldEditorTool = nullptr;
         ConsoleLogTool = nullptr;
         ImGui::SetCurrentContext(nullptr);
     }
@@ -1145,11 +1160,6 @@ namespace Lumina
             DotNet::RequestScriptReload();
         }
 
-        // A small budget avoids a hitch while cold thumbnails fill in a few per frame.
-        CThumbnailManager::Get().ProcessRenderQueue();
-
-        MaterialCompiles.Tick();
-        ParticleCompiles.Tick();
         ImpostorBaker.Tick();
     }
 
@@ -1207,21 +1217,10 @@ namespace Lumina
         return 1.0 / (double)BackgroundFPS;
     }
 
-    void FEditorUI::DestroyTool(const FUpdateContext& UpdateContext, FEditorTool* Tool)
+    void FEditorUI::OnToolDestroyed(FEditorTool* Tool)
     {
-        const int32 ToolIndex = EditorTools.Find(Tool);
-        ASSERT(ToolIndex != Constants::kIndexNone);
-
-        EditorTools.RemoveAt(ToolIndex);
-
         // Closing a tab is as much a session change as opening one, and is written through the same way.
         ForgetSessionTab(Tool);
-
-        const auto AssetItr = Algo::FindIf(ActiveAssetTools, [Tool](const auto& Pair) { return Pair.Value == Tool; });
-        if (AssetItr != ActiveAssetTools.end())
-        {
-            ActiveAssetTools.Remove(AssetItr);
-        }
 
         const auto FileItr = Algo::FindIf(ActiveFileTools, [Tool](const auto& Pair) { return Pair.Value == Tool; });
         if (FileItr != ActiveFileTools.end())
@@ -1244,18 +1243,6 @@ namespace Lumina
         if (Tool == LastActiveWorldTool)
         {
             LastActiveWorldTool = nullptr;
-        }
-
-        Tool->Deinitialize(UpdateContext);
-        Memory::Delete(Tool);
-    }
-
-    void FEditorUI::AddPendingTools()
-    {
-        FEditorTool* NewTool = nullptr;
-        while (ToolsPendingAdd.Dequeue(NewTool))
-        {
-            EditorTools.Add(NewTool);
         }
     }
 
@@ -1807,17 +1794,6 @@ namespace Lumina
         }
     }
 
-    FEditorTool* FEditorUI::FinalizeNewTool(FEditorTool* Tool)
-    {
-        if (Tool != nullptr)
-        {
-            Tool->Initialize();
-            ToolsPendingAdd.Enqueue(Tool);
-        }
-
-        return Tool;
-    }
-
     void FEditorUI::RegisterBuiltinEditorTools()
     {
         FEditorToolRegistry& Registry = FEditorToolRegistry::Get();
@@ -1831,6 +1807,7 @@ namespace Lumina
         Registry.RegisterAssetEditor<CMaterialFunction,   FMaterialFunctionEditorTool>(Owner);
         Registry.RegisterAssetEditor<CAnimationGraph,     FAnimationGraphEditorTool>(Owner);
         Registry.RegisterAssetEditor<CDataAsset,          FDataAssetEditorTool>(Owner);
+        Registry.RegisterAssetEditor<CImportPreset,       FImportPresetEditorTool>(Owner);
         Registry.RegisterAssetEditor<CMaterialParameterCollection, FDataAssetEditorTool>(Owner);
         Registry.RegisterAssetEditor<CDataTable,          FDataTableEditorTool>(Owner);
         Registry.RegisterAssetEditor<CPhysicsMaterial,    FPhysicsMaterialEditorTool>(Owner);
@@ -1855,88 +1832,6 @@ namespace Lumina
 
         // File editors, keyed by extension (CObject-less, raw content).
         Registry.RegisterFileEditor<FRmlUiEditorTool>({ ".rml", ".rcss" }, Owner);
-    }
-
-    FEditorTool* FEditorUI::FindAssetEditor(CObject* Asset) const
-    {
-        if (Asset == nullptr)
-        {
-            return nullptr;
-        }
-
-        const auto Itr = ActiveAssetTools.Find(Asset);
-        return Itr != nullptr ? (*Itr) : nullptr;
-    }
-
-    void FEditorUI::ForEachTab(const TFunction<void(const FTabInfo&)>& Functor) const
-    {
-        for (FEditorTool* Tool : EditorTools)
-        {
-            if (Tool == nullptr)
-            {
-                continue;
-            }
-
-            FTabInfo Info;
-            Info.Name      = FString(*Tool->GetToolName());
-            Info.bUnsaved  = Tool->IsUnsavedDocument();
-            Info.bFocused  = Tool == LastActiveTool;
-            Info.bClosable = CanCloseTool(Tool);
-
-            // The window name carries an icon glyph, so the id after ### is what a caller can retype.
-            const int32 Hash = Info.Name.Find("###");
-            Info.Id = Hash == Constants::kIndexNone ? Info.Name : Info.Name.Mid(Hash + 3);
-
-            for (const auto& [Asset, OpenTool] : ActiveAssetTools)
-            {
-                if (OpenTool == Tool && Asset != nullptr)
-                {
-                    Info.AssetGuid = FString(*Asset->GetGUID().ToString());
-                    break;
-                }
-            }
-
-            Functor(Info);
-        }
-    }
-
-    FEditorTool* FEditorUI::FindTab(FStringView Name, FString& OutError) const
-    {
-        FEditorTool* Partial = nullptr;
-        int32 PartialCount = 0;
-
-        for (FEditorTool* Tool : EditorTools)
-        {
-            if (Tool == nullptr)
-            {
-                continue;
-            }
-
-            const FStringView Full(*Tool->GetToolName());
-            const int32 Hash = Full.Find("###");
-            const FStringView Id = Hash == Constants::kIndexNone ? FStringView() : Full.Mid(Hash + 3);
-
-            if (Full == Name || (!Id.IsEmpty() && Id == Name))
-            {
-                return Tool;
-            }
-
-            if (CodeText::FindIgnoreCase(Full, Name, 0) >= 0)
-            {
-                Partial = Tool;
-                ++PartialCount;
-            }
-        }
-
-        if (PartialCount == 1)
-        {
-            return Partial;
-        }
-
-        OutError = PartialCount == 0
-            ? Lumina::Format(LOCF("No tab is named '{}'."), Name)
-            : Lumina::Format(LOCF("'{}' matches {} tabs; use the id from the tab list."), Name, PartialCount);
-        return nullptr;
     }
 
     bool FEditorUI::FocusTab(FStringView Name, FString& OutError)
@@ -1967,34 +1862,6 @@ namespace Lumina
         }
 
         PendingFloat = FFloatRequest{ FString(*Tool->GetToolName()), ScreenPosition, Size };
-        return true;
-    }
-
-    bool FEditorUI::CloseTab(FStringView Name, bool bDiscardUnsaved, FString& OutError)
-    {
-        FEditorTool* Tool = FindTab(Name, OutError);
-        if (Tool == nullptr)
-        {
-            return false;
-        }
-
-        if (!CanCloseTool(Tool))
-        {
-            OutError = Lumina::Format(LOCF("'{}' cannot be closed."), Name);
-            return false;
-        }
-
-        if (Tool->IsUnsavedDocument())
-        {
-            if (!bDiscardUnsaved)
-            {
-                OutError = Lumina::Format(LOCF("'{}' has unsaved changes. Save it, or pass bDiscardUnsaved."), Name);
-                return false;
-            }
-            Tool->DiscardUnsavedEdits();
-        }
-
-        RequestCloseTool(Tool);
         return true;
     }
 
@@ -2447,27 +2314,6 @@ namespace Lumina
         return ContentBrowser != nullptr ? ContentBrowser->GetSelectedFilePath() : FFixedString();
     }
 
-    void FEditorUI::OnDestroyAsset(CObject* InAsset)
-    {
-        // A scene's undo can restore an instance of the deleted prefab, which then lives on unlinked until the next load culls it.
-        if (InAsset != nullptr && InAsset->IsA<CPrefab>())
-        {
-            bool bCleared = false;
-            for (FEditorTool* Tool : EditorTools)
-            {
-                if (Tool->AsSceneEditor() != nullptr)
-                {
-                    Tool->DiscardUndoHistory();
-                    bCleared = true;
-                }
-            }
-            if (bCleared)
-            {
-                ImGuiX::Notifications::NotifyInfo(LOCF("Undo history was cleared, since it could restore instances of the deleted prefab."));
-            }
-        }
-    }
-
     void FEditorUI::OnAssetDeleted(FStringView AssetPath)
     {
         for (FEditorTool* Tool : EditorTools)
@@ -2478,19 +2324,6 @@ namespace Lumina
                 ToolsPendingDestroy.Enqueue(Tool);
             }
         }
-    }
-
-    FEditorTool* FEditorUI::FindToolByTypeID(uint32 TypeID) const
-    {
-        // The tool list stays under about twenty and this runs at menu-draw frequency, not per frame.
-        for (FEditorTool* Tool : EditorTools)
-        {
-            if (Tool->GetUniqueTypeID() == TypeID)
-            {
-                return Tool;
-            }
-        }
-        return nullptr;
     }
 
     void FEditorUI::EditorToolLayoutCopy(FEditorTool* SourceTool)
@@ -2683,8 +2516,9 @@ namespace Lumina
             }
         }
 
-        // Backtick works like a game console, opening the log ready to type and closing it from the command line.
-        if (ConsoleLogTool != nullptr && ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false) && ImGui::GetIO().KeyMods == ImGuiMod_None)
+        // Backtick works like a game console, opening the log ready to type, unless a play viewport has the key for its own console.
+        if (ConsoleLogTool != nullptr && !PlayConsole.IsOpen() && !FInputViewportRegistry::Get().IsGameOwningInput()
+            && ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false) && ImGui::GetIO().KeyMods == ImGuiMod_None)
         {
             if (FFooterDrawer* ConsoleDrawer = FindDrawerForTool(ConsoleLogTool))
             {
@@ -3139,19 +2973,8 @@ namespace Lumina
         return nullptr;
     }
 
-    bool FEditorUI::CanCloseTool(const FEditorTool* Tool) const
-    {
-        // Matches SubmitToolMainWindow's rule for whether the tab even gets an X button.
-        return Tool != nullptr && Tool != WorldEditorTool;
-    }
-
     void FEditorUI::RequestCloseTool(FEditorTool* Tool)
     {
-        if (!CanCloseTool(Tool))
-        {
-            return;
-        }
-
         // A docked drawer tool goes back to its footer drawer, same as when its own X is pressed.
         if (FFooterDrawer* Drawer = FindDrawerForTool(Tool); Drawer != nullptr)
         {
@@ -3159,7 +2982,7 @@ namespace Lumina
             return;
         }
 
-        ToolsPendingDestroy.Enqueue(Tool);
+        FEditorToolHost::RequestCloseTool(Tool);
     }
 
     void FEditorUI::DrawToolTabContextMenu(FEditorTool* EditorTool)
@@ -3261,6 +3084,117 @@ namespace Lumina
         }
 
         ImGui::EndPopup();
+    }
+
+    void FEditorUI::DrawToolMainViewport(const FUpdateContext& UpdateContext, FEditorTool* Tool)
+    {
+        // Null once ReclaimIdleRenderer has freed it out from under a still-drawn tool.
+        IRenderScene* SceneRenderer = Tool->GetWorld()->GetRenderer();
+
+        ImTextureRef ViewportTexture = ImGuiX::ToImTextureRef(RHI::kInvalidHeapSlot);
+        if (SceneRenderer != nullptr)
+        {
+            // ImGui works in physical pixels here, so the content region is already the right unit.
+            ImVec2 ViewportMin;
+            ImVec2 ViewportAvail;
+            FEditorTool::GetViewportImageRect(ViewportMin, ViewportAvail);
+            uint32 RecordingWidth = 0;
+            uint32 RecordingHeight = 0;
+            const bool bRecording = MovieCapture::GetRecordingSize(SceneRenderer, RecordingWidth, RecordingHeight);
+            const FUIntVector2 Wanted = bRecording ? FUIntVector2(RecordingWidth, RecordingHeight) : FUIntVector2((uint32)ViewportAvail.x, (uint32)ViewportAvail.y);
+
+            // Each new size is a full set of images, so a drag keeps the old ones stretched and asks once the button comes up.
+            if (bRecording || Tool->RequestedViewportSize == FUIntVector2(0u) || !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+            {
+                Tool->RequestedViewportSize = Wanted;
+            }
+            SceneRenderer->SetPrimaryViewSize(Tool->RequestedViewportSize);
+
+            ViewportTexture = ImGuiX::ToImTextureRef(SceneRenderer->GetDisplayResourceID());
+        }
+
+        Tool->bViewportFocused = ImGui::IsWindowFocused();
+        Tool->bViewportHovered = ImGui::IsWindowHovered();
+        Tool->UpdateViewportInput(UpdateContext);
+        Tool->DrawViewport(UpdateContext, ViewportTexture);
+    }
+
+    void FEditorUI::DrawToolViewportContent(const FUpdateContext& UpdateContext, FEditorTool* Tool)
+    {
+        Tool->bPaneHovered = false;
+        Tool->bPaneLooking = false;
+
+        SViewportLayoutSettings* Layout = Tool->GetViewportLayout();
+        const int32 NumPanes = Layout != nullptr ? Math::Min(Layout->Panes.Num(), SViewportLayoutSettings::MaxPanes) : 0;
+        if (NumPanes == 0)
+        {
+            DrawToolMainViewport(UpdateContext, Tool);
+            return;
+        }
+
+        // The panes are child windows, which carry no dock node of their own to hide the tab bar on.
+        if (ImGuiDockNode* DockNode = ImGui::GetWindowDockNode())
+        {
+            DockNode->LocalFlags = ImGuiDockNodeFlags_NoDockingOverMe | ImGuiDockNodeFlags_NoTabBar;
+        }
+
+        constexpr ImGuiWindowFlags PaneFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNavInputs;
+
+        const ImVec2 Origin = ImGui::GetCursorScreenPos();
+        const ImVec2 Avail  = ImGui::GetContentRegionAvail();
+        const bool   bRight = Layout->Dock == EViewportPaneDock::Right;
+        const float  Gap    = std::round(4.0f * ImGuiX::GetUIScale());
+        const float  Span   = Math::Max((bRight ? Avail.x : Avail.y) - Gap, 64.0f);
+        const float  Main   = std::floor(Math::Clamp(Layout->MainShare, 0.2f, 0.85f) * Span);
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+
+        ImGui::SetCursorScreenPos(Origin);
+        if (ImGui::BeginChild("##MainView", bRight ? ImVec2(Main, Avail.y) : ImVec2(Avail.x, Main), ImGuiChildFlags_None, PaneFlags))
+        {
+            DrawToolMainViewport(UpdateContext, Tool);
+        }
+        ImGui::EndChild();
+
+        const ImVec2 SplitMin = bRight ? ImVec2(Origin.x + Main, Origin.y) : ImVec2(Origin.x, Origin.y + Main);
+        const ImVec2 SplitSize = bRight ? ImVec2(Gap, Avail.y) : ImVec2(Avail.x, Gap);
+        ImGui::SetCursorScreenPos(SplitMin);
+        ImGui::InvisibleButton("##ViewSplit", SplitSize);
+        const bool bSplitHot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (bSplitHot)
+        {
+            ImGui::SetMouseCursor(bRight ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeNS);
+        }
+        if (ImGui::IsItemActive())
+        {
+            const float Along = bRight ? ImGui::GetMousePos().x - Origin.x : ImGui::GetMousePos().y - Origin.y;
+            Layout->MainShare = Math::Clamp(Along / Span, 0.2f, 0.85f);
+        }
+        if (ImGui::IsItemDeactivated())
+        {
+            Tool->OnViewportLayoutEdited();
+        }
+        ImGui::GetWindowDrawList()->AddRectFilled(SplitMin, ImVec2(SplitMin.x + SplitSize.x, SplitMin.y + SplitSize.y),
+            EditorColors::U32(bSplitHot ? EditorColors::Accent() : EditorColors::PanelBg()));
+
+        const ImVec2 PanesMin = bRight ? ImVec2(SplitMin.x + Gap, Origin.y) : ImVec2(Origin.x, SplitMin.y + Gap);
+        const ImVec2 PanesSize = bRight ? ImVec2(Avail.x - Main - Gap, Avail.y) : ImVec2(Avail.x, Avail.y - Main - Gap);
+        const float  Each = std::floor(((bRight ? PanesSize.y : PanesSize.x) - Gap * (float)(NumPanes - 1)) / (float)NumPanes);
+
+        for (int32 Index = 0; Index < NumPanes; ++Index)
+        {
+            const float Offset = (Each + Gap) * Index;
+            ImGui::SetCursorScreenPos(bRight ? ImVec2(PanesMin.x, PanesMin.y + Offset) : ImVec2(PanesMin.x + Offset, PanesMin.y));
+            ImGui::PushID(Index);
+            if (ImGui::BeginChild("##ViewPane", bRight ? ImVec2(PanesSize.x, Each) : ImVec2(Each, PanesSize.y), ImGuiChildFlags_None, PaneFlags))
+            {
+                Tool->DrawViewportPane(UpdateContext, Index);
+            }
+            ImGui::EndChild();
+            ImGui::PopID();
+        }
+
+        ImGui::PopStyleVar();
     }
 
     void FEditorUI::DrawToolContents(const FUpdateContext& UpdateContext, FEditorTool* Tool)
@@ -3529,30 +3463,7 @@ namespace Lumina
                         {
                             ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
 
-                            // Null once ReclaimIdleRenderer has freed it out from under a still-drawn tool.
-                            IRenderScene* SceneRenderer = Tool->GetWorld()->GetRenderer();
-
-                            ImTextureRef ViewportTexture = ImGuiX::ToImTextureRef(RHI::kInvalidHeapSlot);
-                            if (SceneRenderer != nullptr)
-                            {
-                                // ImGui works in physical pixels here, so the content region is already the right unit.
-                                ImVec2 ViewportMin;
-                                ImVec2 ViewportAvail;
-                                FEditorTool::GetViewportImageRect(ViewportMin, ViewportAvail);
-                                uint32 RecordingWidth = 0;
-                                uint32 RecordingHeight = 0;
-                                const bool bRecording = MovieCapture::GetRecordingSize(SceneRenderer, RecordingWidth, RecordingHeight);
-                                SceneRenderer->SetPrimaryViewSize(bRecording
-                                    ? FUIntVector2(RecordingWidth, RecordingHeight)
-                                    : FUIntVector2((uint32)ViewportAvail.x, (uint32)ViewportAvail.y));
-
-                                ViewportTexture = ImGuiX::ToImTextureRef(SceneRenderer->GetDisplayResourceID());
-                            }
-
-                            Tool->bViewportFocused = ImGui::IsWindowFocused();
-                            Tool->bViewportHovered = ImGui::IsWindowHovered();
-                            Tool->UpdateViewportInput(UpdateContext);
-                            Tool->DrawViewport(UpdateContext, ViewportTexture);
+                            DrawToolViewportContent(UpdateContext, Tool);
                         }
 
                         ImGui::End();
@@ -3567,30 +3478,7 @@ namespace Lumina
 
                         if (DrawViewportWindow)
                         {
-                            // Null once ReclaimIdleRenderer has freed it out from under a still-drawn tool.
-                            IRenderScene* SceneRenderer = Tool->GetWorld()->GetRenderer();
-
-                            ImTextureRef ViewportTexture = ImGuiX::ToImTextureRef(RHI::kInvalidHeapSlot);
-                            if (SceneRenderer != nullptr)
-                            {
-                                // ImGui works in physical pixels here, so the content region is already the right unit.
-                                ImVec2 ViewportMin;
-                                ImVec2 ViewportAvail;
-                                FEditorTool::GetViewportImageRect(ViewportMin, ViewportAvail);
-                                uint32 RecordingWidth = 0;
-                                uint32 RecordingHeight = 0;
-                                const bool bRecording = MovieCapture::GetRecordingSize(SceneRenderer, RecordingWidth, RecordingHeight);
-                                SceneRenderer->SetPrimaryViewSize(bRecording
-                                    ? FUIntVector2(RecordingWidth, RecordingHeight)
-                                    : FUIntVector2((uint32)ViewportAvail.x, (uint32)ViewportAvail.y));
-
-                                ViewportTexture = ImGuiX::ToImTextureRef(SceneRenderer->GetDisplayResourceID());
-                            }
-
-                            Tool->bViewportFocused = ImGui::IsWindowFocused();
-                            Tool->bViewportHovered = ImGui::IsWindowHovered();
-                            Tool->UpdateViewportInput(UpdateContext);
-                            Tool->DrawViewport(UpdateContext, ViewportTexture);
+                            DrawToolViewportContent(UpdateContext, Tool);
                         }
 
                         ImGui::End();
@@ -3680,26 +3568,52 @@ namespace Lumina
         const int32 NumPlayers = WorldEditorTool->GetPIEPlayerCount();
         for (int32 PlayerIndex = 1; PlayerIndex < NumPlayers; ++PlayerIndex)
         {
-            // Each call duplicates the editor source world -> an independent, self-contained PIE world.
-            CWorld* PreviewWorld = WorldEditorTool->StartPlayerWorld(Source, PlayerIndex);
-            if (PreviewWorld == nullptr)
-            {
-                LOG_WARN("Failed to start PIE world for player {}", PlayerIndex + 1);
-                continue;
-            }
-
-            if (CVarPIEClientBots.GetValue())
-            {
-                if (FWorldContext* BotContext = Global::GWorldManager->FindContext(PreviewWorld))
-                {
-                    BotContext->bBot = true;
-                }
-            }
-
-            // The tool owns the world, and PlayerIndex is the client number with player 1 in the main viewport.
-            FGamePreviewTool* Tool = CreateTool<FGamePreviewTool>(this, PreviewWorld, PlayerIndex);
-            ExtraGamePreviews.Emplace(PreviewWorld, Tool);
+            StartGamePreviewPlayer(Source, PlayerIndex);
         }
+    }
+
+    void FEditorUI::AddGamePreviewPlayer()
+    {
+        CWorld* Source = WorldEditorTool != nullptr ? WorldEditorTool->GetPIESourceWorld() : nullptr;
+        if (Source == nullptr)
+        {
+            return;
+        }
+
+        // The lowest free number, so closing a client window frees its number for the next one.
+        for (int32 PlayerIndex = 1; PlayerIndex < FWorldEditorTool::MaxPlayers; ++PlayerIndex)
+        {
+            if (!Algo::AnyOf(ExtraGamePreviews, [PlayerIndex](const FExtraGamePreview& Preview) { return Preview.PlayerIndex == PlayerIndex; }))
+            {
+                StartGamePreviewPlayer(Source, PlayerIndex);
+                return;
+            }
+        }
+        LOG_WARN("Play already has {} players, the most it takes.", FWorldEditorTool::MaxPlayers);
+    }
+
+    bool FEditorUI::StartGamePreviewPlayer(CWorld* Source, int32 PlayerIndex)
+    {
+        // Each call duplicates the editor source world, giving an independent, self-contained PIE world.
+        CWorld* PreviewWorld = WorldEditorTool->StartPlayerWorld(Source, PlayerIndex);
+        if (PreviewWorld == nullptr)
+        {
+            LOG_WARN("Failed to start PIE world for player {}", PlayerIndex + 1);
+            return false;
+        }
+
+        if (CVarPIEClientBots.GetValue())
+        {
+            if (FWorldContext* BotContext = Global::GWorldManager->FindContext(PreviewWorld))
+            {
+                BotContext->bBot = true;
+            }
+        }
+
+        // The tool owns the world, and PlayerIndex is the client number with player 1 in the main viewport.
+        FGamePreviewTool* Tool = CreateTool<FGamePreviewTool>(this, PreviewWorld, PlayerIndex);
+        ExtraGamePreviews.Emplace(PreviewWorld, Tool, PlayerIndex);
+        return true;
     }
 
     void FEditorUI::DestroyGameViewportTool()
@@ -3713,11 +3627,6 @@ namespace Lumina
             }
         }
         ExtraGamePreviews.Reset();
-    }
-
-    void FEditorUI::HandleUserInput(const FUpdateContext& UpdateContext)
-    {
-        
     }
 
     void FEditorUI::OpenAssetSearchModal()
@@ -3890,7 +3799,7 @@ namespace Lumina
                         // A miss starts the async resolve and draws the generic icon, same as the content browser tiles.
                         ImTextureRef Thumbnail = ImGuiX::ToImTextureRef(GenericAssetIcon);
                         FPackageThumbnail* Ready = Entry.OpenAs == EOpenAs::Package
-                            ? CThumbnailManager::Get().GetThumbnailForPackage(Entry.PathName) : nullptr;
+                            ? FThumbnailManager::Get().GetThumbnailForPackage(Entry.PathName) : nullptr;
                         if (Ready != nullptr)
                         {
                             Thumbnail = ImGuiX::ToImTextureRef(Ready->LoadedImage);
@@ -3995,34 +3904,6 @@ namespace Lumina
         PendingQuitFrames = QuitDelayFrames;
     }
 
-    FEditorUI::FSaveAllResult FEditorUI::SaveAllDirtyPackagesSilently()
-    {
-        FSaveAllResult Result;
-        MaterialCompiles.FinishPendingRecompiles();
-
-        // Same routing as Save All, so an open tool still does its type-specific save work.
-        for (CPackage* Package : GatherUnsavedPackages())
-        {
-            if (FEditorTool* Tool = FindToolForPackage(Package))
-            {
-                Tool->OnSave();
-            }
-            else if (IsPackageUnsaved(Package))
-            {
-                (void)CPackage::SavePackage(Package, Package->GetPackagePath());
-            }
-
-            if (IsPackageUnsaved(Package))
-            {
-                Result.FailedPaths.Emplace(*Package->GetPackagePath());
-                continue;
-            }
-            ++Result.Saved;
-        }
-
-        return Result;
-    }
-
     void FEditorUI::OpenPropertyMatrix(TVector<FGuid> Assets)
     {
         CreateTool<FPropertyMatrixTool>(this, Move(Assets));
@@ -4031,55 +3912,12 @@ namespace Lumina
     // Loading migrates an older package only in memory, so each one an older engine wrote is saved back in the current format.
     void FEditorUI::ResaveAllAssets()
     {
-        const bool bEngineContentWritable = !Paths::IsInstalledBuild();
-        THashSet<FName> Seen;
-        TVector<FFixedString> PackagePaths;
-        for (const FAssetDataPtr& Data : FAssetRegistry::Get().FindByPredicate([](const FAssetData&) { return true; }))
-        {
-            const bool bEngineContent = FStringView(*Data->Path, Data->Path.Len()).StartsWith("/Engine/");
-            if ((bEngineContentWritable || !bEngineContent) && Seen.TryAdd(FName(Data->Path)))
-            {
-                PackagePaths.Add(Data->Path);
-            }
-        }
-
-        const int32 CurrentVersion = Global::GPackageFileLuminaVersion.FileVersion;
-        int32 Resaved = 0;
-        int32 Failed  = 0;
-        FScopedSlowTask Task((float)PackagePaths.Num(), "Resave All Assets", "Checking package versions...");
-        for (const FFixedString& Path : PackagePaths)
-        {
-            Task.EnterProgressFrame(1.0f, *Path);
-
-            TVector<uint8>  Binary;
-            FPackageHeader  Header{};
-            if (!CPackage::ReadPackageContainer(Path, Binary, Header))
-            {
-                ++Failed;
-                continue;
-            }
-            if (Header.Version >= CurrentVersion)
-            {
-                continue;
-            }
-
-            CPackage* Package = CPackage::LoadPackage(Path);
-            const bool bLoaded = Package != nullptr && Package->FullyLoad();
-            MaterialCompiles.FinishPendingRecompiles();
-            if (!bLoaded || !CPackage::SavePackage(Package, Path))
-            {
-                LOG_ERROR("Resave All Assets could not resave '{}', saved by engine version {}.", *Path, Header.Version);
-                ++Failed;
-                continue;
-            }
-            ++Resaved;
-        }
-        LOG_INFO("Resave All Assets rewrote {} of {} packages in engine version {}, and {} failed.", Resaved, PackagePaths.Num(), CurrentVersion, Failed);
+        (void)SessionOps::ResavePackages(FStringView(), false, false);
     }
 
     void FEditorUI::SaveAllDirtyPackages()
     {
-        MaterialCompiles.FinishPendingRecompiles();
+        Global::GEditorEngine->GetMaterialCompiles().FinishPendingRecompiles();
         SavePackages(GatherUnsavedPackages());
     }
 
@@ -4164,66 +4002,6 @@ namespace Lumina
         {
             OpenUnsavedChangesDialog(Move(DirtyPackages), Move(FileTools));
         }
-    }
-
-    bool FEditorUI::IsPackageUnsaved(const CPackage* Package) const
-    {
-        // A package awaiting the deferred destroy drain has nothing to save.
-        if (Package == nullptr || Package->HasAnyFlag(OF_MarkedDestroy))
-        {
-            return false;
-        }
-        if (Package->IsDirty())
-        {
-            return true;
-        }
-
-        const FEditorTool* Tool = FindToolForPackage(Package);
-        CWorld* ToolWorld = Tool != nullptr ? Tool->GetWorld() : nullptr;
-        return ToolWorld != nullptr && ToolWorld->GetPackage() == Package && !ToolWorld->GetExternalEntityChanges().IsEmpty();
-    }
-
-    TVector<CPackage*> FEditorUI::GatherUnsavedPackages() const
-    {
-        TVector<CPackage*> Packages;
-        for (TObjectIterator<CPackage> Itr; Itr; ++Itr)
-        {
-            CPackage* Package = *Itr;
-            if (!Package->HasAnyFlag(OF_MarkedDestroy) && Package->IsDirty())
-            {
-                Packages.Add(Package);
-            }
-        }
-
-        for (FEditorTool* Tool : EditorTools)
-        {
-            CWorld* ToolWorld = Tool != nullptr ? Tool->GetWorld() : nullptr;
-            CPackage* WorldPackage = ToolWorld != nullptr ? ToolWorld->GetPackage() : nullptr;
-            if (!Algo::Contains(Packages, WorldPackage) && IsPackageUnsaved(WorldPackage))
-            {
-                Packages.Add(WorldPackage);
-            }
-        }
-        return Packages;
-    }
-
-    FEditorTool* FEditorUI::FindToolForPackage(const CPackage* Package) const
-    {
-        for (const auto& [Asset, Tool] : ActiveAssetTools)
-        {
-            if (Asset != nullptr && Tool != nullptr && Asset->GetPackage() == Package)
-            {
-                return Tool;
-            }
-        }
-        for (FEditorTool* Tool : EditorTools)
-        {
-            if (Tool != nullptr && Tool->GetWorld() != nullptr && Tool->GetWorld()->GetPackage() == Package)
-            {
-                return Tool;
-            }
-        }
-        return nullptr;
     }
 
     TVector<FString> FEditorUI::DescribeUnsavedItems(const TVector<FString>& Labels)
@@ -4648,6 +4426,13 @@ namespace Lumina
         ImGui::SetCursorPosY(ImFloor((BarHeight - IconSize) * 0.5f));
         ImGui::Image(LuminaIconTexture, ImVec2(IconSize, IconSize));
         ImGui::SetCursorPosY(RowY);
+
+        ImGuiX::Font::PushFont(ImGuiX::Font::EFont::Small);
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorColors::WithAlpha(EditorColors::TextDim(), 0.6f));
+        ImGuiX::Text("v{}", LUMINA_VERSION);
+        ImGui::PopStyleColor();
+        ImGuiX::Font::PopFont();
+        ImGuiX::TextTooltip("Lumina {}, {} build", LUMINA_VERSION, LUMINA_CONFIGURATION_NAME);
 
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImFloor(ImVec2(12.0f * Scale, 10.0f * Scale)));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImFloor(ImVec2(8.0f * Scale, 8.0f * Scale)));
@@ -5525,67 +5310,6 @@ namespace Lumina
 
             return false;
         }, /*bBlocking=*/true, /*bCloseable=*/false);
-    }
-
-    bool FEditorUI::TryOpenEditorStartupMap()
-    {
-        const FString RawEditorStartupMap = GetDefault<CProjectSettings>()->EditorStartupMap.GetPath();
-        if (RawEditorStartupMap.IsEmpty())
-        {
-            LOG_INFO("No Project.EditorStartupMap set; opening no map.");
-            return true;   // settled, nothing to wait for
-        }
-
-        // Tolerate legacy absolute paths from before the path resolver, same as FEngine::LoadStartupMap.
-        const FFixedString EditorStartupMapFixed = VFS::ResolveToVirtualPath(RawEditorStartupMap);
-        const FString EditorStartupMap(*EditorStartupMapFixed, EditorStartupMapFixed.Len());
-
-        // A map on disk is invisible until discovery walks it, which is why the caller retries.
-        if (FAssetDataPtr Data = FAssetRegistry::Get().GetAssetByPath(EditorStartupMap))
-        {
-            OpenAssetEditor(Data->AssetGUID);
-
-            // OpenAssetEditor returns silently on failure, so logging before the call faked a success.
-            const CWorld* Opened = WorldEditorTool->GetWorld();
-            if (Opened != nullptr && Opened->GetGUID() == Data->AssetGUID)
-            {
-                LOG_DISPLAY("Opened editor startup map '{}' (resolved '{}').",
-                            *RawEditorStartupMap, *EditorStartupMap);
-            }
-            else
-            {
-                LOG_ERROR("Editor startup map '{}' (resolved '{}') did not open; staying on the current world. "
-                          "The package failed to load, or that path is not a world asset.",
-                          *RawEditorStartupMap, *EditorStartupMap);
-            }
-
-            return true;
-        }
-
-        return false;
-    }
-
-    void FEditorUI::VisitObjectReferences(FObjectReferenceVisitor::FSlotFunc Func)
-    {
-        for (FEditorTool* Tool : EditorTools)
-        {
-            if (Tool != nullptr)
-            {
-                Tool->VisitObjectReferences(Func);
-            }
-        }
-
-        // Keyed by the asset, so a repointed key is a rebuilt table since in-place it would sit in its old hash bucket.
-        THashMap<CObject*, FEditorTool*> Rebuilt;
-        Rebuilt.Reserve(ActiveAssetTools.Num());
-        for (const auto& [Asset, Tool] : ActiveAssetTools)
-        {
-            if (CObject* const Replacement = Func(Asset))
-            {
-                Rebuilt.Add(Replacement, Tool);
-            }
-        }
-        ActiveAssetTools = Move(Rebuilt);
     }
 
     void FEditorUI::OnProjectLoaded()

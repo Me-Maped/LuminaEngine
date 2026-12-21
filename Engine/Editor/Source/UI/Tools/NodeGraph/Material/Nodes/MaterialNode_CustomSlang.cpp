@@ -275,12 +275,12 @@ namespace Lumina
     void CMaterialExpression_CustomSlang::RebuildPins()
     {
         // Pin IDs are name-hashed, so they stay stable across save and load.
-        struct FConnSnapshot { FString Name; bool bInput; TVector<CEdNodeGraphPin*> Remotes; };
+        struct FConnSnapshot { FString Name; bool bInput; TVector<FEdNodeGraphPin*> Remotes; };
         TVector<FConnSnapshot> Snapshots;
 
-        auto SnapshotPins = [&](const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins, bool bInput)
+        auto SnapshotPins = [&](const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins, bool bInput)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
             {
                 if (!Pin.IsValid() || !Pin->HasConnection())
                 {
@@ -298,10 +298,10 @@ namespace Lumina
 
         auto ClearDirection = [&](ENodePinDirection Direction)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[(uint32)Direction])
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : NodePins[(uint32)Direction])
             {
-                TVector<CEdNodeGraphPin*> Remotes = Pin->GetConnections();
-                for (CEdNodeGraphPin* Remote : Remotes)
+                TVector<FEdNodeGraphPin*> Remotes = Pin->GetConnections();
+                for (FEdNodeGraphPin* Remote : Remotes)
                 {
                     Remote->RemoveConnection(Pin.Get());
                 }
@@ -318,7 +318,7 @@ namespace Lumina
         for (const SCustomSlangPin& Decl : Inputs)
         {
             const EMaterialInputType T = ToMaterialInputType(Decl.Type);
-            CMaterialInput* Pin = Cast<CMaterialInput>(CreatePin(CMaterialInput::StaticClass(), *Decl.Name, ENodePinDirection::Input));
+            FMaterialInput* Pin = PinCast<FMaterialInput>(CreatePin<FMaterialInput>(*Decl.Name, ENodePinDirection::Input));
             Pin->SetPinName(*Decl.Name);
             Pin->SetInputType(T);
             Pin->SetComponentMask(FullMaskForType(T));
@@ -328,7 +328,7 @@ namespace Lumina
         for (const SCustomSlangPin& Decl : Outputs)
         {
             const EMaterialInputType T = ToMaterialInputType(Decl.Type);
-            CMaterialOutput* Pin = Cast<CMaterialOutput>(CreatePin(CMaterialOutput::StaticClass(), *Decl.Name, ENodePinDirection::Output));
+            FMaterialOutput* Pin = PinCast<FMaterialOutput>(CreatePin<FMaterialOutput>(*Decl.Name, ENodePinDirection::Output));
             Pin->SetPinName(*Decl.Name);
             Pin->SetInputType(T);
             Pin->SetComponentMask(FullMaskForType(T));
@@ -336,18 +336,18 @@ namespace Lumina
         }
 
         // Names are not unique, so a pin takes one snapshot or two would pile onto the first.
-        THashSet<CEdNodeGraphPin*> Restored;
+        THashSet<FEdNodeGraphPin*> Restored;
         for (const FConnSnapshot& Snap : Snapshots)
         {
-            const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins = Snap.bInput ? GetInputPins() : GetOutputPins();
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+            const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins = Snap.bInput ? GetInputPins() : GetOutputPins();
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
             {
                 if (!Pin.IsValid() || Pin->GetPinName() != Snap.Name || Restored.Contains(Pin.Get()) != 0)
                 {
                     continue;
                 }
                 Restored.Add(Pin.Get());
-                for (CEdNodeGraphPin* Remote : Snap.Remotes)
+                for (FEdNodeGraphPin* Remote : Snap.Remotes)
                 {
                     if (Remote != nullptr)
                     {
@@ -463,7 +463,7 @@ namespace Lumina
     void CMaterialExpression_CustomSlang::GenerateDefinition(FMaterialCompiler& Compiler)
     {
         // Compose with any enclosing material-function inline prefix so nested use never collides.
-        const FString Prefix = Compiler.GetCurrentInlinePrefix() + "CS" + Format("{}", GetNodeID()) + "_";
+        const FString Prefix = Compiler.GetCurrentInlinePrefix() + "CS" + Format("{}", GetCodegenIndex()) + "_";
 
         auto EmitError = [&](const FString& Description)
         {
@@ -479,7 +479,7 @@ namespace Lumina
         OutVars.Reserve(CustomOutputPins.Num());
         for (int32 i = 0; i < CustomOutputPins.Num(); ++i)
         {
-            CMaterialOutput* Pin = CustomOutputPins[i];
+            FMaterialOutput* Pin = CustomOutputPins[i];
             const EMaterialInputType T = Pin->InputType;
             const FString Var = Prefix + "out" + Format("{}", i);
 

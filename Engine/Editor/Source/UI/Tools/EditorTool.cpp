@@ -15,6 +15,7 @@
 #include "FileSystem/FileSystem.h"
 #include "Input/InputContext.h"
 #include "Input/InputViewport.h"
+#include "Tools/UI/DevUI/DevConsole.h"
 #include "Log/Log.h"
 #include "Renderer/RHI.h"
 #include "Renderer/RHICore.h"
@@ -22,7 +23,7 @@
 #include "Settings/EditorSettings.h"
 #include "Thumbnails/ThumbnailUtils.h"
 #include "Tools/ComponentVisualizers/ComponentVisualizer.h"
-#include "Tools/PrimitiveManager/PrimitiveManager.h"
+#include "Assets/AssetTypes/Mesh/MeshLibrary.h"
 #include "Tools/Screenshot/MovieCapture.h"
 #include "Tools/UI/ImGui/EditorColors.h"
 #include "Tools/UI/ImGui/ImGuiX.h"
@@ -338,7 +339,7 @@ namespace Lumina
         Options.JointDistance  = EditorToolInternal::CVarSkeletonJointDist.GetValue();
         Options.ShapeDistance  = EditorToolInternal::CVarSkeletonShapeDist.GetValue();
 
-        SkeletonDebugDraw::DrawWorldSkeletons(World.Get(), World->GetDebugInterface(), Options);
+        SkeletonDebugDraw::DrawWorldSkeletons(World.Get(), World->GetEditorDebugInterface(), Options);
     }
 
     void FEditorTool::DrawSkeletonNameLabels(const ImVec2& ViewportOrigin, const ImVec2& ViewportSize)
@@ -660,7 +661,7 @@ namespace Lumina
         ECS::FEntity FloorEntity = World->ConstructEntity("FloorPlane", Transform);
         World->EmplaceComponent<FHideInSceneOutliner>(FloorEntity);
         SStaticMeshComponent& MeshComponent = World->EmplaceComponent<SStaticMeshComponent>(FloorEntity);
-        MeshComponent.SetStaticMesh(CPrimitiveManager::Get().PlaneMesh.Get());
+        MeshComponent.SetStaticMesh(Meshes::GetPrimitiveMesh(EPrimitiveShape::Plane));
         
         return FloorEntity;
     }
@@ -1290,6 +1291,14 @@ namespace Lumina
             Scene->SetDebugTextTopInset(ToolbarBottom * (float)Scene->GetRenderExtent().y / ViewportSize.y);
         }
 
+        if (World != nullptr && World->IsGameWorld() && FInputViewportRegistry::Get().GetActiveViewport() == InputViewport.get())
+        {
+            if (FDevConsole* Console = ToolContext->GetPlayConsole())
+            {
+                Console->Draw(FVector2(WindowPosition.x, WindowPosition.y), FVector2(ViewportSize.x, ViewportSize.y), World.Get());
+            }
+        }
+
         // Not while ejected, since the editor owns the camera and a click is a selection.
         if (World != nullptr && World->IsGameWorld() && !HasEditorCameraControl() && bViewportHovered
             && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
@@ -1384,8 +1393,9 @@ namespace Lumina
             ImGui::SetItemTooltip(LOC("Draws every visualizer in the selected entity's tree, from its root down, not only the selection."));
             ImGui::Separator();
 
-            for (auto&& [Struct, Visualizer] : CComponentVisualizerRegistry::Get().GetVisualizers())
+            for (CComponentVisualizer* Visualizer : CComponentVisualizer::GetVisualizers())
             {
+                CStruct* Struct = Visualizer->GetSupportedComponentType();
                 bool bVisible = !HiddenVisualizerTypes.Contains(Struct);
                 if (ImGui::Checkbox(*Struct->MakeDisplayName(), &bVisible))
                 {
@@ -2284,22 +2294,21 @@ namespace Lumina
 
     void FEditorTool::BeginEditorLookCapture()
     {
-        if (InputViewport == nullptr)
-        {
-            return;
-        }
-        InputViewport->GetContext().SetMouseMode(EMouseMode::Captured);
-        FInputViewportRegistry::Get().ApplyActiveCursorMode();
-        SyncImGuiInputFlags();
+        SetViewportLookCapture(InputViewport.get(), true);
     }
 
     void FEditorTool::EndEditorLookCapture()
     {
-        if (InputViewport == nullptr)
+        SetViewportLookCapture(InputViewport.get(), false);
+    }
+
+    void FEditorTool::SetViewportLookCapture(FInputViewport* Viewport, bool bCaptured)
+    {
+        if (Viewport == nullptr)
         {
             return;
         }
-        InputViewport->GetContext().SetMouseMode(EMouseMode::Normal);
+        Viewport->GetContext().SetMouseMode(bCaptured ? EMouseMode::Captured : EMouseMode::Normal);
         FInputViewportRegistry::Get().ApplyActiveCursorMode();
         SyncImGuiInputFlags();
     }
@@ -2313,7 +2322,8 @@ namespace Lumina
         }
 
         FEditorGridRequest& Grid = GridWorld->GetEntityRegistry().Ctx().GetOrEmplace<FEditorGridRequest>();
-        Grid.bEnabled = HasEditorCameraControl() && bWorldGridEnabled;
+        Grid.bEnabled    = bWorldGridEnabled;
+        Grid.bInMainView = HasEditorCameraControl();
         if (!Grid.bEnabled)
         {
             return;
@@ -2327,38 +2337,11 @@ namespace Lumina
         Grid.MinorColor   = Settings->MinorLineColor;
         Grid.MajorColor   = Settings->MajorLineColor;
 
-        if (Settings->bShowVerticalAxis)
+        if (Settings->bShowVerticalAxis && Grid.bInMainView)
         {
-            GridWorld->GetDebugInterface()->DrawLine(FVector3(0.0f, 0.0f, 0.0f), FVector3(0.0f, Grid.FadeDistance, 0.0f),
+            GridWorld->GetEditorDebugInterface()->DrawLine(FVector3(0.0f, 0.0f, 0.0f), FVector3(0.0f, Grid.FadeDistance, 0.0f),
                                                      FVector4(0.0f, 1.0f, 0.0f, 1.0f), Settings->VerticalAxisThickness);
         }
-    }
-
-    bool FEditorTool::BeginViewportToolbarGroup(char const* GroupID, ImVec2 GroupSize, const ImVec2& Padding)
-    {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, 0xFF2C2C2C);
-        ImGui::PushStyleColor(ImGuiCol_Header, 0xFF2C2C2C);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, 0xFF2C2C2C);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, 0xFF303030);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, 0xFF3A3A3A);
-
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Padding);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
-
-        // Adjust "use available" height to default toolbar height
-        if (GroupSize.y <= 0)
-        {
-            GroupSize.y = ImGui::GetFrameHeight();
-        }
-
-        return ImGui::BeginChild(GroupID, GroupSize, ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
-    }
-
-    void FEditorTool::EndViewportToolbarGroup()
-    {
-        ImGui::EndChild();
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor(5);
     }
 
     void FEditorTool::Internal_CreateViewportTool()
@@ -2374,11 +2357,6 @@ namespace Lumina
         return ToolWindows.EmplaceGetRef(MakeUnique<FToolWindow>(FToolWindow{ .Name = InName, .DrawFunction = DrawFunction, .Options = Options })).get();
     }
 
-    void FEditorTool::RemoveToolWindow(const FName& InName)
-    {
-        ToolWindows.RemoveAll([&](const TUniquePtr<FToolWindow>& Window) { return Window->Name == InName; });
-    }
-    
     void FEditorTool::DrawKeybindsMenu()
     {
         const TVector<FEditorAction>* ModeActions = GetModeActions();
@@ -2469,6 +2447,7 @@ namespace Lumina
     {
         if (!CanTransact())
         {
+            OnPlayEditBegin(Entities, STransformComponent::StaticStruct());
             return;
         }
 
@@ -2491,6 +2470,7 @@ namespace Lumina
     {
         if (!CanTransact())
         {
+            OnPlayEditBegin(Entities, ComponentType);
             return;
         }
 
@@ -2578,6 +2558,7 @@ namespace Lumina
     {
         if (!CanTransact())
         {
+            OnPlayEditEnd();
             return;
         }
 
@@ -2722,7 +2703,7 @@ namespace Lumina
         }
 
         const FVector4 Color(0.35f, 0.85f, 1.0f, 1.0f);
-        FWorldDebugInterface* Draw = World->GetDebugInterface();
+        FWorldDebugInterface* Draw = World->GetEditorDebugInterface();
         Draw->DrawCircle(Hit.Location, Hit.Normal, 0.25f, Color, 2.0f, false);
         Draw->DrawArrow(Hit.Location, Hit.Normal, 0.4f, Color, 2.0f, false, 0.0f, 0.08f);
     }

@@ -73,6 +73,9 @@ namespace Lumina
         bool SetScalarValue(const FName& Name, const float Value) override;
         bool SetVectorValue(const FName& Name, const FVector4& Value) override;
         bool GetParameterValue(EMaterialParameterType Type, const FName& Name, SMaterialParameter& Param) override;
+
+        // The parameter declared under Name, whatever its type. Null when the last compile declared none.
+        const SMaterialParameter* FindParameter(const FName& Name) const { return ParameterLookup.Find(Name); }
         uint64 GetStaticSwitchKey() const override { return GetDefaultStaticSwitchKey(); }
         uint32 GetResolvedTextureSlot(uint32 Index) override { return ResolveTextureSlot(Index); }
         CTexture* GetTextureParameterTexture(const FName& Name, uint32 Index) override;
@@ -292,7 +295,7 @@ namespace Lumina
         void BindParameterCollections();
         void RebuildParameterLookup();
 
-        // The library owns the bytecode once committed, and a cooked build never recompiles.
+        // The library owns the bytecode once committed, and the cache store and the cook gather it back from there.
         void DropCommittedBinaries();
 
         // Guards Stages, Permutations and DefaultEntries, which a compile writes from a worker per stage.

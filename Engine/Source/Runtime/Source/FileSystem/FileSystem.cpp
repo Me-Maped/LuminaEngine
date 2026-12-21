@@ -127,15 +127,17 @@ namespace Lumina::VFS
         return It != nullptr && !It->IsEmpty();
     }
 
+    // Only the file name is searched, so a dot in a folder name is not taken for an extension.
     FStringView Extension(FStringView Path)
     {
-        int32 Dot = Path.FindLastOf('.');
+        const FStringView File = FileName(Path, false);
+        const int32 Dot = File.FindLastOf('.');
         if (Dot == Constants::kIndexNone)
         {
             return {};
         }
 
-        return Path.Mid(Dot);
+        return File.Mid(Dot);
     }
 
     FStringView FileName(FStringView Path, bool bRemoveExtension)
@@ -154,6 +156,13 @@ namespace Lumina::VFS
         }
 
         return Move(FilePart);
+    }
+
+    FStringView AssetName(FStringView PackagePath)
+    {
+        constexpr FStringView PackageExtension = ".lasset";
+        const FStringView Name = FileName(PackagePath);
+        return HasExtension(Name, PackageExtension) ? Name.Mid(0, Name.Len() - PackageExtension.Len()) : Name;
     }
 
     bool Remove(FStringView Path)
@@ -251,11 +260,6 @@ namespace Lumina::VFS
         {
             return FS.IsDirectory(Path);
         });
-    }
-
-    bool IsLuminaAsset(FStringView Path)
-    {
-        return Extension(Path) == ".lasset";
     }
 
     FStringView Parent(FStringView Path, bool bRemoveTrailingSlash)
@@ -359,17 +363,6 @@ namespace Lumina::VFS
         });
     }
 
-    void PlatformOpen(FStringView Path)
-    {
-        Detail::VisitFileSystems(Path, [&](IFileSystem& FS)
-        {
-            if (FS.Exists(Path))
-            {
-                FS.PlatformOpen(Path);
-            }
-        });
-    }
-
     bool Exists(FStringView Path)
     {
         return Detail::VisitFileSystems(Path, [&](IFileSystem& FS)
@@ -412,13 +405,7 @@ namespace Lumina::VFS
 
     FStringView RemoveExtension(FStringView Path)
     {
-        int32 Dot = Path.FindLastOf(".");
-        if (Dot != Constants::kIndexNone)
-        {
-            return Path.Mid(0, Dot);
-        }
-
-        return Path;
+        return Path.LeftChop(Extension(Path).Len());
     }
 
     bool Rename(FStringView Old, FStringView New)

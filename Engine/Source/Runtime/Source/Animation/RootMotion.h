@@ -33,6 +33,28 @@ namespace Lumina
         // Pins the root bone to its bind-pose local transform so the mesh never drifts (the "lock").
         RUNTIME_API void PinRootToBindPose(FPose& Pose, const FSkeletonResource* Skeleton, int32 RootIndex);
 
+        // A root resting off the skeleton origin is a body bone such as the hips, so a lock pins only its ground-plane drift.
+        inline bool IsBodyRoot(const FVector3& BindTranslation)
+        {
+            return Math::Length(BindTranslation) > 1e-3f;
+        }
+
+        // Keeps a body root's sampled height, lean and sway but its bind position on the ground and its bind heading.
+        inline void PinBodyRoot(const FVector3& BindT, const FQuat& BindR, FVector3& T, FQuat& R)
+        {
+            T = FVector3(BindT.x, T.y, BindT.z);
+
+            // A clip made on another body carries that body's resting heading, which would turn this one.
+            const FQuat Delta = R * Math::Inverse(BindR);
+            const float TwistLength = std::sqrt(Delta.y * Delta.y + Delta.w * Delta.w);
+            if (TwistLength < 1e-6f)
+            {
+                return;
+            }
+            const FQuat Twist(Delta.w / TwistLength, 0.0f, Delta.y / TwistLength, 0.0f);
+            R = Math::Normalize(Delta * Math::Inverse(Twist) * BindR);
+        }
+
         // Component-space delta applied as E_new = E_prev * Delta, plus one full cycle per whole loop a looping advance spanned.
         RUNTIME_API FRootMotionDelta ExtractRootDelta(const CAnimation* Animation,
                                                       FSkeletonResource* Skeleton,

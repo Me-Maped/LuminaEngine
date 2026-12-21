@@ -98,7 +98,7 @@ namespace Lumina
 
     void CMaterialFunctionOutput::BuildNode()
     {
-        Input = Cast<CMaterialInput>(CreatePin(CMaterialInput::StaticClass(), "Value", ENodePinDirection::Input));
+        Input = PinCast<FMaterialInput>(CreatePin<FMaterialInput>("Value", ENodePinDirection::Input));
         Input->SetPinName("Value");
         Input->SetComponentMask(FullMaskForType(ToMaterialInputType(OutputType)));
     }
@@ -150,7 +150,7 @@ namespace Lumina
         for (int32 Index = 0; Index < InputCount; ++Index)
         {
             const SMaterialFunctionInput& Input = Fn->GetInputs()[Index];
-            const CMaterialInput* Pin = FunctionInputPins[Index];
+            const FMaterialInput* Pin = FunctionInputPins[Index];
             if (Pin == nullptr || Pin->GetPinName() != *Input.Name || CachedInputTypes[Index] != Input.Type)
             {
                 return true;
@@ -160,7 +160,7 @@ namespace Lumina
         for (int32 Index = 0; Index < OutputCount; ++Index)
         {
             const SMaterialFunctionOutput& Output = Fn->GetOutputs()[Index];
-            const CMaterialOutput* Pin = FunctionOutputPins[Index];
+            const FMaterialOutput* Pin = FunctionOutputPins[Index];
             if (Pin == nullptr || Pin->GetPinName() != *Output.Name || CachedOutputTypes[Index] != Output.Type)
             {
                 return true;
@@ -173,12 +173,12 @@ namespace Lumina
     void CMaterialExpression_MaterialFunctionCall::RebuildPins()
     {
         // Snapshotted by direction and pin name, so a rebuild keeps wires whose pin still exists.
-        struct FConnSnapshot { FString Name; bool bInput; TVector<CEdNodeGraphPin*> Remotes; };
+        struct FConnSnapshot { FString Name; bool bInput; TVector<FEdNodeGraphPin*> Remotes; };
         TVector<FConnSnapshot> Snapshots;
 
-        auto SnapshotPins = [&](const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins, bool bInput)
+        auto SnapshotPins = [&](const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins, bool bInput)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
             {
                 if (!Pin.IsValid() || !Pin->HasConnection())
                 {
@@ -197,10 +197,10 @@ namespace Lumina
         // Sever and drop all current pins.
         auto ClearDirection = [&](ENodePinDirection Direction)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[(uint32)Direction])
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : NodePins[(uint32)Direction])
             {
-                TVector<CEdNodeGraphPin*> Remotes = Pin->GetConnections();
-                for (CEdNodeGraphPin* Remote : Remotes)
+                TVector<FEdNodeGraphPin*> Remotes = Pin->GetConnections();
+                for (FEdNodeGraphPin* Remote : Remotes)
                 {
                     Remote->RemoveConnection(Pin.Get());
                 }
@@ -221,7 +221,7 @@ namespace Lumina
             for (const SMaterialFunctionInput& In : Fn->GetInputs())
             {
                 const EMaterialInputType T = ToMaterialInputType(In.Type);
-                CMaterialInput* Pin = Cast<CMaterialInput>(CreatePin(CMaterialInput::StaticClass(), *In.Name, ENodePinDirection::Input));
+                FMaterialInput* Pin = PinCast<FMaterialInput>(CreatePin<FMaterialInput>(*In.Name, ENodePinDirection::Input));
                 Pin->SetPinName(*In.Name);
                 Pin->SetInputType(T);
                 Pin->SetComponentMask(FullMaskForType(T));
@@ -232,7 +232,7 @@ namespace Lumina
             for (const SMaterialFunctionOutput& Out : Fn->GetOutputs())
             {
                 const EMaterialInputType T = ToMaterialInputType(Out.Type);
-                CMaterialOutput* Pin = Cast<CMaterialOutput>(CreatePin(CMaterialOutput::StaticClass(), *Out.Name, ENodePinDirection::Output));
+                FMaterialOutput* Pin = PinCast<FMaterialOutput>(CreatePin<FMaterialOutput>(*Out.Name, ENodePinDirection::Output));
                 Pin->SetPinName(*Out.Name);
                 Pin->SetInputType(T);
                 Pin->SetComponentMask(FullMaskForType(T));
@@ -245,14 +245,14 @@ namespace Lumina
         // Reconnect by matching pin name.
         for (const FConnSnapshot& Snap : Snapshots)
         {
-            const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins = Snap.bInput ? GetInputPins() : GetOutputPins();
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+            const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins = Snap.bInput ? GetInputPins() : GetOutputPins();
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
             {
                 if (Pin->GetPinName() != Snap.Name)
                 {
                     continue;
                 }
-                for (CEdNodeGraphPin* Remote : Snap.Remotes)
+                for (FEdNodeGraphPin* Remote : Snap.Remotes)
                 {
                     Pin->AddConnection(Remote);
                     Remote->AddConnection(Pin.Get());
@@ -307,10 +307,10 @@ namespace Lumina
         // On any failure, give each output pin a zero local so the host shader still compiles.
         auto EmitNeutralOutputs = [&]()
         {
-            const FString Prefix = Compiler.GetCurrentInlinePrefix() + "MF" + Format("{}", GetNodeID()) + "_";
+            const FString Prefix = Compiler.GetCurrentInlinePrefix() + "MF" + Format("{}", GetCodegenIndex()) + "_";
             for (int32 j = 0; j < FunctionOutputPins.Num(); ++j)
             {
-                CMaterialOutput* OutPin = FunctionOutputPins[j];
+                FMaterialOutput* OutPin = FunctionOutputPins[j];
                 const EMaterialInputType T = OutPin->InputType;
                 const FString Var = Prefix + "bad_" + Format("{}", j);
                 Compiler.AddRaw(FMaterialCompiler::GetHLSLTypeName(T) + " " + Var + " = " + ZeroLiteral(T) + ";\n");
@@ -343,7 +343,7 @@ namespace Lumina
         }
 
         // Per-call variable prefix, composed with any enclosing call's prefix so nesting never collides.
-        const FString CallPrefix = Compiler.GetCurrentInlinePrefix() + "MF" + Format("{}", GetNodeID()) + "_";
+        const FString CallPrefix = Compiler.GetCurrentInlinePrefix() + "MF" + Format("{}", GetCodegenIndex()) + "_";
         Compiler.PushInlinePrefix(CallPrefix);
         const int32 FirstBodyError   = Compiler.GetErrors().Num();
         const int32 FirstBodyWarning = Compiler.GetWarnings().Num();
@@ -370,11 +370,11 @@ namespace Lumina
         Compiler.AddRaw(FString("\t// ---- inline material function: ") + *Fn->GetName() + " ----\n");
 
         // ResolvedVars are cleared again at the end.
-        TVector<CMaterialOutput*> BoundInputOutputs;
+        TVector<FMaterialOutput*> BoundInputOutputs;
         for (int32 i = 0; i < FunctionInputPins.Num() && i < Fn->GetInputs().Num(); ++i)
         {
             const SMaterialFunctionInput& Decl = Fn->GetInputs()[i];
-            CMaterialInput* ArgPin = FunctionInputPins[i];
+            FMaterialInput* ArgPin = FunctionInputPins[i];
 
             FMaterialCompiler::FInputValue Arg = Compiler.GetTypedInputValue(ArgPin, VecLiteral(Decl.Type, Decl.DefaultValue));
             const FString ArgVar = CallPrefix + "in_" + Format("{}", i);
@@ -430,7 +430,7 @@ namespace Lumina
         if (CyclicNode != nullptr)
         {
             EmitError("Material Function", FString("Material function '") + *Fn->GetName() + "' contains a cycle.");
-            for (CMaterialOutput* Bound : BoundInputOutputs)
+            for (FMaterialOutput* Bound : BoundInputOutputs)
             {
                 Bound->ResolvedVar.Reset();
             }
@@ -457,7 +457,7 @@ namespace Lumina
         for (int32 j = 0; j < FunctionOutputPins.Num() && j < Fn->GetOutputs().Num(); ++j)
         {
             const SMaterialFunctionOutput& Decl = Fn->GetOutputs()[j];
-            CMaterialOutput* OutPin = FunctionOutputPins[j];
+            FMaterialOutput* OutPin = FunctionOutputPins[j];
             const FString OutVar = CallPrefix + "out_" + Format("{}", j);
             const EMaterialInputType DeclType = ToMaterialInputType(Decl.Type);
 
@@ -492,7 +492,7 @@ namespace Lumina
         {
             Saved.Node->SetNodeFullName(Saved.Name);
         }
-        for (CMaterialOutput* Bound : BoundInputOutputs)
+        for (FMaterialOutput* Bound : BoundInputOutputs)
         {
             Bound->ResolvedVar.Reset();
         }

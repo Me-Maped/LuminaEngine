@@ -31,7 +31,7 @@
 #include "Assets/AssetTypes/Mesh/Skeleton/Skeleton.h"
 #include "Tools/ComponentVisualizers/ComponentVisualizer.h"
 #include "Tools/Dialogs/Dialogs.h"
-#include "Tools/PrimitiveManager/PrimitiveManager.h"
+#include "Assets/AssetTypes/Mesh/MeshLibrary.h"
 #include "Tools/UI/ImGui/ImGuiFonts.h"
 #include "Tools/UI/ImGui/ImGuiDragDrop.h"
 #include "Tools/UI/ImGui/ImGuiKeyCapture.h"
@@ -396,7 +396,7 @@ namespace Lumina
 
     void FSceneEditorTool::DrawPlacementAdjustment(const FViewportHit& Hit) const
     {
-        FWorldDebugInterface* Draw = World->GetDebugInterface();
+        FWorldDebugInterface* Draw = World->GetEditorDebugInterface();
 
         // Sized from the mesh's footprint so the ring sits just outside it, with a floor for things too small to see.
         const CMesh*   Mesh     = Cast<CMesh>(PlacementPreviewAsset);
@@ -3347,11 +3347,6 @@ namespace Lumina
         GetSceneRegistry().EmplaceOrReplace<FCopiedTag>(Entity);
     }
 
-    void FSceneEditorTool::RemoveEntityFromCopies(ECS::FEntity Entity)
-    {
-        GetSceneRegistry().Remove<FCopiedTag>(Entity);
-    }
-
     void FSceneEditorTool::ClearCopies() const
     {
         GetSceneRegistry().ClearComponent<FCopiedTag>();
@@ -3706,8 +3701,8 @@ namespace Lumina
     void FSceneEditorTool::RegisterSceneEditorActions()
     {
         // Hotkeys are suppressed while right-mouse flying so W/E/R/Q act as fly keys, not mode switches.
-        auto Hovered = [this] { return bViewportHovered && !CameraState.bWasLooking; };
-        auto SelectionEditable = [this] { return bViewportHovered || bOutlinerActive; };
+        auto Hovered = [this] { return (bViewportHovered || bPaneHovered) && !CameraState.bWasLooking && !bPaneLooking; };
+        auto SelectionEditable = [this] { return bViewportHovered || bPaneHovered || bOutlinerActive; };
 
         RegisterAction({LOC("Translate Mode"), LOC("Gizmo"), LOC("Switch the gizmo to translate (move) mode"),
             FInputChord{ImGuiKey_W}, [this] { GuizmoOp = ImGuizmo::TRANSLATE; }, Hovered});
@@ -3921,13 +3916,12 @@ namespace Lumina
     {
         OutBindings.Reset();
 
-        CComponentVisualizerRegistry& ComponentVisualizerRegistry = CComponentVisualizerRegistry::Get();
         ECS::FRegistry& Registry = GetSceneRegistry();
 
         // Memoized because a type's visualizer is fixed once registered; a new registration drops the table.
         THashMap<uint32, CComponentVisualizer*>& VisualizerByType = VisualizerCache;
 
-        const int32 RegisteredVisualizers = ComponentVisualizerRegistry.GetVisualizers().Num();
+        const int32 RegisteredVisualizers = CComponentVisualizer::GetVisualizers().Num();
         if (CachedVisualizerCount != static_cast<size_t>(RegisteredVisualizers))
         {
             VisualizerByType.Reset();
@@ -3949,7 +3943,7 @@ namespace Lumina
             {
                 if (CStruct* StructType = FindComponentStructByTypeId(ID))
                 {
-                    Visualizer = ComponentVisualizerRegistry.GetComponentVisualizer(StructType);
+                    Visualizer = CComponentVisualizer::FindVisualizer(StructType);
                 }
                 VisualizerByType[TypeHash] = Visualizer;
             }
@@ -4025,7 +4019,7 @@ namespace Lumina
         }
 
         const CComponentVisualizer* Visualizer =
-            CComponentVisualizerRegistry::Get().GetComponentVisualizer(VisualizerInteraction.SelectedComponentType);
+            CComponentVisualizer::FindVisualizer(VisualizerInteraction.SelectedComponentType);
 
         return Visualizer != nullptr && Visualizer->ClaimsDeleteKey();
     }
@@ -4062,7 +4056,7 @@ namespace Lumina
         FComponentVisualizerContext Context(VisualizerInteraction, this);
         Context.World = GetObservedWorld();
         Context.Registry = &Registry;
-        Context.PDI = GetObservedWorld() != nullptr ? GetObservedWorld()->GetDebugInterface() : nullptr;
+        Context.PDI = GetObservedWorld() != nullptr ? GetObservedWorld()->GetEditorDebugInterface() : nullptr;
         Context.DrawList = ImGui::GetWindowDrawList();
         Context.View.SetFromCamera(Camera, ViewportOrigin, ViewportSize);
         Context.bViewportHovered = bViewportHovered;
@@ -4160,7 +4154,7 @@ namespace Lumina
             {
                 if (Binding.Storage->Contains(Entity))
                 {
-                    Binding.Visualizer->Draw(World->GetDebugInterface(), Registry, Entity);
+                    Binding.Visualizer->Draw(World->GetEditorDebugInterface(), Registry, Entity);
                 }
             }
         }, 32);
@@ -4547,7 +4541,7 @@ namespace Lumina
                 }
                 else if (Dialogs::Confirmation("Confirm Deletion",
                     "Are you sure you want to delete entity \"{0}\"?",
-                    (uint32)Entity))
+                    EntityName))
                 {
                     EntityDestroyRequests.Enqueue(Entity);
                 }
@@ -4894,12 +4888,12 @@ namespace Lumina
 
                     static const FPrimitiveEntry PrimitiveEntries[] =
                     {
-                        { LE_ICON_CUBE,         "Cube",     []() -> CStaticMesh* { return CPrimitiveManager::Get().CubeMesh.Get(); } },
-                        { LE_ICON_CIRCLE,       "Sphere",   []() -> CStaticMesh* { return CPrimitiveManager::Get().SphereMesh.Get(); } },
-                        { LE_ICON_SQUARE,       "Plane",    []() -> CStaticMesh* { return CPrimitiveManager::Get().PlaneMesh.Get(); } },
-                        { LE_ICON_CYLINDER,     "Cylinder", []() -> CStaticMesh* { return CPrimitiveManager::Get().CylinderMesh.Get(); } },
-                        { LE_ICON_CONE,         "Cone",     []() -> CStaticMesh* { return CPrimitiveManager::Get().ConeMesh.Get(); } },
-                        { LE_ICON_GAS_CYLINDER, "Capsule",  []() -> CStaticMesh* { return CPrimitiveManager::Get().CapsuleMesh.Get(); } },
+                        { LE_ICON_CUBE,         "Cube",     []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Cube); } },
+                        { LE_ICON_CIRCLE,       "Sphere",   []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Sphere); } },
+                        { LE_ICON_SQUARE,       "Plane",    []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Plane); } },
+                        { LE_ICON_CYLINDER,     "Cylinder", []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Cylinder); } },
+                        { LE_ICON_CONE,         "Cone",     []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Cone); } },
+                        { LE_ICON_GAS_CYLINDER, "Capsule",  []() -> CStaticMesh* { return Meshes::GetPrimitiveMesh(EPrimitiveShape::Capsule); } },
                     };
 
                     TVector<const FPrimitiveEntry*> FilteredPrimitives;

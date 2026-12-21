@@ -15,7 +15,7 @@ namespace Lumina
 {
     enum class EMaterialInputType : uint8;
     class CEdNodeGraph;
-    class CEdNodeGraphPin;
+    class FEdNodeGraphPin;
     
     enum class ENodePinDirection : uint8
     {
@@ -123,7 +123,7 @@ namespace Lumina
         virtual bool IsUntypedPassthrough() const { return IsRerouteNode(); }
 
         // Defaults to the first input, while a named reroute usage returns its declaration's input so wireless links resolve.
-        virtual CEdNodeGraphPin* GetRerouteSourcePin() const;
+        virtual FEdNodeGraphPin* GetRerouteSourcePin() const;
 
         // A dependency with no wire, folded into reachability and topological order as a real input edge.
         virtual CEdGraphNode* GetImplicitInputNode() const { return nullptr; }
@@ -150,6 +150,10 @@ namespace Lumina
         uint32 GetDebugExecutionOrder() const { return DebugExecutionOrder; }
 
         virtual void DrawContextMenu() { }
+
+        // A canvas popup lands in canvas units, so a body widget asks the graph to open this one in screen space instead.
+        virtual void DrawBodyPopup() { }
+        void RequestBodyPopup();
         virtual void DrawNodeTitleBar();
 
         // A compile reports every problem it finds on a node, and the canvas lists them all under it.
@@ -161,23 +165,33 @@ namespace Lumina
         bool HasWarning() const { return !Warnings.IsEmpty(); }
         void ClearDiagnostics() { Errors.Reset(); Warnings.Reset(); }
         
-        CEdNodeGraphPin* GetPin(uint32 ID, ENodePinDirection Direction);
-        CEdNodeGraphPin* GetPinByIndex(uint32 Index, ENodePinDirection Direction);
+        FEdNodeGraphPin* GetPin(uint32 ID, ENodePinDirection Direction);
         
         int64 GetNodeID() const { return NodeID; }
+
+        // Stable for a graph built the same way, unlike the node ID, so emitted identifiers use this.
+        uint32 GetCodegenIndex() const { return CodegenIndex; }
 
         void SetGridPos(float X, float Y) { GridX = X; GridY = Y; }
         float GetNodeX() const { return GridX; }
         float GetNodeY() const { return GridY; }
 
-        const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& GetInputPins() const { return NodePins[static_cast<uint32>(ENodePinDirection::Input)]; }
-        const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& GetOutputPins() const { return NodePins[static_cast<uint32>(ENodePinDirection::Output)]; }
+        const TVector<TUniquePtr<FEdNodeGraphPin>>& GetInputPins() const { return NodePins[static_cast<uint32>(ENodePinDirection::Input)]; }
+        const TVector<TUniquePtr<FEdNodeGraphPin>>& GetOutputPins() const { return NodePins[static_cast<uint32>(ENodePinDirection::Output)]; }
 
-        CEdNodeGraphPin* CreatePin(CClass* InClass, const FString& Name, ENodePinDirection Direction);
-        CEdNodeGraphPin* CreateExecutionPin(const FString& Name, ENodePinDirection Direction);
+        template<typename TPin = FEdNodeGraphPin>
+        requires(std::is_base_of_v<FEdNodeGraphPin, TPin>)
+        TPin* CreatePin(const FString& Name, ENodePinDirection Direction)
+        {
+            return static_cast<TPin*>(AddPin(MakeUnique<TPin>(), Name, Direction));
+        }
+
+        // Names and ids the pin and gives it to this node.
+        FEdNodeGraphPin* AddPin(TUniquePtr<FEdNodeGraphPin> Pin, const FString& Name, ENodePinDirection Direction);
+        FEdNodeGraphPin* CreateExecutionPin(const FString& Name, ENodePinDirection Direction);
 
         // A pin of a type the graph's schema declares, which is all a graph with no pin data of its own needs.
-        CEdNodeGraphPin* CreateTypedPin(const FString& Name, ENodePinDirection Direction, FName SchemaType);
+        FEdNodeGraphPin* CreateTypedPin(const FString& Name, ENodePinDirection Direction, FName SchemaType);
 
         // Pins this class renamed since assets were saved with it. Without an entry a renamed pin loses its links on load.
         virtual void GetPinRenames(TVector<FGraphPinRename>& OutRenames) const {}
@@ -186,7 +200,7 @@ namespace Lumina
         virtual void GetFormerDisplayNames(TVector<FStringView>& OutNames) const {}
 
         // Every id a saved link may know one of this node's pins by, other than the id the pin has now.
-        void CollectFormerPinIDs(THashMap<uint32, CEdNodeGraphPin*>& OutPins) const;
+        void CollectFormerPinIDs(THashMap<uint32, FEdNodeGraphPin*>& OutPins) const;
 
         // True when a pin on this node already uses this id, in either direction.
         bool IsPinIDTaken(uint32 ID) const;
@@ -220,14 +234,15 @@ namespace Lumina
     protected:
 
         // A node family overrides this to make its own pin class from a tagged member.
-        virtual CEdNodeGraphPin* CreateMemberPin(FProperty* Member, ENodePinDirection Direction);
+        virtual FEdNodeGraphPin* CreateMemberPin(FProperty* Member, ENodePinDirection Direction);
 
-        TArray<TVector<TStrongObjectPtr<CEdNodeGraphPin>>, static_cast<uint32>(ENodePinDirection::Count)> NodePins;
+        TArray<TVector<TUniquePtr<FEdNodeGraphPin>>, static_cast<uint32>(ENodePinDirection::Count)> NodePins;
 
         uint32 DebugExecutionOrder;
 
 
         FString                             FullName;
+        uint32                              CodegenIndex = 0;
 
         // Pin IDs hash this rather than FullName so sanitizing the emitted identifier never drops serialized links.
         FString                             PinHashName;

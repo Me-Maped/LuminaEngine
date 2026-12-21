@@ -1434,7 +1434,9 @@ namespace Lumina::PropertyTableInternal
                 }
             }
 
-            Target->AddPropertyRow(MakeShared<FPropertyHandle>(Instance, DefaultInstance, Member));
+            TSharedPtr<FPropertyHandle> Handle = MakeShared<FPropertyHandle>(Instance, DefaultInstance, Member);
+            Handle->ContainerStruct = Type;
+            Target->AddPropertyRow(Handle);
         }
     }
 
@@ -3551,7 +3553,9 @@ namespace Lumina
             {
                 Target = FindOrCreateCategoryRow(FName("General"));
             }
-            Target->AddPropertyRow(MakeShared<FPropertyHandle>(Object, DefaultObject, Property));
+            TSharedPtr<FPropertyHandle> Handle = MakeShared<FPropertyHandle>(Object, DefaultObject, Property);
+            Handle->ContainerStruct = Struct;
+            Target->AddPropertyRow(Handle);
         }
     }
 

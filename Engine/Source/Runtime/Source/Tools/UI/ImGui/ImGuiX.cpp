@@ -116,7 +116,14 @@ namespace Lumina::ImGuiX
         }
 
         Detail::FImGuiDisplayState State;
-        State.DisplayMode = Texture->SamplesLinearColor() || IsHDRFormat(Format) ? Detail::GDisplayModeLinear : Detail::GDisplayModeDirect;
+        if (Texture->ColorSpace == ETextureColorSpace::NormalMap)
+        {
+            State.DisplayMode = Detail::GDisplayModeNormalMap;
+        }
+        else
+        {
+            State.DisplayMode = Texture->SamplesLinearColor() || IsHDRFormat(Format) ? Detail::GDisplayModeLinear : Detail::GDisplayModeDirect;
+        }
         State.Exposure    = std::exp2(ExposureStops);
         DrawList->AddCallback(Detail::GetDisplayStateCallback(), &State, sizeof(State));
     }
@@ -1200,14 +1207,12 @@ namespace Lumina::ImGuiX
         }
 
         TVector<CClass*> Candidates;
-        for (TObjectIterator<CClass> It; It; ++It)
+        CClass* Root = BaseClass != nullptr ? BaseClass : CObject::StaticClass();
+        if (Root->CanInstantiate())
         {
-            CClass* Candidate = *It;
-            if (Candidate->CanInstantiate() && (BaseClass == nullptr || Candidate->IsChildOf(BaseClass)))
-            {
-                Candidates.Add(Candidate);
-            }
+            Candidates.Add(Root);
         }
+        Root->ForEachSubclass([&Candidates](CClass* Candidate) { Candidates.Add(Candidate); });
 
         Algo::Sort(Candidates, [](CClass* A, CClass* B)
         {

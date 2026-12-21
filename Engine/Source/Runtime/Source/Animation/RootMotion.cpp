@@ -1,4 +1,4 @@
-﻿#include "RuntimePCH.h"
+#include "RuntimePCH.h"
 #include "RootMotion.h"
 
 #include "Animation/Pose.h"
@@ -59,18 +59,28 @@ namespace Lumina::RootMotion
             return;
         }
 
-        if (Skeleton->HasBindPoseCache())
-        {
-            Pose.SetBone(RootIndex,
-                         Skeleton->BindLocalTranslations[RootIndex],
-                         Skeleton->BindLocalRotations[RootIndex],
-                         Skeleton->BindLocalScales[RootIndex]);
-            return;
-        }
-
         FVector3 T, S;
         FQuat R;
-        AnimPose::DecomposeTRS(Skeleton->GetBone(RootIndex).LocalTransform, T, R, S);
+        if (Skeleton->HasBindPoseCache())
+        {
+            T = Skeleton->BindLocalTranslations[RootIndex];
+            R = Skeleton->BindLocalRotations[RootIndex];
+            S = Skeleton->BindLocalScales[RootIndex];
+        }
+        else
+        {
+            AnimPose::DecomposeTRS(Skeleton->GetBone(RootIndex).LocalTransform, T, R, S);
+        }
+
+        if (IsBodyRoot(T))
+        {
+            FVector3 PinnedT = Pose.GetTranslation(RootIndex);
+            FQuat    PinnedR = Pose.GetRotation(RootIndex);
+            PinBodyRoot(T, R, PinnedT, PinnedR);
+            Pose.SetTranslation(RootIndex, PinnedT);
+            Pose.SetRotation(RootIndex, PinnedR);
+            return;
+        }
         Pose.SetBone(RootIndex, T, R, S);
     }
 

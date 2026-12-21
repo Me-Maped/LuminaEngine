@@ -80,6 +80,9 @@ namespace Lumina::SessionOps
     EDITOR_API bool SetPlayNetwork(int32 NumPlayers, FStringView NetMode, FString& OutError);
     EDITOR_API bool StopPlay(FString& OutError);
 
+    // Joins one more client to the running session on the next update, which needs a listen-server or client net mode.
+    EDITOR_API bool AddPlayer(FString& OutError);
+
     //~ Viewport modes, such as Select, Terrain and Foliage.
 
     EDITOR_API bool GetEditorModes(TVector<FString>& OutModes, FString& OutActive, FString& OutError);
@@ -244,4 +247,32 @@ namespace Lumina::SessionOps
 
     // Stops any play session and exits without the unsaved-changes prompt, once Unsaved has settled every dirty package.
     EDITOR_API bool Quit(EQuitUnsaved Unsaved, FString& OutError);
+
+    //~ Asset maintenance.
+
+    struct FResaveReport
+    {
+        int32 Checked = 0;
+        TVector<FString> Resaved;
+        TVector<FString> Failed;
+    };
+
+    // Rewrites the packages under Folder (empty for all) that an older engine version saved, or every one with bForce.
+    EDITOR_API FResaveReport ResavePackages(FStringView Folder, bool bForce, bool bDryRun);
+
+    enum class EAssetIssueSeverity : uint8
+    {
+        Warning,
+        Error,
+    };
+
+    struct FAssetIssue
+    {
+        FString Path;
+        EAssetIssueSeverity Severity = EAssetIssueSeverity::Error;
+        FString Message;
+    };
+
+    // What is wrong with the assets under Folder on disk, and with bLoad also what only loading shows, such as a material that fails to compile.
+    EDITOR_API TVector<FAssetIssue> ValidateAssets(FStringView Folder, bool bLoad, int32& OutChecked);
 }

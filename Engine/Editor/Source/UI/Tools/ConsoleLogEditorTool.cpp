@@ -1091,18 +1091,4 @@ namespace Lumina
             default:                      return LE_ICON_INFORMATION;
         }
     }
-
-    const char* FConsoleLogEditorTool::GetLevelLabel(ELogLevel Level) const
-    {
-        switch (Level)
-        {
-            case ELogLevel::Error:      return LOC("Error");
-            case ELogLevel::Warn:     return LOC("Warning");
-            case ELogLevel::Info:     return LOC("Info");
-            case ELogLevel::Debug:    return LOC("Debug");
-            case ELogLevel::Trace:    return LOC("Trace");
-            case ELogLevel::Critical: return LOC("Critical");
-            default:                      return LOC("Unknown");
-        }
-    }
 }

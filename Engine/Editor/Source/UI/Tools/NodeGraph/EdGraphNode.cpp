@@ -36,6 +36,14 @@ namespace Lumina
         return SupportedGraph != nullptr && GraphClass != nullptr && GraphClass->IsChildOf(SupportedGraph);
     }
 
+    void CEdGraphNode::RequestBodyPopup()
+    {
+        if (OwningGraph != nullptr)
+        {
+            OwningGraph->OpenNodeBodyPopup(this, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
+        }
+    }
+
     void CEdGraphNode::NotifyValueEdited()
     {
         if (OwningGraph == nullptr)
@@ -104,31 +112,26 @@ namespace Lumina
         ImGui::EndVertical();
     }
 
-    CEdNodeGraphPin* CEdGraphNode::GetRerouteSourcePin() const
+    FEdNodeGraphPin* CEdGraphNode::GetRerouteSourcePin() const
     {
-        const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Inputs = GetInputPins();
+        const TVector<TUniquePtr<FEdNodeGraphPin>>& Inputs = GetInputPins();
         return Inputs.IsEmpty() ? nullptr : Inputs[0].Get();
     }
 
-    CEdNodeGraphPin* CEdGraphNode::GetPin(uint32 ID, ENodePinDirection Direction)
+    FEdNodeGraphPin* CEdGraphNode::GetPin(uint32 ID, ENodePinDirection Direction)
     {
         auto& Pins = NodePins[uint32(Direction)];
-        const auto PinItr = Algo::Find(Pins, ID, &CEdNodeGraphPin::PinID);
+        const auto PinItr = Algo::Find(Pins, ID, &FEdNodeGraphPin::PinID);
 
         return PinItr != Pins.end() ? PinItr->Get() : nullptr;
-    }
-
-    CEdNodeGraphPin* CEdGraphNode::GetPinByIndex(uint32 Index, ENodePinDirection Direction)
-    {
-        return NodePins[uint32(Direction)][Index].Get();
     }
 
     // Two live pins sharing an id self-link the editor's chain, so the id is salted until unique.
     bool CEdGraphNode::IsPinIDTaken(uint32 ID) const
     {
-        for (const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins : NodePins)
+        for (const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins : NodePins)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
             {
                 if (Pin.IsValid() && Pin->PinID == ID)
                 {
@@ -139,9 +142,8 @@ namespace Lumina
         return false;
     }
 
-    CEdNodeGraphPin* CEdGraphNode::CreatePin(CClass* InClass, const FString& Name, ENodePinDirection Direction)
+    FEdNodeGraphPin* CEdGraphNode::AddPin(TUniquePtr<FEdNodeGraphPin> NewPin, const FString& Name, ENodePinDirection Direction)
     {
-        TStrongObjectPtr<CEdNodeGraphPin> NewPin = NewObject<CEdNodeGraphPin>(InClass);
         NewPin->SetPinName(Name);
 
         uint32 ID = HashPinID(PinHashName, Name, Direction);
@@ -152,10 +154,10 @@ namespace Lumina
         NewPin->PinID = ID;
         NewPin->bInputPin = (Direction == ENodePinDirection::Input);
         NewPin->OwningNode = this;
-        
-        NodePins[uint32(Direction)].Add(NewPin);
 
-        return NewPin.Get();
+        FEdNodeGraphPin* Added = NewPin.Get();
+        NodePins[uint32(Direction)].Add(Lumina::Move(NewPin));
+        return Added;
     }
 
     void CEdGraphNode::BuildMemberPins()
@@ -170,10 +172,10 @@ namespace Lumina
         });
     }
 
-    CEdNodeGraphPin* CEdGraphNode::CreateMemberPin(FProperty* Member, ENodePinDirection Direction)
+    FEdNodeGraphPin* CEdGraphNode::CreateMemberPin(FProperty* Member, ENodePinDirection Direction)
     {
         const FStringView Tooltip = Member->GetMetadata("ToolTip");
-        CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), FString(Member->GetPropertyDisplayName()), Direction);
+        FEdNodeGraphPin* Pin = CreatePin(FString(Member->GetPropertyDisplayName()), Direction);
         Pin->SetPinTooltip(FString(Tooltip));
 
         if (Member->GetType() == EPropertyTypeFlags::Struct && Member->GetDesc().Type->GetStruct() == SGraphWildcard::StaticStruct())
@@ -199,15 +201,15 @@ namespace Lumina
         {
             FString           PinName;
             ENodePinDirection Direction;
-            CEdNodeGraphPin*  Other;
+            FEdNodeGraphPin*  Other;
         };
 
         TVector<FKeptWire> Kept;
         for (uint32 Direction = 0; Direction < (uint32)ENodePinDirection::Count; ++Direction)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[Direction])
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : NodePins[Direction])
             {
-                for (CEdNodeGraphPin* Other : Pin->GetConnections())
+                for (FEdNodeGraphPin* Other : Pin->GetConnections())
                 {
                     Kept.Add({ Pin->GetPinName(), (ENodePinDirection)Direction, Other });
                 }
@@ -230,14 +232,14 @@ namespace Lumina
 
             // A wire whose pin is gone, or now carries a type the schema refuses, stays off.
             const auto& Pins = NodePins[(uint32)Wire.Direction];
-            auto Pin = Algo::FindIf(Pins, [Name](const TStrongObjectPtr<CEdNodeGraphPin>& Candidate) { return Candidate->GetPinName().View() == Name; });
+            auto Pin = Algo::FindIf(Pins, [Name](const TUniquePtr<FEdNodeGraphPin>& Candidate) { return Candidate->GetPinName().View() == Name; });
             if (Pin == Pins.end())
             {
                 continue;
             }
 
-            CEdNodeGraphPin* Output = Wire.Direction == ENodePinDirection::Output ? Pin->Get() : Wire.Other;
-            CEdNodeGraphPin* Input  = Wire.Direction == ENodePinDirection::Output ? Wire.Other : Pin->Get();
+            FEdNodeGraphPin* Output = Wire.Direction == ENodePinDirection::Output ? Pin->Get() : Wire.Other;
+            FEdNodeGraphPin* Input  = Wire.Direction == ENodePinDirection::Output ? Wire.Other : Pin->Get();
             if (OwningGraph == nullptr || OwningGraph->GetSchema().CanCreateConnection(Output, Input))
             {
                 Output->AddConnection(Input);
@@ -264,21 +266,21 @@ namespace Lumina
         }
     }
 
-    CEdNodeGraphPin* CEdGraphNode::CreateExecutionPin(const FString& Name, ENodePinDirection Direction)
+    FEdNodeGraphPin* CEdGraphNode::CreateExecutionPin(const FString& Name, ENodePinDirection Direction)
     {
-        CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), Name, Direction);
+        FEdNodeGraphPin* Pin = CreatePin(Name, Direction);
         Pin->bExecutionPin = true;
         return Pin;
     }
 
-    CEdNodeGraphPin* CEdGraphNode::CreateTypedPin(const FString& Name, ENodePinDirection Direction, FName SchemaType)
+    FEdNodeGraphPin* CEdGraphNode::CreateTypedPin(const FString& Name, ENodePinDirection Direction, FName SchemaType)
     {
-        CEdNodeGraphPin* Pin = CreatePin(CEdNodeGraphPin::StaticClass(), Name, Direction);
+        FEdNodeGraphPin* Pin = CreatePin(Name, Direction);
         Pin->SetSchemaType(SchemaType);
         return Pin;
     }
 
-    void CEdGraphNode::CollectFormerPinIDs(THashMap<uint32, CEdNodeGraphPin*>& OutPins) const
+    void CEdGraphNode::CollectFormerPinIDs(THashMap<uint32, FEdNodeGraphPin*>& OutPins) const
     {
         TVector<FGraphPinRename> Renames;
         GetPinRenames(Renames);
@@ -298,7 +300,7 @@ namespace Lumina
 
         for (uint32 Direction = 0; Direction < (uint32)ENodePinDirection::Count; ++Direction)
         {
-            for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : NodePins[Direction])
+            for (const TUniquePtr<FEdNodeGraphPin>& Pin : NodePins[Direction])
             {
                 TVector<FString> PinNames;
                 PinNames.Add(Pin->GetPinName());

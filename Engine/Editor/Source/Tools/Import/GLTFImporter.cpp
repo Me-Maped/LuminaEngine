@@ -710,8 +710,7 @@ namespace Lumina
                 MarkRole(Material.MetallicRoughnessImage, ETextureColorSpace::PackedData);
                 MarkRole(Material.OcclusionImage,         ETextureColorSpace::Linear);
                 MarkRole(Material.EmissiveImage,          ETextureColorSpace::SRGB);
-                // Normals cook as Linear BC7 since the BC5 path is broken and the output node rebuilds Z anyway.
-                MarkRole(Material.NormalImage,            ETextureColorSpace::Linear);
+                MarkRole(Material.NormalImage,            ETextureColorSpace::NormalMap);
 
                 if (!bDeduplicateMaterials)
                 {
@@ -899,7 +898,7 @@ namespace Lumina
                     MeshReferenced[MeshIndex] = 1;
                     SceneNode.Kind     = ESourceNodeKind::Mesh;
                     SceneNode.MeshSlot = MeshIndex;
-                    OutData.MeshInstances.Emplace((uint32)MeshIndex, (uint32)cgltf_node_index(&Data, &Node), World);
+                    OutData.MeshInstances.Emplace((uint32)MeshIndex, (uint32)SceneNodeIndex, World);
 
                     if (Node.light != nullptr)
                     {
@@ -959,7 +958,7 @@ namespace Lumina
             for (int32 i = 0; i < MeshReferenced.Num(); ++i)
             {
                 MeshReferenced[i] = 1;
-                OutData.MeshInstances.Emplace((uint32)i, 0u, FMatrix4(1.0f));
+                OutData.MeshInstances.Emplace((uint32)i, static_cast<uint32>(Constants::kIndexNone), FMatrix4(1.0f));
             }
             VisitedNodes = (uint32)Data.meshes_count;
         }

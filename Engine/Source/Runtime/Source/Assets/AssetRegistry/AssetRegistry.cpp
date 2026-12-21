@@ -193,6 +193,11 @@ namespace Lumina
             VFS::RecursiveDirectoryIterator(Root, Callback);
         }
 
+        {
+            FWriteScopeLock Lock(AssetsMutex);
+            GuidClashes.Reset();
+        }
+
         // Snapshotted so completion can reap cache entries whose files no longer exist under a walked root.
         LastDiscoveryWalkedRoots = WalkedRoots;
         LastDiscoveryVisitedPaths.Reset();
@@ -526,6 +531,7 @@ namespace Lumina
                          FStringView(*Listed->Path, Listed->Path.Len()), FStringView(*AssetData->Path, AssetData->Path.Len()), AssetData->AssetGUID))
             {
                 DiscoveryGuidClashes.Add(AssetData->AssetGUID);
+                GuidClashes.Add({ AssetData->AssetGUID, Listed->Path, AssetData->Path });
                 return;
             }
         }
@@ -677,7 +683,7 @@ namespace Lumina
             // Inserted as a new entry, which also drops any stale one already at NewPath.
             auto Renamed = MakeShared<FAssetData>(*Found);
             Renamed->Path         = NewPath;
-            Renamed->AssetName    = VFS::FileName(NewPath, true);
+            Renamed->AssetName    = VFS::AssetName(NewPath);
             Renamed->OwningPlugin = ExtractOwningPlugin(NewPath);
             InsertAssetLocked(Move(Renamed));
         }
@@ -1075,6 +1081,12 @@ namespace Lumina
         bReverseMapDirty = false;
     }
 
+    TVector<FAssetGuidClash> FAssetRegistry::GetGuidClashes() const
+    {
+        FReadScopeLock Lock(AssetsMutex);
+        return GuidClashes;
+    }
+
     TVector<FAssetDataPtr> FAssetRegistry::GetReferencersOf(const FGuid& GUID) const
     {
         FReadScopeLock ALock(AssetsMutex);
@@ -1157,7 +1169,7 @@ namespace Lumina
             return nullptr;
         }
 
-        FName PackageFileName = VFS::FileName(Path, true);
+        FName PackageFileName = VFS::AssetName(Path);
 
         FPackageContainerReader Reader(Bytes);
         Reader.SetFileVersion(Header.Version);

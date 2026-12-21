@@ -12,48 +12,26 @@ namespace Lumina
         Clear();
     }
 
-    FTimerHandle FTimerManager::SetTimer(float Rate, FTimerCallback Callback, bool bLoop, float FirstDelay)
+    STimerHandle FTimerManager::SetTimer(float Rate, FTimerCallback Callback, bool bLoop, float FirstDelay)
     {
-        FTimerHandle Out;
-        Out.Handle = CreateTimer(Rate, bLoop, FirstDelay, ECS::NullEntity, Move(Callback));
-        return Out;
+        return STimerHandle(CreateTimer(Rate, bLoop, FirstDelay, ECS::NullEntity, Move(Callback)));
     }
 
-    FTimerHandle FTimerManager::SetTimerForEntity(ECS::FEntity Owner, float Rate, FTimerCallback Callback, bool bLoop, float FirstDelay)
+    STimerHandle FTimerManager::SetTimerForEntity(ECS::FEntity Owner, float Rate, FTimerCallback Callback, bool bLoop, float FirstDelay)
     {
-        FTimerHandle Out;
-        Out.Handle = CreateTimer(Rate, bLoop, FirstDelay, Owner, Move(Callback));
-        return Out;
+        return STimerHandle(CreateTimer(Rate, bLoop, FirstDelay, Owner, Move(Callback)));
     }
 
-    void FTimerManager::ClearTimer(FTimerHandle& Handle)
+    void FTimerManager::ClearTimer(STimerHandle& Handle)
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
+        if (!Handle.IsValid() || !Registry.IsValid(Handle.Entity()))
         {
             Handle.Invalidate();
             return;
         }
 
-        Registry.Destroy(Handle.Handle);
+        Registry.Destroy(Handle.Entity());
         Handle.Invalidate();
-    }
-
-    void FTimerManager::ClearTimersForEntity(ECS::FEntity Owner)
-    {
-        if (Owner == ECS::NullEntity)
-        {
-            return;
-        }
-
-        auto View = Registry.View<ECS::Write<FTimer>>();
-        for (ECS::FEntity Entity : View)
-        {
-            FTimer& Timer = View.Get<ECS::Write<FTimer>>(Entity);
-            if (Timer.Owner == Owner)
-            {
-                Registry.Destroy(Entity);
-            }
-        }
     }
 
     void FTimerManager::Clear()
@@ -62,61 +40,48 @@ namespace Lumina
         DueTimers.Reset();
     }
 
-    bool FTimerManager::IsTimerActive(FTimerHandle Handle) const
+    bool FTimerManager::IsTimerActive(STimerHandle Handle) const
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
+        if (!Handle.IsValid() || !Registry.IsValid(Handle.Entity()))
         {
             return false;
         }
 
-        const FTimer& Timer = Registry.Get<ECS::Read<FTimer>>(Handle.Handle);
-        return !Timer.bPendingDestroy;
+        const FTimer& Timer = Registry.Get<ECS::Read<FTimer>>(Handle.Entity());
+        return !Timer.bPendingDestroy && !IsOwnerGone(Timer);
     }
 
-    bool FTimerManager::IsTimerPaused(FTimerHandle Handle) const
+    bool FTimerManager::IsOwnerGone(const FTimer& Timer) const
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
-        {
-            return false;
-        }
-        return Registry.Get<ECS::Read<FTimer>>(Handle.Handle).bPaused;
+        return Timer.Owner != ECS::NullEntity && WorldRegistry != nullptr && !WorldRegistry->IsValid(Timer.Owner);
     }
 
-    float FTimerManager::GetTimerRate(FTimerHandle Handle) const
+    float FTimerManager::GetTimerRemaining(STimerHandle Handle) const
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
+        if (!Handle.IsValid() || !Registry.IsValid(Handle.Entity()))
         {
             return 0.0f;
         }
-        return Registry.Get<ECS::Read<FTimer>>(Handle.Handle).Rate;
+        return Registry.Get<ECS::Read<FTimer>>(Handle.Entity()).Remaining;
     }
 
-    float FTimerManager::GetTimerRemaining(FTimerHandle Handle) const
+    float FTimerManager::GetTimerElapsed(STimerHandle Handle) const
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
+        if (!Handle.IsValid() || !Registry.IsValid(Handle.Entity()))
         {
             return 0.0f;
         }
-        return Registry.Get<ECS::Read<FTimer>>(Handle.Handle).Remaining;
-    }
-
-    float FTimerManager::GetTimerElapsed(FTimerHandle Handle) const
-    {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
-        {
-            return 0.0f;
-        }
-        const FTimer& Timer = Registry.Get<ECS::Read<FTimer>>(Handle.Handle);
+        const FTimer& Timer = Registry.Get<ECS::Read<FTimer>>(Handle.Entity());
         return Timer.Rate - Timer.Remaining;
     }
 
-    void FTimerManager::SetTimerPaused(FTimerHandle Handle, bool bPause)
+    void FTimerManager::SetTimerPaused(STimerHandle Handle, bool bPause)
     {
-        if (!Handle.IsValid() || !Registry.IsValid(Handle.Handle))
+        if (!Handle.IsValid() || !Registry.IsValid(Handle.Entity()))
         {
             return;
         }
-        Registry.Get<ECS::Write<FTimer>>(Handle.Handle).bPaused = bPause;
+        Registry.Get<ECS::Write<FTimer>>(Handle.Entity()).bPaused = bPause;
     }
 
     void FTimerManager::FireTimer(ECS::FEntity Entity)
@@ -127,6 +92,12 @@ namespace Lumina
         }
 
         FTimer& Timer = Registry.Get<ECS::Write<FTimer>>(Entity);
+        if (IsOwnerGone(Timer))
+        {
+            Registry.Destroy(Entity);
+            return;
+        }
+
         if (Timer.bPaused || Timer.bPendingDestroy || Timer.Remaining > 0.0f)
         {
             return;

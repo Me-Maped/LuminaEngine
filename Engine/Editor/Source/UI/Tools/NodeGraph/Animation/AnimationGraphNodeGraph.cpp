@@ -420,9 +420,9 @@ namespace Lumina
     {
         constexpr float kIdleWeight = 0.005f;
 
-        bool IsPosePin(const CEdNodeGraphPin* Pin)
+        bool IsPosePin(const FEdNodeGraphPin* Pin)
         {
-            const CAnimGraphPin* AnimPin = Cast<CAnimGraphPin>(Pin);
+            const FAnimGraphPin* AnimPin = PinCast<FAnimGraphPin>(Pin);
             return AnimPin != nullptr && AnimPin->GetPinType() == EAnimPinType::Pose;
         }
 
@@ -445,12 +445,12 @@ namespace Lumina
             float Weight = 0.0f;
             for (const auto& OutputRef : Node->GetOutputPins())
             {
-                const CEdNodeGraphPin* Output = OutputRef.Get();
-                if (Cast<CAnimGraphPin>(Output) != nullptr && !IsPosePin(Output))
+                const FEdNodeGraphPin* Output = OutputRef.Get();
+                if (PinCast<FAnimGraphPin>(Output) != nullptr && !IsPosePin(Output))
                 {
                     continue;
                 }
-                for (CEdNodeGraphPin* Input : Output->GetConnections())
+                for (FEdNodeGraphPin* Input : Output->GetConnections())
                 {
                     const CEdGraphNode* Consumer = Input->GetOwningNode();
                     const CAnimGraphNode* AnimConsumer = Cast<CAnimGraphNode>(Consumer);
@@ -477,7 +477,7 @@ namespace Lumina
         }
     }
 
-    TOptional<float> CAnimationGraphNodeGraph::GetPoseLinkWeight(const CEdNodeGraphPin* InputPin, const CEdNodeGraphPin* OutputPin) const
+    TOptional<float> CAnimationGraphNodeGraph::GetPoseLinkWeight(const FEdNodeGraphPin* InputPin, const FEdNodeGraphPin* OutputPin) const
     {
         if (DebugView == nullptr || !DebugView->bShowWeights || !IsPosePin(OutputPin))
         {
@@ -525,7 +525,7 @@ namespace Lumina
         return true;
     }
 
-    void CAnimationGraphNodeGraph::GetLinkStyle(CEdNodeGraphPin* InputPin, CEdNodeGraphPin* OutputPin, ImU32& OutColor, float& OutThickness) const
+    void CAnimationGraphNodeGraph::GetLinkStyle(FEdNodeGraphPin* InputPin, FEdNodeGraphPin* OutputPin, ImU32& OutColor, float& OutThickness) const
     {
         CEdNodeGraph::GetLinkStyle(InputPin, OutputPin, OutColor, OutThickness);
         if (const TOptional<float> Weight = GetPoseLinkWeight(InputPin, OutputPin); Weight.IsSet())
@@ -535,7 +535,7 @@ namespace Lumina
         }
     }
 
-    bool CAnimationGraphNodeGraph::GetLinkBadge(CEdNodeGraphPin* InputPin, CEdNodeGraphPin* OutputPin, FString& OutText, ImU32& OutColor)
+    bool CAnimationGraphNodeGraph::GetLinkBadge(FEdNodeGraphPin* InputPin, FEdNodeGraphPin* OutputPin, FString& OutText, ImU32& OutColor)
     {
         const TOptional<float> Weight = GetPoseLinkWeight(InputPin, OutputPin);
         if (!Weight.IsSet() || Weight.GetValue() < kIdleWeight || Weight.GetValue() > 1.0f - kIdleWeight)
@@ -548,7 +548,7 @@ namespace Lumina
         return true;
     }
 
-    bool CAnimationGraphNodeGraph::WantsLinkFlow(CEdNodeGraphPin* InputPin, CEdNodeGraphPin* OutputPin)
+    bool CAnimationGraphNodeGraph::WantsLinkFlow(FEdNodeGraphPin* InputPin, FEdNodeGraphPin* OutputPin)
     {
         if (DebugView == nullptr || !DebugView->bShowWeights)
         {

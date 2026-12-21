@@ -64,18 +64,18 @@ namespace Lumina::NodeGraphOps
         return Graph != nullptr ? Graph->FindNode(NodeId) : nullptr;
     }
 
-    CEdNodeGraphPin* FindPin(CEdGraphNode* Node, FStringView PinName, ENodePinDirection Direction)
+    FEdNodeGraphPin* FindPin(CEdGraphNode* Node, FStringView PinName, ENodePinDirection Direction)
     {
         if (Node == nullptr)
         {
             return nullptr;
         }
 
-        const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins = Direction == ENodePinDirection::Input
+        const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins = Direction == ENodePinDirection::Input
             ? Node->GetInputPins()
             : Node->GetOutputPins();
 
-        for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+        for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
         {
             if (Pin.IsValid() && FStringView(Pin->GetPinName()) == PinName)
             {
@@ -93,12 +93,12 @@ namespace Lumina::NodeGraphOps
             return FString();
         }
 
-        const TVector<TStrongObjectPtr<CEdNodeGraphPin>>& Pins = Direction == ENodePinDirection::Input
+        const TVector<TUniquePtr<FEdNodeGraphPin>>& Pins = Direction == ENodePinDirection::Input
             ? Node->GetInputPins()
             : Node->GetOutputPins();
 
         FString Names;
-        for (const TStrongObjectPtr<CEdNodeGraphPin>& Pin : Pins)
+        for (const TUniquePtr<FEdNodeGraphPin>& Pin : Pins)
         {
             if (!Pin.IsValid())
             {
@@ -116,7 +116,7 @@ namespace Lumina::NodeGraphOps
         return Names.IsEmpty() ? FString("none") : Names;
     }
 
-    bool ConnectPins(CEdNodeGraph* Graph, CEdNodeGraphPin* Output, CEdNodeGraphPin* Input, FString& OutError)
+    bool ConnectPins(CEdNodeGraph* Graph, FEdNodeGraphPin* Output, FEdNodeGraphPin* Input, FString& OutError)
     {
         if (Graph == nullptr)
         {
@@ -128,7 +128,7 @@ namespace Lumina::NodeGraphOps
         return Graph->ConnectPins(Output, Input, &OutError);
     }
 
-    bool DisconnectPin(CEdNodeGraph* Graph, CEdNodeGraphPin* Pin, FString& OutError)
+    bool DisconnectPin(CEdNodeGraph* Graph, FEdNodeGraphPin* Pin, FString& OutError)
     {
         if (Graph == nullptr || Pin == nullptr)
         {
@@ -189,13 +189,13 @@ namespace Lumina::NodeGraphOps
             return FString();
         }
 
-        FEditorUI* UI = static_cast<FEditorUI*>(Global::GEditorEngine->GetDevelopmentToolsUI());
-        if (UI == nullptr)
+        FEditorToolHost* Host = Global::GEditorEngine->GetToolHost();
+        if (Host == nullptr)
         {
             return FString();
         }
 
-        FEditorTool* Tool = UI->FindAssetEditor(Asset);
+        FEditorTool* Tool = Host->FindAssetEditor(Asset);
         if (Tool == nullptr)
         {
             return FString();

@@ -425,6 +425,8 @@ namespace Lumina
                 FVector4                BackgroundColor = FVector4(0.0f);
                 float                   AmbientScale = 1.0f;
                 SPostProcessSettings    PostProcess  = {};
+                // Its depth image still holds the frame its previous camera drew, so shadow pages can be asked for from it.
+                bool                    bHasLastDepth = false;
 
                 bool Has(ECaptureFeature Feature) const { return ((uint32)Features & (uint32)Feature) != 0u; }
             };
@@ -614,6 +616,7 @@ namespace Lumina
             struct FPrimitives
             {
                 FDebugDrawRenderer::FFrame       DebugDraw;
+                FDebugDrawRenderer::FFrame       EditorDebugDraw;
                 TVector<FBillboardInstance>      BillboardInstances;
                 float                            DecalWorldTime = 0.0f;
                 TVector<FDecalBatch>             DecalBatches;
@@ -951,6 +954,8 @@ namespace Lumina
             bool                                            bIsPrimary = false;
             // Shared by every view capture of its size, which render one after another and resolve before the next starts.
             bool                                            bCapturePool = false;
+            bool                                            bReleasePending = false;
+            bool                                            bEditorView = false;
             uint64                                          CapturePoolLastUsed = 0;
             FViewVolume                                     PendingViewVolume;
             bool                                            bEnabled = false;
@@ -986,6 +991,7 @@ namespace Lumina
             uint32                                          PendingTemporalFrameIndex = 0;
             bool                                            bTemporalHistoryValid    = false;
             FMatrix4                                        PrevViewProjection       = FMatrix4(1.0f);
+            bool                                            bPrevViewProjectionValid = false;
             // Committed with the frame index, so a bailed extract cannot leave the two describing different frames.
             FMatrix4                                        PendingViewProjection    = FMatrix4(1.0f);
             // A debug view skips the capture, so the history reprojects through the camera it was taken with.
@@ -1007,13 +1013,14 @@ namespace Lumina
         void SetPrimaryViewSize(const FUIntVector2& SizePixels) override;
 
         int32 RegisterCaptureView(const FUIntVector2& Size) override;
-        bool  SetCaptureView(int32 Handle, const FViewVolume& View, bool bEnabled) override;
+        bool  SetCaptureView(int32 Handle, const FViewVolume& View, bool bEnabled, bool bEditorView) override;
         int32 GetCaptureDisplayResourceID(int32 Handle) const override;
+        void  ReleaseCaptureView(int32 Handle) override;
 
         void DrawBillboard(int32 ResourceID, const FVector3& Location, float Scale) override;
 
-        FDebugDrawRenderer* GetDebugDraw() override { return &DebugDraw; }
-        void BeginDebugDraw() override { DebugDraw.BeginFrame(); }
+        FDebugDrawRenderer* GetDebugDraw(bool bEditorOnly) override { return bEditorOnly ? &EditorDebugDraw : &DebugDraw; }
+        void BeginDebugDraw() override { DebugDraw.BeginFrame(); EditorDebugDraw.BeginFrame(); }
 
         RHI::FGPUAllocation GetPreSkinnedVerticesBuffer() const { return PreSkinnedVerticesBuffer; }
         const FSceneImage& GetNamedImage(ENamedImage Image) const { return CurrentView ? CurrentView->Images[(int)Image] : NamedImages[(int)Image]; }
@@ -1053,13 +1060,13 @@ namespace Lumina
         const FSceneImage& GetDisplayImage() const { return SceneViews[0].Output; }
         const FSceneImage& GetPrimaryNamedImage(ENamedImage Image) const { return SceneViews[0].Images[(int)Image]; }
         FUIntVector2 GetRenderExtent() const override;
-        ECS::FEntity GetEntityAtPixel(uint32 X, uint32 Y) const override;
+        ECS::FEntity GetEntityAtPixel(uint32 X, uint32 Y, int32 ViewHandle) const override;
         bool GetSurfaceAtPixel(uint32 X, uint32 Y, TSpan<const ECS::FEntity> Ignored, FVector3& OutPosition, FVector3& OutNormal) const override;
         #if USING(WITH_EDITOR)
         void RequestSurfaceSnapshot() override;
         void ReleaseSurfaceSnapshot() override;
         bool IsSurfaceSnapshotReady() const override;
-        void SetPickerCursor(uint32 X, uint32 Y, bool bOverViewport) override;
+        void SetPickerCursor(uint32 X, uint32 Y, bool bOverViewport, int32 ViewHandle) override;
         #endif
         const FShadowAtlas* GetShadowAtlas() const override { return &ShadowAtlas; }
 
@@ -1091,7 +1098,9 @@ namespace Lumina
         void RefreshPrimaryRenderSize();
 
         // Editor clicks arrive in display pixels and the picker is drawn at render resolution.
-        FUIntVector2 DisplayToPickerTexel(uint32 X, uint32 Y) const;
+        FUIntVector2 DisplayToPickerTexel(uint32 X, uint32 Y, int32 ViewHandle = 0) const;
+        // The view the cursor was latched for this frame, which alone resolves hovers and copies a pick window.
+        bool IsPickerTargetView() const;
 
         // Cleared the first time something sizes the primary view explicitly (an editor tool panel).
         bool bPrimaryTracksSwapchain = true;
@@ -1379,6 +1388,8 @@ namespace Lumina
         void PublishFogGlobals(FSceneGlobalData& Globals) const;
         // The extract-time globals of the view being recorded, before its fog and weather terms were published.
         const FSceneGlobalData& GetCurrentViewGlobals() const;
+        NODISCARD bool CurrentViewHasFog() const;
+        NODISCARD static bool IsOrthographicView(const FSceneGlobalData& Globals);
         bool CloudShadowMapPass(RHI::FCmdListH CL);
         bool BakeCloudNoiseIfNeeded(RHI::FCmdListH CL);
         void FroxelInjectPass(RHI::FCmdListH CL);
@@ -1421,6 +1432,7 @@ namespace Lumina
         void PrefilterEnvMapPass(RHI::FCmdListH CL);
         void DispatchPrefilterMips(RHI::FCmdListH CL, const FSceneImage& Source, const FSceneImage& Target, uint32 DstLayerOffset);
         void DebugDrawPass(RHI::FCmdListH CL);
+        void DrawDebugFrame(RHI::FCmdListH CL, const FDebugDrawRenderer::FFrame& Debug);
         void DepthOfFieldPass(RHI::FCmdListH CL);
         void BloomPass(RHI::FCmdListH CL);
         // Levels of a half resolution chain worth blurring, which stops before the mips get too small to filter.
@@ -2243,12 +2255,6 @@ namespace Lumina
 
         TArray<FSceneBuffer, RHI::kFramesInFlight> VisibleInstanceRing = MakeSceneRing<RHI::kFramesInFlight>("Cull.VisibleInstances", kSceneBufferGrowth);
 
-
-        // CPU-fed head of the visible buffer, which CullInstances never claims and so never writes a range for.
-
-        RHI::FGPUAllocation GetVisibleInstances()  const { return VisibleInstanceRing[CurrentFrameSlot]; }
-
-
         // Must run before anything reads Bones(): the skinning dispatch and the in-draw skinning fallback both do.
         void UploadBoneArena(RHI::FCmdListH CL, const FFrameData& Frame);
 
@@ -2332,6 +2338,10 @@ namespace Lumina
             // The counters a frame ended with, read back once its slot comes around again.
             TArray<RHI::FUniqueGPUAllocation, RHI::kFramesInFlight> StatsReadback = {};
             uint32       PoolPages = 0u;
+            // The pool the read-back requests call for, which it grows toward up to the light's limit.
+            uint32       WantedPages = 0u;
+            // Read-backs still holding counters from the pool before the last resize.
+            uint32       SettleFrames = 0u;
             bool         bInitialized = false;
             // Set when the buffers are new, so the page pass empties the table and fills the free stack first.
             bool         bNeedsTable = false;
@@ -2435,6 +2445,8 @@ namespace Lumina
         void  RenderViewCaptures(RHI::FCmdListH CL);
         bool  ResolveViewCapture(RHI::FCmdListH CL, const FFrameData::FCaptureViewData& Capture);
         bool  CaptureHas(FFrameData::ECaptureFeature Feature) const { return CurrentCapture == nullptr || CurrentCapture->Has(Feature); }
+        // The main view follows the game view toggle, while an editor view beside the game always shows the editor's marks.
+        bool  ShowsEditorOverlays() const { return CurrentView->bIsPrimary ? !FrameSettings.bHideEditorOverlays : CurrentView->bEditorView; }
         // A capture without volumetrics never integrates its froxels, so its fog falls back to the analytic height fog.
         bool  UsesVolumetricFog() const { return RenderFrame->Volumetrics.bVolumetricFog && CaptureHas(FFrameData::ECaptureFeature::Volumetrics); }
         bool  IsLightOnDrawnLayer(const SRenderLayerMask& Layers) const
@@ -2796,10 +2808,11 @@ namespace Lumina
         // Record indices in draw order, rebuilt only when DecalOrderKey says the order could differ.
         TRetainedTable<uint32>                     DecalOrder = TRetainedTable<uint32>("Records.DecalOrder");
         TVector<uint32>                            DecalOrderScratch;
-        struct FDecalRun { CMaterial* ShaderOwner; uint32 First; uint32 Count; };
+        struct FDecalRun { CMaterial* ShaderOwner; uint64 SwitchKey; uint32 First; uint32 Count; };
         TVector<FDecalRun>                         DecalRuns;
         uint64                                     DecalOrderKey = 0;
         FDecalMaterialResolver                     DecalMaterials;
+        FDecalParameterSlots                       DecalParameters;
         // The whole retained light set on the GPU, grown with the set's capacity.
         FSceneBuffer                            RetainedLightBuffer      = FSceneBuffer("Lights.Retained", kSceneBufferGrowth);
         FSceneBuffer                            RetainedLightBoundsBuffer = FSceneBuffer("Lights.RetainedBounds", kSceneBufferGrowth);
@@ -2894,6 +2907,8 @@ namespace Lumina
         {
             FShaderH   VertexShader = {};
             FShaderH   PixelShader  = {};
+            // Valid for the frame it was resolved in, the base a component's parameter overrides apply over.
+            CMaterialInterface* Material = nullptr;
             int32      MaterialIndex = -1;
             EBlendMode BlendMode     = EBlendMode::Translucent;
             bool       bWritesDepth  = false;
@@ -2948,6 +2963,8 @@ namespace Lumina
         TVector<FThreadLocalDrawData>           ThreadLocalStorage;
 
         FDebugDrawRenderer                      DebugDraw;
+        // Drawn only by views that show editor overlays, so a selection's marks stay out of the game view.
+        FDebugDrawRenderer                      EditorDebugDraw;
 
         Jobs::FLatch                            ExtractLatch{0};
         Jobs::FTaskEvent                        LightsReady;
@@ -2969,7 +2986,7 @@ namespace Lumina
         FUIntVector2                            PendingPrimarySize = FUIntVector2(0);
         bool                                    bHasPendingPrimarySize = false;
         FUIntVector2                            LastRequestedPrimarySize = FUIntVector2(0);
-        uint32                                  PrimarySizeStableFrames = 0;
+        double                                  PrimarySizeChangedSeconds = 0.0;
 
 #if USING(WITH_EDITOR)
         // One past the frames in flight plus one, so the newest landed copy is never the one this frame rewrites.
@@ -2991,6 +3008,7 @@ namespace Lumina
             uint32              Width = 0;          // region dimensions
             uint32              Height = 0;
             uint64              SubmittedFrame = 0;
+            int32               ViewHandle = 0;
             bool                bPending = false;
             bool                bHasDepth = false;
         };
@@ -2999,7 +3017,9 @@ namespace Lumina
         uint32                                  PickerReadbackWriteIndex = 0;
 
         TAtomic<uint64>                         PickerCursorPacked = 0;
+        TAtomic<int32>                          PickerCursorView = 0;
         uint64                                  PickerCursorThisFrame = 0;
+        int32                                   PickerViewThisFrame = 0;
 
         // Requests bump the serial on the game thread, and the render thread copies once per serial it has not served.
         FPickerReadbackSlot                     SurfaceSnapshot;
@@ -3016,7 +3036,7 @@ namespace Lumina
 
 
         // The newest finished slot whose window covers the picker texel, or null.
-        const FPickerReadbackSlot* FindPickerReadbackSlot(FUIntVector2 Texel) const;
+        const FPickerReadbackSlot* FindPickerReadbackSlot(FUIntVector2 Texel, int32 ViewHandle) const;
 #endif
 
     };

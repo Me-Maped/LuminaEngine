@@ -7,12 +7,15 @@
 #include "Core/Engine/EngineURL.h"
 #include "Memory/SmartPtr.h"
 #include "Core/Object/ObjectHandleTyped.h"
+#include "Core/Threading/Sync.h"
 #include "Networking/NetworkTypes.h"
 
 
 namespace Lumina
 {
     class FWorldManager;
+    class FPrimitiveManager;
+    class CFont;
     class FAssetRegistry;
     class FRenderManager;
     class IImGuiRenderer;
@@ -90,6 +93,12 @@ namespace Lumina
         NODISCARD RUNTIME_API FStringView GetProjectPath() const { return ProjectPath; }
         NODISCARD RUNTIME_API FStringView GetProjectFile() const { return ProjectFile; }
         NODISCARD RUNTIME_API FArtifactCache& GetArtifactCache() { return ArtifactCache; }
+
+        // The built-in primitive meshes, null before reflection is up.
+        NODISCARD const FPrimitiveManager* GetPrimitiveManager() const { return PrimitiveManager.Get(); }
+
+        // Null on a headless engine, which draws no text.
+        NODISCARD CFont* GetDefaultFont() const { return DefaultFont.Get(); }
         NODISCARD RUNTIME_API FTerrainStoreRegistry& GetTerrainStores() { return TerrainStores; }
         NODISCARD RUNTIME_API FFixedString GetProjectContentDirectory() const;
         NODISCARD RUNTIME_API FFixedString GetProjectScriptsDirectory() const;
@@ -108,6 +117,12 @@ namespace Lumina
         // The player's own cap from their settings, below a tool's override and above the project's MaxFPS. Negative clears it.
         RUNTIME_API void SetUserFrameRateLimit(int32 Cap) { UserFrameRateLimit = Cap; }
         RUNTIME_API int32 GetUserFrameRateLimit() const { return UserFrameRateLimit; }
+
+        // A slower rate for a process with nothing to do, kept until set back to zero. WakeFrame cuts each idle wait short.
+        RUNTIME_API void SetIdleFrameRate(int32 FramesPerSecond) { IdleFrameRate = FramesPerSecond; }
+
+        // Safe from any thread, so work arriving elsewhere starts the next frame now instead of after an idle wait.
+        RUNTIME_API void WakeFrame();
 
         // The cap this frame paces to, where 0 means uncapped.
         RUNTIME_API int32 GetMaxFrameRate() const;
@@ -137,6 +152,9 @@ namespace Lumina
 
     protected:
 
+        // Drops the objects the engine holds, after every job has finished and before the object system goes.
+        RUNTIME_API virtual void ReleaseOwnedObjects();
+
         /** Loads Project.GameStartupMap as a Game world. Editor overrides to no-op. */
         RUNTIME_API virtual void LoadStartupMap();
 
@@ -163,6 +181,9 @@ namespace Lumina
 
         // False refuses the mount, which the editor does for a project another editor already has open.
         virtual bool ClaimProject(FStringView /*ProjectDirectory*/) { return true; }
+
+        // The editor's tools with no window to draw them, which a headless editor starts in place of its UI.
+        virtual void StartHeadlessTools() {}
 
         // Settings, the project module, assets, scripts and the startup map, once the engine is up.
         RUNTIME_API void StartProject();
@@ -206,6 +227,11 @@ namespace Lumina
 
         int32                   FrameRateCapOverride = -1;
         int32                   UserFrameRateLimit = -1;
+        int32                   IdleFrameRate = 0;
+
+        FMutex                  FrameWakeMutex;
+        FConditionVariable      FrameWakeCondition;
+        bool                    bFrameWakeRequested = false;
 
         static constexpr uint32 kCacheTrimDelayFrames = 120;
         static constexpr size_t kGameThreadTrimSpansPerFrame = 8;
@@ -217,6 +243,9 @@ namespace Lumina
         #if USING(WITH_DEV_UI)
         TUniquePtr<IDevelopmentToolUI> DeveloperToolUI;
         #endif
+
+        TUniquePtr<FPrimitiveManager> PrimitiveManager;
+        TStrongObjectPtr<CFont>       DefaultFont;
         
         FString                     ProjectName;
         FFixedString                ProjectPath;

@@ -38,7 +38,7 @@ namespace Lumina
     FStringView MaterialSamplerToSlang(EMaterialSampler Sampler);
 
     // The RGBA, R, G, B and A outputs and the UV input every 2D sample node shares, returning the UV input.
-    CMaterialInput* BuildTextureSamplePins(CMaterialExpression* Node);
+    FMaterialInput* BuildTextureSamplePins(CMaterialExpression* Node);
 
     REFLECT()
     class CMaterialExpression_TextureSample : public CMaterialExpression
@@ -55,6 +55,8 @@ namespace Lumina
         void SetNodeValue(void* Value) override;
         void DrawNodeBody() override;
         void DrawContextMenu() override;
+        void DrawBodyPopup() override;
+        void DrawColorSpacePill();
 
         /** The texture asset to sample in this node. */
         PROPERTY(Editable, Category = "Texture")
@@ -72,6 +74,10 @@ namespace Lumina
         PROPERTY(Editable, Category = "Texture")
         EMaterialSampler Sampler = EMaterialSampler::FromTexture;
 
-        CMaterialInput* UV = nullptr;
+        // Reads the texture as this color space whatever it was imported as, so a mislabeled import is fixed here.
+        PROPERTY(Editable, Category = "Texture")
+        EMaterialSampleColorSpace ColorSpace = EMaterialSampleColorSpace::FromTexture;
+
+        FMaterialInput* UV = nullptr;
     };
 }

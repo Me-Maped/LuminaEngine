@@ -5,10 +5,12 @@
 
 #include "Assets/AssetTypes/Curve/CurveAsset.h"
 #include "Audio/AudioTypes.h"
+#include "World/Entity/Components/CameraComponent.h"
 #include "Containers/Vector.h"
 #include "Containers/Name.h"
 #include "Core/Math/Math.h"
 #include "Assets/Asset.h"
+#include "Core/Object/InstancedStruct.h"
 #include "Core/Object/ObjectHandleTyped.h"
 #include "Sequence.generated.h"
 
@@ -82,11 +84,11 @@ namespace Lumina
 
     // Base for everything that drives something over time, extended by subclassing with an Evaluate override.
     REFLECT()
-    class RUNTIME_API CSequenceTrack : public CObject
+    struct RUNTIME_API SSequenceTrack
     {
         GENERATED_BODY()
 
-    public:
+        virtual ~SSequenceTrack() = default;
 
         /** Binding this track drives. Constants::kIndexNone for tracks that act on the sequence itself. */
         PROPERTY(Editable, Category = "Track")
@@ -138,7 +140,7 @@ namespace Lumina
     };
 
     REFLECT()
-    class RUNTIME_API CSequenceTrack_Transform : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_Transform : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -182,7 +184,7 @@ namespace Lumina
 
     // Which bound camera is live over each range, and the first cut containing the playhead wins.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_CameraCut : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_CameraCut : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -239,7 +241,7 @@ namespace Lumina
 
     // Named moments that gameplay reacts to, such as an explosion going off on a beat of the edit.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_Event : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_Event : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -257,7 +259,7 @@ namespace Lumina
 
     // One reflected number on one component of the bound entity, driven by a curve.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_Property : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_Property : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -308,7 +310,7 @@ namespace Lumina
 
     // Sounds that follow the playhead, starting part way in when playback begins inside one and holding while the sequence is paused.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_Audio : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_Audio : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -327,7 +329,7 @@ namespace Lumina
 
     // A fade over the whole picture that holds across camera cuts, for opening, closing and cutting to black.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_Fade : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_Fade : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -349,7 +351,7 @@ namespace Lumina
 
     // World time scale over the shot, for slow motion; the sequence itself keeps real time so its edit holds.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_TimeDilation : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_TimeDilation : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -368,7 +370,7 @@ namespace Lumina
 
     // Turns the bound entity, usually a camera, to face another binding every frame after it has been moved.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_LookAt : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_LookAt : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -399,7 +401,7 @@ namespace Lumina
 
     // A looping shake over the live view, such as a handheld drift, scaled over time by Intensity.
     REFLECT()
-    class RUNTIME_API CSequenceTrack_CameraShake : public CSequenceTrack
+    struct RUNTIME_API SSequenceTrack_CameraShake : public SSequenceTrack
     {
         GENERATED_BODY()
 
@@ -442,7 +444,7 @@ namespace Lumina
         // Indexed by binding index; ECS::NullEntity where a binding did not resolve.
         struct FPlayingSound
         {
-            const CSequenceTrack* Track = nullptr;
+            const SSequenceTrack* Track = nullptr;
             SAudioHandle          Handle;
             int32                 ClipIndex = Constants::kIndexNone;
             bool                  bPaused = false;
@@ -458,8 +460,8 @@ namespace Lumina
 
         struct FPlayingShake
         {
-            const CSequenceTrack* Track = nullptr;
-            uint32                Handle = 0;
+            const SSequenceTrack* Track = nullptr;
+            SCameraShakeHandle    Handle;
         };
         TVector<FPlayingShake>       Shakes;
 
@@ -488,6 +490,21 @@ namespace Lumina
                       bool bPaused = false);
     };
 
+    using FSequenceTrack = TInstancedStruct<SSequenceTrack>;
+
+    // The track as T, or null when it holds another kind of track.
+    template<typename T>
+    T* TrackCast(FSequenceTrack* Track) { return Track != nullptr ? Track->GetMutablePtr<T>() : nullptr; }
+
+    template<typename T>
+    const T* TrackCast(const FSequenceTrack* Track) { return Track != nullptr ? Track->GetPtr<T>() : nullptr; }
+
+    template<typename T>
+    T* TrackCast(FSequenceTrack& Track) { return Track.GetMutablePtr<T>(); }
+
+    template<typename T>
+    const T* TrackCast(const FSequenceTrack& Track) { return Track.GetPtr<T>(); }
+
     REFLECT()
     class RUNTIME_API CSequence : public CAsset
     {
@@ -506,7 +523,7 @@ namespace Lumina
         TVector<SSequenceBinding> Bindings;
 
         PROPERTY(Editable, Category = "Sequence")
-        TVector<TStrongObjectPtr<CSequenceTrack>> Tracks;
+        TVector<TInstancedStruct<SSequenceTrack>> Tracks;
 
         // Black bars for the whole sequence as the picture's width over height, where zero shows none.
         PROPERTY(Editable, ClampMin = 0.0f, ClampMax = 4.0f, Category = "Sequence")
