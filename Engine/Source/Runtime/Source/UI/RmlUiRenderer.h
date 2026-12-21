@@ -72,18 +72,18 @@ namespace Lumina
 
         void                        SetTransform(const Rml::Matrix4f* Transform) override;
 
-        Rml::LayerHandle            PushLayer() override;
-        void                        CompositeLayers(Rml::LayerHandle Source, Rml::LayerHandle Destination, Rml::BlendMode BlendMode,
+        RUNTIME_API Rml::LayerHandle PushLayer() override;
+        RUNTIME_API void            CompositeLayers(Rml::LayerHandle Source, Rml::LayerHandle Destination, Rml::BlendMode BlendMode,
                                                     Rml::Span<const Rml::CompiledFilterHandle> Filters) override;
-        void                        PopLayer() override;
+        RUNTIME_API void            PopLayer() override;
 
-        Rml::TextureHandle          SaveLayerAsTexture() override;
+        RUNTIME_API Rml::TextureHandle SaveLayerAsTexture() override;
         Rml::CompiledFilterHandle   SaveLayerAsMaskImage() override;
 
         Rml::CompiledFilterHandle   CompileFilter(const Rml::String& Name, const Rml::Dictionary& Parameters) override;
         void                        ReleaseFilter(Rml::CompiledFilterHandle Filter) override;
 
-        Rml::CompiledShaderHandle   CompileShader(const Rml::String& Name, const Rml::Dictionary& Parameters) override;
+        RUNTIME_API Rml::CompiledShaderHandle CompileShader(const Rml::String& Name, const Rml::Dictionary& Parameters) override;
         void                        RenderShader(Rml::CompiledShaderHandle Shader, Rml::CompiledGeometryHandle Geometry,
                                                  Rml::Vector2f Translation, Rml::TextureHandle Texture) override;
         void                        ReleaseShader(Rml::CompiledShaderHandle Shader) override;

@@ -91,7 +91,7 @@ namespace
             PreviousEngine = Global::GEngine;
             Global::GEngine = &Engine;
             RegisterPendingTypes();
-            Settings = NewObject<CEditorSettings>();
+            Settings = NewObjectUnowned<CEditorSettings>();
             ASSERT_NE(Settings, nullptr);
             Settings->AddToRoot();
             Settings->MaxBackgroundFPS = 37;
@@ -120,7 +120,7 @@ namespace
 
         CStruct* MakeCompositeType()
         {
-            CStruct* Inner = NewObject<CStruct>();
+            CStruct* Inner = NewObjectUnowned<CStruct>();
             Inner->Size = sizeof(FNestedSearchData);
             Inner->Alignment = alignof(FNestedSearchData);
             Inner->AddToRoot();
@@ -132,7 +132,7 @@ namespace
             InitializeAndCreateFProperties(Inner, InnerProperties, std::size(InnerProperties));
             Inner->Link();
 
-            CStruct* Outer = NewObject<CStruct>();
+            CStruct* Outer = NewObjectUnowned<CStruct>();
             Outer->Size = sizeof(FCompositeSearchData);
             Outer->Alignment = alignof(FCompositeSearchData);
             Outer->AddToRoot();
